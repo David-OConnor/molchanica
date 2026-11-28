@@ -411,6 +411,15 @@ fn apply_session_restore_item(
                 );
             }
         }
+        SessionRestorePayload::Wavefunction(item) => {
+            if !state
+                .wavefunctions
+                .iter()
+                .any(|existing| existing.path == item.path)
+            {
+                state.wavefunctions.push(item);
+            }
+        }
         SessionRestorePayload::Cube(cube) => {
             let index = state.volumes.push(cube);
             if state.volatile.active_mol.is_none() && state.volatile.active_seq.is_none() {

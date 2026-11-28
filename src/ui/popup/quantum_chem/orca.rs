@@ -667,6 +667,10 @@ fn setup_sections_ui(params: &mut OrcaParams, ui: &mut Ui) {
         ui,
         |ui| {
             let plots = &mut params.plots;
+            ui.checkbox(
+                &mut plots.wavefunction,
+                "Save orbital coefficients (Molden)",
+            );
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut plots.density, "Electron density");
                 ui.checkbox(&mut plots.esp, "Electrostatic potential")
@@ -883,6 +887,9 @@ pub(in crate::ui::popup) fn summary_ui(
     let target = MolTarget::from_json(&details["molecule"]);
 
     ui.strong("ORCA calculation");
+    if let Some(warning) = details["orbital_warning"].as_str() {
+        ui.colored_label(COLOR_AMBER, warning);
+    }
     if let Some(warning) = details["plot_warning"].as_str() {
         ui.colored_label(COLOR_AMBER, warning);
     }

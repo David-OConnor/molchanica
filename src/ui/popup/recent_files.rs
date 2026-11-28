@@ -23,7 +23,7 @@ use crate::{
 const ROW_GAP: f32 = 4.;
 
 /// The order in which file-type filter buttons are displayed.
-const TYPES_DISPLAY_ORDER: [OpenType; 13] = [
+const TYPES_DISPLAY_ORDER: [OpenType; 14] = [
     OpenType::Peptide,
     OpenType::Ligand,
     OpenType::NucleicAcid,
@@ -32,6 +32,7 @@ const TYPES_DISPLAY_ORDER: [OpenType; 13] = [
     OpenType::Sequence,
     OpenType::Map,
     OpenType::Cube,
+    OpenType::Wavefunction,
     OpenType::Trajectory,
     OpenType::MdMols,
     OpenType::MdParams,
@@ -59,6 +60,7 @@ fn type_descrip_plural(type_: OpenType) -> &'static str {
         OpenType::Pocket => "pockets",
         OpenType::Map => "density maps",
         OpenType::Cube => "Cube maps",
+        OpenType::Wavefunction => "wavefunctions",
         OpenType::Frcmod => "force field files",
         OpenType::Trajectory => "MD trajectories",
         OpenType::MdParams => "MD param files",
@@ -197,7 +199,7 @@ pub(in crate::ui::popup) fn recent_files_popup(
                 OpenType::Lipid => mol_type_color(MolType::Lipid),
                 OpenType::Pocket => mol_type_color(MolType::Pocket),
                 OpenType::Sequence => COLOR_TYPE_SEQ,
-                OpenType::Cube => crate::volume::TYPE_COLOR,
+                OpenType::Cube | OpenType::Wavefunction => crate::volume::TYPE_COLOR,
                 OpenType::Map => crate::ui::sidebar::mol_picker::COLOR_TYPE_DENSITY_MAP,
                 _ => Color32::WHITE,
             };

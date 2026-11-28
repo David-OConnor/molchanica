@@ -1,0 +1,384 @@
+//! Imported wavefunctions and on-demand sampling on a user-defined Cartesian grid.
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+    thread,
+};
+
+use bio_files::molden::{BOHR_TO_ANGSTROM, Field as MolecularField, Wavefunction};
+use egui::{Context, DragValue, Ui};
+use graphics::{EngineUpdates, Scene};
+use lin_alg::f32::Vec3;
+use rayon::prelude::*;
+
+use crate::{
+    state::State,
+    volume::{
+        self,
+        cube::{Atom, Cube, Dataset, Kind},
+    },
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Density,
+    Spin,
+    Orbital,
+}
+impl Field {
+    fn kind(self) -> Kind {
+        match self {
+            Self::Density => Kind::Density,
+            Self::Spin => Kind::Spin,
+            Self::Orbital => Kind::Orbital,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct Region {
+    low: [f64; 3],
+    high: [f64; 3],
+    spacing: f64,
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+impl Region {
+    fn dimensions(self) -> io::Result<([usize; 3], usize)> {
+        if !self.spacing.is_finite() || self.spacing <= 0. {
+            return Err(invalid("Enter a positive grid spacing."));
+        }
+        let mut dims = [0; 3];
+        for (i, n) in dims.iter_mut().enumerate() {
+            let width = self.high[i] - self.low[i];
+            if !width.is_finite() || width <= 0. {
+                return Err(invalid("Each upper bound must exceed its lower bound."));
+            }
+            *n = ((width / self.spacing).ceil() as usize).saturating_add(1);
+        }
+        let count = dims
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)
+            .filter(|&n| n <= 16_777_216)
+            .ok_or_else(|| {
+                invalid("Grid exceeds 16 million points. Increase spacing or reduce the region.")
+            })?;
+        Ok((dims, count))
+    }
+}
+
+fn vec3(x: [f64; 3]) -> Vec3 {
+    Vec3::new(x[0] as f32, x[1] as f32, x[2] as f32)
+}
+
+fn sample(w: &Wavefunction, region: Region, field: Field, selected: usize) -> io::Result<Cube> {
+    let (dims, count) = region.dimensions()?;
+    let step: [f64; 3] =
+        std::array::from_fn(|i| (region.high[i] - region.low[i]) / (dims[i] - 1) as f64);
+    let evaluator = w.field(match field {
+        Field::Density => MolecularField::ElectronDensity,
+        Field::Spin => MolecularField::SpinDensity,
+        Field::Orbital => MolecularField::Orbital(selected),
+    })?;
+    let values = (0..count)
+        .into_par_iter()
+        .map_init(Vec::new, |basis, k| {
+            let ijk = [k % dims[0], k / dims[0] % dims[1], k / (dims[0] * dims[1])];
+            let point = std::array::from_fn(|i| {
+                (region.low[i] + step[i] * ijk[i] as f64) / BOHR_TO_ANGSTROM
+            });
+            evaluator.value_at(point, basis) as f32
+        })
+        .collect();
+    let kind = field.kind();
+    let cube = Cube {
+        kind,
+        dims,
+        origin: vec3(region.low),
+        axes: [
+            vec3([step[0], 0., 0.]),
+            vec3([0., step[1], 0.]),
+            vec3([0., 0., step[2]]),
+        ],
+        atoms: w
+            .atoms
+            .iter()
+            .map(|a| Atom {
+                number: a.number,
+                position: vec3(a.xyz.map(|x| x * BOHR_TO_ANGSTROM)),
+            })
+            .collect(),
+        datasets: vec![Dataset {
+            label: kind.label().into(),
+            values,
+        }],
+    };
+    cube.validate()?;
+    Ok(cube)
+}
+
+pub(crate) struct Item {
+    pub path: PathBuf,
+    pub source: String,
+    data: Arc<Wavefunction>,
+    inspect: bool,
+    orbital: usize,
+    region: Region,
+    field: Field,
+    pending: Option<mpsc::Receiver<io::Result<(String, Cube)>>>,
+    error: Option<String>,
+}
+
+impl Item {
+    pub fn load(path: &Path) -> io::Result<Self> {
+        Self::new(path.into(), fs::read_to_string(path)?)
+    }
+    pub fn new(path: PathBuf, source: String) -> io::Result<Self> {
+        let w = Wavefunction::parse(&source)?;
+        let low = std::array::from_fn(|i| {
+            w.atoms
+                .iter()
+                .map(|a| a.xyz[i] * BOHR_TO_ANGSTROM)
+                .fold(f64::INFINITY, f64::min)
+                - 3.
+        });
+        let high = std::array::from_fn(|i| {
+            w.atoms
+                .iter()
+                .map(|a| a.xyz[i] * BOHR_TO_ANGSTROM)
+                .fold(f64::NEG_INFINITY, f64::max)
+                + 3.
+        });
+        Ok(Self {
+            path,
+            source,
+            data: Arc::new(w),
+            inspect: false,
+            orbital: 0,
+            region: Region {
+                low,
+                high,
+                spacing: 0.2,
+            },
+            field: Field::Density,
+            pending: None,
+            error: None,
+        })
+    }
+    fn title(&self) -> String {
+        let file = self.path.file_name().unwrap_or_default().to_string_lossy();
+        let parent = self
+            .path
+            .parent()
+            .and_then(Path::file_name)
+            .unwrap_or_default()
+            .to_string_lossy();
+        format!("{parent} / {file}")
+    }
+    fn controls(&mut self, ui: &mut Ui) {
+        let w = &self.data;
+        ui.label(format!(
+            "{} atoms · {} basis functions · {} orbitals",
+            w.atoms.len(),
+            w.labels.len(),
+            w.orbitals.len()
+        ));
+        let mut number = self.orbital + 1;
+        ui.horizontal(|ui| {
+            ui.label("Orbital");
+            ui.add(DragValue::new(&mut number).range(1..=w.orbitals.len()));
+            self.orbital = number - 1;
+            let o = &w.orbitals[self.orbital];
+            ui.label(format!(
+                "{}    E = {:.8} Eh    Occupation = {}",
+                if o.beta { "Beta" } else { "Alpha" },
+                o.energy,
+                o.occupation
+            ));
+        });
+        ui.strong("Atomic basis coefficients");
+        egui::ScrollArea::vertical().max_height(190.).show_rows(
+            ui,
+            ui.text_style_height(&egui::TextStyle::Monospace),
+            w.labels.len(),
+            |ui, rows| {
+                for i in rows {
+                    ui.monospace(format!(
+                        "{:>5}  {:>16.9e}    {}",
+                        i + 1,
+                        w.orbitals[self.orbital].coefficients[i],
+                        w.labels[i]
+                    ));
+                }
+            },
+        );
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Local plot");
+            for (field, label) in [
+                (Field::Density, "Total density"),
+                (Field::Spin, "Spin density"),
+                (Field::Orbital, "Selected orbital"),
+            ] {
+                ui.selectable_value(&mut self.field, field, label);
+            }
+        });
+        ui.small("Density uses the exported orbital occupations.");
+        egui::Grid::new("region").show(ui, |ui| {
+            for h in ["Region (Å)", "X", "Y", "Z"] {
+                ui.label(h);
+            }
+            ui.end_row();
+            for (label, bounds) in [
+                ("Minimum", &mut self.region.low),
+                ("Maximum", &mut self.region.high),
+            ] {
+                ui.label(label);
+                for b in bounds {
+                    ui.add(DragValue::new(b).speed(0.1));
+                }
+                ui.end_row();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Grid spacing (Å)");
+            ui.add(
+                DragValue::new(&mut self.region.spacing)
+                    .speed(0.01)
+                    .max_decimals(5),
+            );
+            if let Ok(([x, y, z], _)) = self.region.dimensions() {
+                ui.label(format!("{x} × {y} × {z}"));
+            }
+        });
+        if self.pending.is_some() {
+            ui.label("Sampling grid…");
+        } else if ui.button("Plot in viewer").clicked() {
+            match self.region.dimensions() {
+                Err(e) => self.error = Some(e.to_string()),
+                Ok(_) => {
+                    let (tx, rx) = mpsc::channel();
+                    self.pending = Some(rx);
+                    self.error = None;
+                    let (w, region, field, orbital) =
+                        (Arc::clone(w), self.region, self.field, self.orbital);
+                    let name = if field == Field::Orbital {
+                        format!("Orbital {}", orbital + 1)
+                    } else {
+                        field.kind().label().into()
+                    };
+                    let ctx = ui.ctx().clone();
+                    thread::spawn(move || {
+                        let _ =
+                            tx.send(sample(&w, region, field, orbital).map(|cube| (name, cube)));
+                        ctx.request_repaint();
+                    });
+                }
+            }
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
+    }
+}
+
+pub(crate) fn open(state: &mut State, path: &Path) -> io::Result<()> {
+    if let Some(item) = state.wavefunctions.iter_mut().find(|i| i.path == path) {
+        item.inspect = true;
+        return Ok(());
+    }
+    let mut item = Item::load(path)?;
+    state.update_history(
+        path,
+        crate::prefs::OpenType::Wavefunction,
+        Some(item.title()),
+    );
+    item.inspect = true;
+    state.wavefunctions.push(item);
+    Ok(())
+}
+
+pub(crate) fn sidebar(state: &mut State, ui: &mut Ui) {
+    let items = &mut state.wavefunctions;
+    let mut closed = None;
+    if items.is_empty() {
+        return;
+    }
+    ui.strong("Wavefunctions");
+    items.retain_mut(|item| {
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(item.inspect, item.title())
+                .on_hover_text(item.path.display().to_string())
+                .clicked()
+            {
+                item.inspect = true;
+            }
+            let close = ui
+                .small_button("×")
+                .on_hover_text("Close wavefunction")
+                .clicked();
+            if close {
+                closed = Some(item.path.clone());
+            }
+            !close
+        })
+        .inner
+    });
+    if let Some(path) = closed {
+        for history in &mut state.to_save.open_history {
+            if history.type_ == crate::prefs::OpenType::Wavefunction && history.path == path {
+                history.last_session = false;
+            }
+        }
+        state.update_save_prefs();
+    }
+}
+
+pub(crate) fn update(
+    state: &mut State,
+    scene: &mut Scene,
+    updates: &mut EngineUpdates,
+    ctx: &Context,
+) {
+    let mut plots = Vec::new();
+    for item in &mut state.wavefunctions {
+        if item.inspect {
+            let mut open = true;
+            egui::Window::new(format!("Orbital coefficients · {}", item.title()))
+                .id(egui::Id::new(("orbitals", &item.path)))
+                .open(&mut open)
+                .show(ctx, |ui| item.controls(ui));
+            item.inspect = open;
+        }
+        if let Some(rx) = &item.pending {
+            match rx.try_recv() {
+                Ok(Ok((name, cube))) => {
+                    plots.push((
+                        item.path.with_file_name(format!(
+                            "{} · {name}.grid",
+                            item.path.file_stem().unwrap_or_default().to_string_lossy()
+                        )),
+                        cube,
+                    ));
+                    item.pending = None;
+                }
+                Ok(Err(error)) => {
+                    item.error = Some(error.to_string());
+                    item.pending = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    item.error = Some("Sampling worker stopped".into());
+                    item.pending = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+    for (name, cube) in plots {
+        volume::show_sampled(state, scene, updates, name, cube);
+    }
+}

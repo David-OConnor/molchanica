@@ -162,6 +162,7 @@ pub(crate) enum SessionRestorePayload {
     },
     Density(DensityMap),
     Cube(crate::volume::SavedVolume),
+    Wavefunction(crate::wavefunction::Item),
     GeneralForceField(ForceFieldParams),
     SpecificForceField(String, ForceFieldParams),
     Trajectory(Trajectory, Option<ViewerMolSet>),
@@ -377,6 +378,9 @@ pub(crate) fn parse_session_history(
             }
         }
         OpenType::Cube => SessionRestorePayload::Cube(crate::volume::SavedVolume::load(path)?),
+        OpenType::Wavefunction => {
+            SessionRestorePayload::Wavefunction(crate::wavefunction::Item::load(path)?)
+        }
         OpenType::Map => SessionRestorePayload::Density(read_density_file(path)?),
         OpenType::Frcmod => {
             let extension = path
@@ -523,6 +527,7 @@ impl State {
             }
             "map" | "mtz" => self.open_density_file(path, scene, engine_updates)?,
             "cube" | "cub" => crate::volume::open(self, path, scene, engine_updates)?,
+            _ if bio_files::molden::is_molden(path) => crate::wavefunction::open(self, path)?,
             // todo: lib, .dat etc as required. Using Amber force fields and its format
             // todo to start. We assume it'll be generalizable later.
             "frcmod" | "dat" => self.open_force_field(path)?,
@@ -1584,6 +1589,7 @@ impl Default for FileDialogs {
             .add_file_filter_extensions("Protein (CIF)", vec!["cif"])
             .add_file_filter_extensions("Density", vec!["map", "mtz", "cif"])
             .add_file_filter_extensions("Gaussian Cube", vec!["cube", "cub"])
+            .add_file_filter_extensions("Molden orbitals", vec!["molden", "input"])
             .add_file_filter_extensions("Mol dynamics", vec!["frcmod", "dat", "lib", "prmtop"])
             //
             .add_file_filter_extensions("TRR (trajectory)", vec!["trr"])

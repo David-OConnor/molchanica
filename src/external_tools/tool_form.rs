@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use bio_tools::tool_definitions::{fields, presets};
+use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -25,6 +26,9 @@ pub enum FieldKind {
     Number,
     Checkbox,
     Select,
+    /// A dropdown of common values, with a text box whose contents, when not blank, are used
+    /// instead.
+    Combobox,
     /// A path to a file on disk. `bio_web` uploads these; Molchanica points at them in place.
     File,
     Molecules,
@@ -41,6 +45,7 @@ impl FieldKind {
             "number" => Self::Number,
             "checkbox" => Self::Checkbox,
             "select" => Self::Select,
+            "combobox" => Self::Combobox,
             "file" => Self::File,
             "molecule_builder" => Self::Molecules,
             _ => Self::Other,
@@ -52,6 +57,22 @@ impl FieldKind {
 pub struct FieldOption {
     pub value: String,
     pub label: String,
+    /// Consecutive options sharing a group are listed under it.
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub help: String,
+}
+
+/// A field does not apply, and its value is ignored, while `pattern` (a case-insensitive regex)
+/// is found in the trimmed value of `field`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct HiddenWhen {
+    pub field: String,
+    pub pattern: String,
+    /// Why, shown in the field's place.
+    #[serde(default)]
+    pub note: String,
 }
 
 /// One input, as `bio_tools` describes it.
@@ -98,11 +119,25 @@ pub struct FormField {
     pub molecule_features: String,
     #[serde(default)]
     pub managed_by_runner: bool,
+    #[serde(default)]
+    pub hidden_when: Option<HiddenWhen>,
 }
 
 impl FormField {
     pub fn kind(&self) -> FieldKind {
         FieldKind::parse(&self.kind)
+    }
+
+    /// The rule that makes this field inapplicable for `values`, if one does.
+    pub fn hidden_by(&self, values: &HashMap<String, String>) -> Option<&HiddenWhen> {
+        let rule = self.hidden_when.as_ref()?;
+        let value = values.get(&rule.field).map_or("", |value| value.trim());
+        let pattern = RegexBuilder::new(&rule.pattern)
+            .case_insensitive(true)
+            .build()
+            .ok()?;
+
+        pattern.is_match(value).then_some(rule)
     }
 
     /// Whether this field is shown in `mode`. A field with no modes listed applies to all of them.

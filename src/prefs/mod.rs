@@ -74,6 +74,7 @@ pub enum OpenType {
     /// DNA, RNA, or protein sequences, e.g. FASTA or GenBank. One file may hold several.
     Sequence,
     Cube,
+    Wavefunction,
 }
 
 impl Display for OpenType {
@@ -93,6 +94,7 @@ impl Display for OpenType {
             Self::MdMols => "MD Mols",
             Self::Sequence => "Seq",
             Self::Cube => "Cube map",
+            Self::Wavefunction => "Orbitals",
         };
         write!(f, "{v}")
     }

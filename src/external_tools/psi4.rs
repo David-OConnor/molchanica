@@ -69,7 +69,8 @@ def write_cubes(document, values):
         if not re.fullmatch(r"[+-]?[0-9]+", value) or not 0 < abs(int(value)) <= 2147483647:
             raise ValueError("Enter nonzero orbital indices separated by spaces or commas.")
         orbitals.append(int(value))
-    if not tasks and not orbitals:
+    wavefunction = values.get("wavefunction") == "true"
+    if not tasks and not orbitals and not wavefunction:
         return document
 
     options = {"cubeprop_tasks": tasks}
@@ -79,7 +80,8 @@ def write_cubes(document, values):
 
     before, _, driver = document.rstrip().rpartition("\n")
     return (before + CUBE_MARKER + CUBE_DRIVER + driver[:-1] + ", return_wfn=True)\n"
-            + CUBE_OPTIONS + repr(options) + "\n" + CUBE_CALL)
+            + CUBE_OPTIONS + repr(options) + "\n" + CUBE_CALL
+            + ("psi4.molden(cube_wfn, 'orbitals.molden')\n" if wavefunction else ""))
 
 
 def read_cubes(document, values):
@@ -89,6 +91,10 @@ def read_cubes(document, values):
 
     driver, _, rest = suffix.partition("\n")
     options, _, calls = rest.partition("\n")
+    molden = "psi4.molden(cube_wfn, 'orbitals.molden')"
+    wavefunction = calls.rstrip().endswith(molden)
+    if wavefunction:
+        calls = calls.rstrip()[:-len(molden)]
     if (not driver.startswith(CUBE_DRIVER) or not driver.endswith(", return_wfn=True)")
             or not options.startswith(CUBE_OPTIONS) or calls.rstrip() != CUBE_CALL.rstrip()):
         raise ValueError("This cube export cannot be represented in the form.")
@@ -106,6 +112,7 @@ def read_cubes(document, values):
 
     driver = driver[len(CUBE_DRIVER):-len(", return_wfn=True)")] + ")"
     cube_values = {name: str(task in tasks).lower() for name, task in CUBE_FLAGS.items()}
+    cube_values["wavefunction"] = str(wavefunction).lower()
     cube_values["cube_orbitals"] = ", ".join(map(str, orbitals))
     return to_boxes(before + "\n" + driver + "\n", values) | cube_values
 
@@ -123,37 +130,25 @@ else:
     print(json.dumps({"values": result}, ensure_ascii=False))
 "#;
 
-pub(crate) fn add_cube_fields(contract: &mut FormContract) -> Result<(), String> {
+pub(crate) fn add_cube_fields(contract: &mut FormContract, pyscf: bool) -> Result<(), String> {
     let fields: Vec<_> = serde_json::from_str(CUBE_FIELDS).map_err(|error| error.to_string())?;
     contract.fields.extend(fields);
+    let extra = r#"{"name":"wavefunction","label":"Save orbital coefficients (Molden)","kind":"checkbox","default":false,"group":"Local density plots","input_modes":"parameters","help":"Open the coefficients to inspect orbitals and sample densities inside Molchanica."}"#;
+    contract
+        .fields
+        .push(serde_json::from_str(extra).map_err(|e| e.to_string())?);
+    if pyscf {
+        let spacing = r#"{"name":"cube_spacing","label":"Grid spacing (bohr)","kind":"number","default":0.25,"minimum":0.01,"maximum":10,"step":0.01,"group":"Cube files","input_modes":"parameters"}"#;
+        contract
+            .fields
+            .push(serde_json::from_str(spacing).map_err(|e| e.to_string())?);
+    }
 
     Ok(())
 }
 
-pub(crate) fn uses_basis(values: &HashMap<String, String>) -> bool {
-    let Some(method) = values.get("method") else {
-        return true;
-    };
-    let method = method.trim().to_ascii_lowercase();
-
-    !method.contains('/')
-        && !matches!(
-            method.as_str(),
-            "hf3c"
-                | "hf-3c"
-                | "pbeh3c"
-                | "pbeh-3c"
-                | "b973c"
-                | "b97-3c"
-                | "r2scan3c"
-                | "r2scan-3c"
-                | "wb97x3c"
-                | "wb97x-3c"
-        )
-}
-
 pub(crate) fn wants_cubes(values: &HashMap<String, String>) -> bool {
-    ["cube_density", "cube_esp", "cube_frontier"]
+    ["cube_density", "cube_esp", "cube_frontier", "wavefunction"]
         .iter()
         .any(|name| values.get(*name).is_some_and(|value| value == "true"))
         || values

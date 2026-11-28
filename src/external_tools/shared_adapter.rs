@@ -54,7 +54,7 @@ pub fn slug(tool: Tool) -> &'static str {
 
 /// Build the payload the adapter receives from the form's values.
 ///
-/// Only fields that apply in `mode` are sent. File widgets hold local paths, but the adapters
+/// Only fields that apply in `mode`, and given the other values, are sent. File widgets hold local paths, but the adapters
 /// accept file contents, as the web form uploads them, so those are read here. `file_contents`
 /// supplies inputs already in memory, such as an opened protein, without writing them to disk.
 pub fn payload(
@@ -66,13 +66,13 @@ pub fn payload(
     let contract = FormContract::load(slug(tool)).map_err(io::Error::other)?;
     let mut result = Map::new();
     let task = values.get("task").map(String::as_str).unwrap_or("");
-    let uses_basis = tool != Tool::Psi4 || super::psi4::uses_basis(values);
 
     for field in &contract.fields {
-        if field.managed_by_runner || !field.applies_to(mode) || !field.applies_to_task(task) {
-            continue;
-        }
-        if field.name == "basis" && !uses_basis {
+        if field.managed_by_runner
+            || !field.applies_to(mode)
+            || !field.applies_to_task(task)
+            || field.hidden_by(values).is_some()
+        {
             continue;
         }
 

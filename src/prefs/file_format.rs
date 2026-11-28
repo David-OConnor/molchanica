@@ -411,6 +411,7 @@ impl OpenType {
             Self::MdMols => 10,
             Self::Sequence => 11,
             Self::Cube => 12,
+            Self::Wavefunction => 13,
         }
     }
     pub(crate) fn from_u8(v: u8) -> Self {
@@ -427,6 +428,7 @@ impl OpenType {
             10 => Self::MdMols,
             11 => Self::Sequence,
             12 => Self::Cube,
+            13 => Self::Wavefunction,
             _ => Self::Peptide,
         }
     }
