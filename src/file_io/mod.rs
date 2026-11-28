@@ -10,7 +10,7 @@ use std::{
     io,
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
     time::Instant,
 };
 
@@ -24,7 +24,7 @@ use bio_files::{
 };
 use chrono::Utc;
 use dynamics::params::amber::ProtFfChargeMapSet;
-use egui_file_dialog::{FileDialog, FileDialogConfig};
+use egui_file_dialog::{FileDialog, FileDialogConfig, Filter};
 use graphics::{ControlScheme, EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::{
@@ -1561,6 +1561,9 @@ pub struct FileDialogs {
     pub save_seq: FileDialog,
     /// Index into `State::sequences` of the sequence queued for saving.
     pub save_seq_i: Option<usize>,
+    pub save_wavefunction: FileDialog,
+    /// Loaded Molden text for the wavefunction queued for saving.
+    pub save_wavefunction_source: Option<Arc<str>>,
     /// Loading or saving general force field parameters. Configured for the parameter set each
     /// time it opens; see `ui::popup::ff_params`.
     pub ff_params: FileDialog,
@@ -1580,7 +1583,16 @@ impl Default for FileDialogs {
 
         let cfg_all = FileDialogConfig::default()
             .add_file_filter_extensions("Molchanica project", vec!["mcproj"])
-            .add_file_filter_extensions("All", exts_all)
+            .add_file_filter(
+                "All",
+                Filter::new(move |path: &Path| {
+                    bio_files::molden::is_molden(path)
+                        || path
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| exts_all.contains(&ext))
+                }),
+            )
             .add_file_filter_extensions(
                 "Molecule (small)",
                 vec!["mol", "mol2", "sdf", "xyz", "pdbqt", "prmtop"],
@@ -1589,7 +1601,7 @@ impl Default for FileDialogs {
             .add_file_filter_extensions("Protein (CIF)", vec!["cif"])
             .add_file_filter_extensions("Density", vec!["map", "mtz", "cif"])
             .add_file_filter_extensions("Gaussian Cube", vec!["cube", "cub"])
-            .add_file_filter_extensions("Molden orbitals", vec!["molden", "input"])
+            .add_file_filter("Molden orbitals", Filter::new(bio_files::molden::is_molden))
             .add_file_filter_extensions("Mol dynamics", vec!["frcmod", "dat", "lib", "prmtop"])
             //
             .add_file_filter_extensions("TRR (trajectory)", vec!["trr"])
@@ -1709,6 +1721,11 @@ impl Default for FileDialogs {
             save_gro_mol_set_i: None,
             save_seq,
             save_seq_i: None,
+            save_wavefunction: FileDialog::new()
+                .title("Save Molden wavefunction")
+                .add_save_extension("Molden", "molden")
+                .default_save_extension("Molden"),
+            save_wavefunction_source: None,
             ff_params: FileDialog::new(),
             ff_params_op: None,
         }
