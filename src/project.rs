@@ -45,6 +45,7 @@ const MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x02";
 const LEGACY_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x01";
 const VOLUME_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x03";
 const DENSITY_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x04";
+const ORBITAL_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x05";
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
 fn invalid(message: impl ToString) -> io::Error {
@@ -1246,7 +1247,7 @@ pub fn save(state: &State, scene: &Scene, path: &Path) -> io::Result<()> {
     let cfg = bincode::config::standard();
     let mut bytes = bincode::encode_to_vec(project, cfg).map_err(invalid)?;
     let volumes: Vec<_> = state.volumes.saved().collect();
-    let magic = if !state.density_maps.items.is_empty() {
+    let magic = if !state.density_maps.items.is_empty() || !state.wavefunctions.is_empty() {
         let maps = state
             .density_maps
             .items
@@ -1259,7 +1260,17 @@ pub fn save(state: &State, scene: &Scene, path: &Path) -> io::Result<()> {
             bincode::encode_to_vec((maps, state.density_maps.active), cfg).map_err(invalid)?,
         );
 
-        DENSITY_MAGIC
+        if state.wavefunctions.is_empty() {
+            DENSITY_MAGIC
+        } else {
+            let orbitals: Vec<_> = state
+                .wavefunctions
+                .iter()
+                .map(|item| (&item.path, &item.source))
+                .collect();
+            bytes.extend(bincode::encode_to_vec(orbitals, cfg).map_err(invalid)?);
+            ORBITAL_MAGIC
+        }
     } else if !volumes.is_empty() {
         bytes
             .extend(bincode::encode_to_vec((volumes, state.volumes.active), cfg).map_err(invalid)?);
@@ -1304,7 +1315,15 @@ pub fn load(
     let mut file = fs::File::open(path)?;
     let mut magic = vec![0; MAGIC.len()];
     file.read_exact(&mut magic)?;
-    if magic != MAGIC && magic != LEGACY_MAGIC && magic != VOLUME_MAGIC && magic != DENSITY_MAGIC {
+    if ![
+        MAGIC,
+        LEGACY_MAGIC,
+        VOLUME_MAGIC,
+        DENSITY_MAGIC,
+        ORBITAL_MAGIC,
+    ]
+    .contains(&magic.as_slice())
+    {
         return Err(invalid("Unsupported Molchanica project version"));
     }
     let mut bytes = Vec::new();
@@ -1319,18 +1338,19 @@ pub fn load(
         bincode::config::standard().with_limit::<1073741824>(),
     )
     .map_err(invalid)?;
-    let (volumes, volume_bytes) = if magic == VOLUME_MAGIC || magic == DENSITY_MAGIC {
-        let ((volumes, active), more) = bincode::decode_from_slice(
-            &bytes[read..],
-            bincode::config::standard().with_limit::<1073741824>(),
-        )
-        .map_err(invalid)?;
-        (crate::volume::Volumes::restore(volumes, active)?, more)
-    } else {
-        (Default::default(), 0)
-    };
+    let (volumes, volume_bytes) =
+        if magic == VOLUME_MAGIC || magic == DENSITY_MAGIC || magic == ORBITAL_MAGIC {
+            let ((volumes, active), more) = bincode::decode_from_slice(
+                &bytes[read..],
+                bincode::config::standard().with_limit::<1073741824>(),
+            )
+            .map_err(invalid)?;
+            (crate::volume::Volumes::restore(volumes, active)?, more)
+        } else {
+            (Default::default(), 0)
+        };
     let mut density_maps = crate::reflection::DensityMaps::default();
-    let density_bytes = if magic == DENSITY_MAGIC {
+    let density_bytes = if magic == DENSITY_MAGIC || magic == ORBITAL_MAGIC {
         let ((maps, active), consumed): (
             (Vec<SavedDensityMap<DensityGrid>>, Option<usize>),
             usize,
@@ -1348,7 +1368,23 @@ pub fn load(
     } else {
         0
     };
-    if read + volume_bytes + density_bytes != bytes.len() {
+    let offset = read + volume_bytes + density_bytes;
+    let (wavefunctions, orbital_bytes) = if magic == ORBITAL_MAGIC {
+        let (saved, consumed): (Vec<(std::path::PathBuf, String)>, usize) =
+            bincode::decode_from_slice(
+                &bytes[offset..],
+                bincode::config::standard().with_limit::<1073741824>(),
+            )
+            .map_err(invalid)?;
+        let items = saved
+            .into_iter()
+            .map(|(path, source)| crate::wavefunction::Item::new(path, source))
+            .collect::<io::Result<_>>()?;
+        (items, consumed)
+    } else {
+        (Vec::new(), 0)
+    };
+    if offset + orbital_bytes != bytes.len() {
         return Err(invalid("Trailing project data"));
     }
     project.appearance.validate().map_err(invalid)?;
@@ -1406,6 +1442,7 @@ pub fn load(
     state.lipids = restored.lipids;
     state.pockets = restored.pockets;
     state.volumes = volumes;
+    state.wavefunctions = wavefunctions;
     state.density_maps = density_maps;
     scene.meshes[crate::render::MESH_VOLUME] = graphics::Mesh::default();
     let mesh_start = crate::render::MESH_POCKET_START;

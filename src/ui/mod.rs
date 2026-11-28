@@ -1242,6 +1242,8 @@ pub fn ui_handler(state: &mut State, ui: &mut Ui, scene: &mut Scene) -> EngineUp
 
     handle_redraw(state, scene, &mut redraw, &mut updates);
 
+    crate::wavefunction::update(state, scene, &mut updates, ui.ctx());
+
     // Load a finished Dynamics run's output. The run itself is on a worker thread.
     crate::md::poll_dynamics_run(state, scene, &mut updates);
     if scene_restored && state.volatile.md_local.draw_md_mols {

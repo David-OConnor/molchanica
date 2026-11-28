@@ -34,6 +34,7 @@ mod split_join;
 mod ui;
 mod util;
 mod volume;
+mod wavefunction;
 
 mod cli;
 mod rdkit_smiles;

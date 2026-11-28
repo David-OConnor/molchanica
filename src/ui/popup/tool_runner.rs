@@ -308,8 +308,8 @@ impl Form {
     fn new(tool: Tool) -> Result<Self, String> {
         let slug = shared_adapter::slug(tool);
         let mut contract = FormContract::load(slug)?;
-        if tool == Tool::Psi4 {
-            external_tools::psi4::add_cube_fields(&mut contract)?;
+        if matches!(tool, Tool::Psi4 | Tool::PyScf) {
+            external_tools::psi4::add_cube_fields(&mut contract, tool == Tool::PyScf)?;
         }
 
         let upload_format = contract
@@ -1523,8 +1523,8 @@ impl ToolWindow {
 
         let tool = self.tool;
         let payload = run.then(|| form.run_payload(tool, proteins));
-        let psi4_cube_values = (run
-            && tool == Tool::Psi4
+        let export_values = (run
+            && matches!(tool, Tool::Psi4 | Tool::PyScf)
             && form.mode == "parameters"
             && external_tools::psi4::wants_cubes(&form.values))
         .then(|| form.values.clone());
@@ -1592,14 +1592,19 @@ impl ToolWindow {
                     self.control = Some(control.clone());
                     self.start_job(ui, JobAction::Run, computation, move || {
                         let result = (|| {
-                            if let Some(values) = psi4_cube_values {
+                            if let Some(values) = export_values {
                                 let mut projected =
                                     external_tools::quantum_python::project(tool, values, "text")?;
-                                let input = projected.remove("psi4_input").ok_or_else(|| {
-                                    io::Error::other("The Psi4 input converter returned no input")
+                                let key = if tool == Tool::Psi4 {
+                                    "psi4_input"
+                                } else {
+                                    "pyscf_input"
+                                };
+                                let input = projected.remove(key).ok_or_else(|| {
+                                    io::Error::other("The input converter returned no script")
                                 })?;
                                 payload["input_mode"] = json!("text");
-                                payload["psi4_input"] = json!(input);
+                                payload[key] = json!(input);
                             }
 
                             if remote {
@@ -2039,6 +2044,11 @@ impl ToolWindow {
         lists.show(ui, "tool_result_files", 180.0, |ui| {
             for path in &result.files {
                 ui.horizontal(|ui| {
+                    if bio_files::molden::is_molden(path)
+                        && ui.button("Inspect coefficients").clicked()
+                    {
+                        load = Some(path.clone());
+                    }
                     if matches!(tool, Tool::Psi4 | Tool::PyScf | Tool::Orca)
                         && crate::volume::is_cube(path)
                         && ui
@@ -2749,20 +2759,24 @@ fn draw_field(
         return;
     }
 
-    if tool == Tool::Psi4 && field.name == "basis" && !external_tools::psi4::uses_basis(values) {
-        ui.label(RichText::new("This method specifies its basis set.").small());
+    if let Some(rule) = field.hidden_by(values) {
+        if !rule.note.is_empty() {
+            ui.label(RichText::new(&rule.note).small());
+        }
         return;
     }
 
     let value = values.entry(field.name.clone()).or_default();
     let label = format!("{}{}", field.label, if field.required { " *" } else { "" });
 
-    let psi4_widget = match field.name.as_str() {
-        _ if tool != Tool::Psi4 => None,
-        "properties" => Some(quantum_chem::psi4_properties_field(&label, value, ui)),
-        _ => quantum_chem::psi4_choice_field(field, &label, value, ui),
+    let custom_widget = if tool == Tool::Psi4 && field.name == "properties" {
+        Some(quantum_chem::psi4_properties_field(&label, value, ui))
+    } else if field.kind() == FieldKind::Combobox {
+        Some(quantum_chem::combobox_field(field, &label, value, ui))
+    } else {
+        None
     };
-    if let Some(response) = psi4_widget {
+    if let Some(response) = custom_widget {
         response.on_hover_text(format!("{}\n{}", field.help, field.help_note));
         return;
     }
@@ -2908,7 +2922,7 @@ fn draw_field(
                 .response
             }
         }
-        FieldKind::Number | FieldKind::Text | FieldKind::Other => {
+        FieldKind::Number | FieldKind::Text | FieldKind::Combobox | FieldKind::Other => {
             let width: f32 = if field.kind() == FieldKind::Number {
                 100.0
             } else {

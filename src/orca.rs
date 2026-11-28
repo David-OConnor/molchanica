@@ -30,6 +30,7 @@ use crate::external_tools::{
 
 /// The base name of every run's files: ORCA names its outputs after the input.
 const BASE: &str = "input";
+const MOLDEN_REQUEST: &str = "# Molchanica export Molden orbitals";
 const DENSITY_CUBE: &str = "electron-density.cube";
 const ESP_CUBE: &str = "input.scfp.esp.cube";
 const ESP_REQUEST: &str = "# Molchanica ESP cube grid: ";
@@ -352,6 +353,7 @@ pub const BASIS_CATEGORIES: [BasisSetCategory; 5] = [
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct OrcaPlots {
+    pub wavefunction: bool,
     pub density: bool,
     pub esp: bool,
     pub grid_points: u32,
@@ -362,6 +364,7 @@ pub struct OrcaPlots {
 impl Default for OrcaPlots {
     fn default() -> Self {
         Self {
+            wavefunction: false,
             density: false,
             esp: false,
             grid_points: 40,
@@ -774,6 +777,9 @@ impl OrcaParams {
     /// The input, with geometry rows past `max_atoms` left out.
     pub fn make_input_abridged(&self, title: &str, max_atoms: usize) -> String {
         let mut text = format!("# {title}\n# Written by Molchanica\n");
+        if self.plots.wavefunction {
+            let _ = writeln!(text, "{MOLDEN_REQUEST}");
+        }
         if self.plots.esp {
             let _ = writeln!(text, "{ESP_REQUEST}{}", self.plots.grid_points);
         }
@@ -1074,6 +1080,38 @@ pub fn run(job: OrcaJob, control: &RunControl) -> io::Result<AdapterResult> {
     }
 
     let mut details = parse_output(&text);
+    if job.input.lines().any(|line| line.trim() == MOLDEN_REQUEST) {
+        control.set_note("Exporting orbital coefficients");
+        let name = if cfg!(windows) {
+            "orca_2mkl.exe"
+        } else {
+            "orca_2mkl"
+        };
+        let mut converter = executable.with_file_name(name);
+        if !converter.is_file()
+            && let Ok(real) = executable.canonicalize()
+        {
+            converter = real.with_file_name(name);
+        }
+        let mut command = Command::new(converter);
+        command.args([BASE, "-molden"]).current_dir(&directory);
+        let export = run_tool_logged(
+            &mut command,
+            Tool::Orca,
+            "Molden export",
+            Some(control),
+            Some(&directory.join("orbital-export.log")),
+        );
+        if control.is_abort_requested() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Run cancelled"));
+        }
+        if let Err(error) = export {
+            details["orbital_warning"] = json!(format!("Orbital export: {error}"));
+        } else if !directory.join("input.molden.input").is_file() {
+            details["orbital_warning"] =
+                json!("ORCA produced no Molden file. See orbital-export.log.");
+        }
+    }
     if let Some(points) = job.esp_grid_points {
         control.set_note("Exporting the electrostatic potential cube");
         if let Err(error) = export_esp_cube(&executable, &directory, &text, points, control) {

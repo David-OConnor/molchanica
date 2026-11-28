@@ -1,6 +1,6 @@
 //! Volumetric fields and their molecular geometry.
 
-mod cube;
+pub(crate) mod cube;
 
 use std::{
     io,
@@ -56,9 +56,13 @@ impl SavedVolume {
             Some(density) => (density, Some(source)),
             None => (source, None),
         };
+        Ok(Self::from_grid(path, grid, potential))
+    }
+
+    fn from_grid(path: &Path, grid: Cube, potential: Option<Cube>) -> Self {
         let contour = default_contour(grid.kind, contour_peak(&grid, 0));
 
-        Ok(Self {
+        Self {
             path: path.to_owned(),
             grid,
             potential,
@@ -68,7 +72,7 @@ impl SavedVolume {
             potential_range: 0.05,
             visible: true,
             show_atoms: true,
-        })
+        }
     }
 
     fn label(&self) -> &'static str {
@@ -290,6 +294,19 @@ pub(crate) fn open(
     Ok(())
 }
 
+pub(crate) fn show_sampled(
+    state: &mut State,
+    scene: &mut Scene,
+    updates: &mut EngineUpdates,
+    name: PathBuf,
+    grid: Cube,
+) {
+    let i = state
+        .volumes
+        .push(SavedVolume::from_grid(&name, grid, None));
+    focus(state, scene, updates, i);
+}
+
 fn focus(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates, index: usize) {
     let (center, radius) = state.volumes.items[index].view.bounds();
     state.volumes.active = Some(index);
@@ -341,7 +358,7 @@ pub(crate) fn sidebar(
         state.volumes.active = None;
     }
 
-    ui.label(RichText::new("Cube maps").strong());
+    ui.label(RichText::new("Volume maps").strong());
     let mut focus_index = None;
     let mut close_index = None;
     let mut changed = false;

@@ -11,23 +11,6 @@ use super::{Tool, manage::managed_installer};
 const DESKTOP: &str =
     "import runpy; runpy.run_module('bio_tool_adapters.desktop', run_name='__main__')";
 
-const PYSCF_CONVERT: &str = r#"
-import json
-from bio_tool_adapters.pyscf import from_boxes, to_boxes
-
-request = json.load(sys.stdin)
-values = request["values"]
-try:
-    if request["target"] == "text":
-        result = {"pyscf_input": from_boxes(values)}
-    else:
-        result = to_boxes(values.get("pyscf_input", ""), values)
-except ValueError as error:
-    print(json.dumps({"error": str(error)}))
-else:
-    print(json.dumps({"values": result}))
-"#;
-
 fn python(tool: Tool) -> io::Result<CommandSpec> {
     let recipe = tool
         .spec()
@@ -58,13 +41,9 @@ pub(super) fn coordinator(tool: Tool) -> io::Result<CommandSpec> {
 /// Convert editable input modes through the same parser and writer as bio_web.
 pub(crate) fn project(
     tool: Tool,
-    mut values: HashMap<String, String>,
+    values: HashMap<String, String>,
     target: &str,
 ) -> io::Result<HashMap<String, String>> {
-    if tool == Tool::Psi4 && target == "text" && !super::psi4::uses_basis(&values) {
-        values.remove("basis");
-    }
-
     let mut python = python(tool)?;
     if !Path::new(&python.program).is_file() {
         python = CommandSpec::new(if cfg!(windows) { "python" } else { "python3" }).arg("-I");
@@ -72,7 +51,7 @@ pub(crate) fn project(
 
     let converter = match tool {
         Tool::Psi4 => super::psi4::CONVERT,
-        Tool::PyScf => PYSCF_CONVERT,
+        Tool::PyScf => include_str!("pyscf_export.py"),
         _ => return Err(io::Error::other("No Python input converter for this tool.")),
     };
     let command = with_adapter(python, converter)?

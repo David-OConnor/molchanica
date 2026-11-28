@@ -31,7 +31,11 @@ use super::{
     tool_runner::{ToolWindowKind, tool_window},
 };
 use crate::{
-    external_tools::{self, Tool, remote::ComputeTarget, tool_form::FormField},
+    external_tools::{
+        self, Tool,
+        remote::ComputeTarget,
+        tool_form::{FieldOption, FormField},
+    },
     orca::{Choice, MolTarget, OrcaJob, overridden, read_xyz_positions, xyz_rows},
     state::State,
     ui::{COL_SPACING, COLOR_AMBER, misc::resizable_text_edit},
@@ -507,20 +511,59 @@ pub(super) fn override_box(ui: &mut Ui, custom: &mut String) {
     .on_hover_text("Anything typed here is used instead of the dropdown's choice.");
 }
 
+/// One entry of a dropdown with an override: an ORCA keyword, or an option `bio_tools` lists for a
+/// combobox field.
+pub(super) trait ChoiceItem {
+    fn value(&self) -> &str;
+    fn label(&self) -> &str;
+    fn group(&self) -> &str;
+    fn help(&self) -> &str;
+}
+
+impl ChoiceItem for Choice {
+    fn value(&self) -> &str {
+        self.value
+    }
+    fn label(&self) -> &str {
+        self.label
+    }
+    fn group(&self) -> &str {
+        self.group
+    }
+    fn help(&self) -> &str {
+        self.help
+    }
+}
+
+impl ChoiceItem for FieldOption {
+    fn value(&self) -> &str {
+        &self.value
+    }
+    fn label(&self) -> &str {
+        &self.label
+    }
+    fn group(&self) -> &str {
+        &self.group
+    }
+    fn help(&self) -> &str {
+        &self.help
+    }
+}
+
 /// A dropdown of `choices`, grouped, with an [`override_box`] to its right.
-pub(super) fn choice_override(
+pub(super) fn choice_override<C: ChoiceItem>(
     ui: &mut Ui,
     id_salt: &str,
-    choices: &[Choice],
+    choices: &[C],
     chosen: &mut String,
     custom: &mut String,
 ) {
     let is_overridden = !custom.trim().is_empty();
     let current = choices
         .iter()
-        .find(|choice| choice.value.eq_ignore_ascii_case(chosen));
+        .find(|choice| choice.value().eq_ignore_ascii_case(chosen));
     let label = match current {
-        Some(choice) => choice.label,
+        Some(choice) => choice.label(),
         None if chosen.is_empty() => "—",
         None => chosen.as_str(),
     };
@@ -536,30 +579,30 @@ pub(super) fn choice_override(
         .show_ui(ui, |ui| {
             let mut group = None;
             for choice in choices {
-                if group != Some(choice.group) {
+                if group != Some(choice.group()) {
                     if group.is_some() {
                         ui.separator();
                     }
-                    if !choice.group.is_empty() {
-                        ui.strong(choice.group);
+                    if !choice.group().is_empty() {
+                        ui.strong(choice.group());
                     }
-                    group = Some(choice.group);
+                    group = Some(choice.group());
                 }
 
-                let selected = !is_overridden && choice.value.eq_ignore_ascii_case(chosen);
-                let mut response = ui.selectable_label(selected, choice.label);
-                if !choice.help.is_empty() {
-                    response = response.on_hover_text(choice.help);
+                let selected = !is_overridden && choice.value().eq_ignore_ascii_case(chosen);
+                let mut response = ui.selectable_label(selected, choice.label());
+                if !choice.help().is_empty() {
+                    response = response.on_hover_text(choice.help());
                 }
                 if response.clicked() {
-                    *chosen = choice.value.to_owned();
+                    *chosen = choice.value().to_owned();
                     custom.clear();
                 }
             }
         })
         .response;
-    if let Some(choice) = current.filter(|choice| !choice.help.is_empty()) {
-        response.on_hover_text(choice.help);
+    if let Some(choice) = current.filter(|choice| !choice.help().is_empty()) {
+        response.on_hover_text(choice.help());
     }
 
     override_box(ui, custom);
@@ -567,14 +610,19 @@ pub(super) fn choice_override(
 
 /// Bring a dropdown and its override in line with `value`, if it was changed elsewhere, e.g. by an
 /// example. A value in the list selects it; any other is put in the override.
-fn sync_override(value: &str, choices: &[Choice], chosen: &mut String, custom: &mut String) {
+fn sync_override<C: ChoiceItem>(
+    value: &str,
+    choices: &[C],
+    chosen: &mut String,
+    custom: &mut String,
+) {
     if overridden(chosen, custom) == value {
         return;
     }
 
     if choices
         .iter()
-        .any(|choice| choice.value.eq_ignore_ascii_case(value))
+        .any(|choice| choice.value().eq_ignore_ascii_case(value))
     {
         *chosen = value.to_owned();
         custom.clear();
@@ -583,37 +631,30 @@ fn sync_override(value: &str, choices: &[Choice], chosen: &mut String, custom: &
     }
 }
 
-/// A Psi4 text field drawn as a dropdown with an override: the method, and the basis set. `None`
-/// for other fields.
-pub(super) fn psi4_choice_field(
+/// A `combobox` field: a dropdown of the options `bio_tools` lists for it, with an override.
+pub(super) fn combobox_field(
     field: &FormField,
     label: &str,
     value: &mut String,
     ui: &mut Ui,
-) -> Option<egui::Response> {
-    let choices = match field.name.as_str() {
-        "method" => PSI4_METHODS,
-        "basis" => PSI4_BASES,
-        _ => return None,
-    };
-
-    let id = ui.id().with("psi4_override");
+) -> egui::Response {
+    let id = ui.id().with(("combobox", &field.name));
     let (mut chosen, mut custom) = ui
         .data_mut(|data| data.get_temp::<(String, String)>(id))
         .unwrap_or_default();
-    sync_override(value, choices, &mut chosen, &mut custom);
+    sync_override(value, &field.options, &mut chosen, &mut custom);
 
     let response = ui
         .horizontal(|ui| {
             ui.label(label);
-            choice_override(ui, &field.name, choices, &mut chosen, &mut custom);
+            choice_override(ui, &field.name, &field.options, &mut chosen, &mut custom);
         })
         .response;
 
     *value = overridden(&chosen, &custom).to_owned();
     ui.data_mut(|data| data.insert_temp(id, (chosen, custom)));
 
-    Some(response)
+    response
 }
 
 /// Psi4's properties field: the comma-separated names, and a dropdown to add or remove them.
@@ -681,96 +722,6 @@ const fn c(
         help,
     }
 }
-
-#[rustfmt::skip]
-const PSI4_METHODS: &[Choice] = &[
-    c("scf", "SCF", "Hartree–Fock", "HF, or DFT if dft_functional is set."),
-    c("hf", "HF", "Hartree–Fock", "No electron correlation."),
-    c("hf3c", "HF-3c", "Composite (built-in basis)", "Low-cost Hartree–Fock composite for geometries of large molecules."),
-    c("pbeh3c", "PBEh-3c", "Composite (built-in basis)", "Hybrid DFT composite for geometries and noncovalent interactions."),
-    c("r2scan3c", "r2SCAN-3c", "Composite (built-in basis)", "Meta-GGA composite. A robust, fast default for geometries and energies."),
-    c("b973c", "B97-3c", "Composite (built-in basis)", "Low-cost GGA composite for geometries and noncovalent interactions."),
-    c("blyp", "BLYP", "GGA", ""),
-    c("bp86", "BP86", "GGA", ""),
-    c("pbe", "PBE", "GGA", ""),
-    c("revpbe", "revPBE", "GGA", ""),
-    c("b97-d3bj", "B97-D3(BJ)", "GGA", "Includes D3 dispersion."),
-    c("tpss", "TPSS", "Meta-GGA", ""),
-    c("scan", "SCAN", "Meta-GGA", ""),
-    c("r2scan", "r2SCAN", "Meta-GGA", ""),
-    c("m06-l", "M06-L", "Meta-GGA", ""),
-    c("b97m-v", "B97M-V", "Meta-GGA", "Includes VV10 dispersion."),
-    c("b3lyp", "B3LYP", "Hybrid", ""),
-    c("b3lyp-d3bj", "B3LYP-D3(BJ)", "Hybrid", "Includes D3 dispersion."),
-    c("pbe0", "PBE0", "Hybrid", ""),
-    c("pbe0-d3bj", "PBE0-D3(BJ)", "Hybrid", "Includes D3 dispersion."),
-    c("tpssh", "TPSSh", "Hybrid", ""),
-    c("m06-2x", "M06-2X", "Hybrid", ""),
-    c("pw6b95", "PW6B95", "Hybrid", ""),
-    c("x3lyp", "X3LYP", "Hybrid", ""),
-    c("wb97x", "ωB97X", "Range-separated hybrid", ""),
-    c("wb97x-d", "ωB97X-D", "Range-separated hybrid", "Includes dispersion."),
-    c("wb97x-d3bj", "ωB97X-D3(BJ)", "Range-separated hybrid", "Includes D3 dispersion."),
-    c("wb97x-v", "ωB97X-V", "Range-separated hybrid", "Includes VV10 dispersion."),
-    c("wb97m-v", "ωB97M-V", "Range-separated hybrid", "Includes VV10 dispersion."),
-    c("cam-b3lyp", "CAM-B3LYP", "Range-separated hybrid", ""),
-    c("b2plyp", "B2PLYP", "Double hybrid", ""),
-    c("b2plyp-d3bj", "B2PLYP-D3(BJ)", "Double hybrid", "Includes D3 dispersion."),
-    c("dsd-pbep86", "DSD-PBEP86", "Double hybrid", ""),
-    c("pwpb95", "PWPB95", "Double hybrid", ""),
-    c("mp2", "MP2", "Wavefunction", "Second-order perturbation theory for electron correlation."),
-    c("scs-mp2", "SCS-MP2", "Wavefunction", "Scales same-spin and opposite-spin MP2 correlation separately."),
-    c("mp2.5", "MP2.5", "Wavefunction", "Averages MP2 and MP3 energies."),
-    c("mp3", "MP3", "Wavefunction", "Third-order perturbation theory for electron correlation."),
-    c("omp2", "OMP2", "Wavefunction", "Orbital-optimized MP2."),
-    c("cisd", "CISD", "Wavefunction", "Configuration interaction with single and double excitations."),
-    c("ccsd", "CCSD", "Wavefunction", "Coupled cluster with single and double excitations."),
-    c("ccsd(t)", "CCSD(T)", "Wavefunction", "CCSD with perturbative triples. A benchmark for single-reference systems."),
-    c("fno-ccsd(t)", "FNO-CCSD(T)", "Wavefunction", "CCSD(T) with frozen natural orbitals; cheaper."),
-    c("eom-ccsd", "EOM-CCSD", "Wavefunction", "Excited states. Set roots_per_irrep in Additional options."),
-    c("sapt0", "SAPT0", "SAPT (two fragments)", "Low-cost interaction energy decomposition. Separate the fragments with -- in the geometry."),
-    c("sapt2+", "SAPT2+", "SAPT (two fragments)", "Higher-order interaction energy decomposition. Separate the fragments with -- in the geometry."),
-];
-
-#[rustfmt::skip]
-const PSI4_BASES: &[Choice] = &[
-    c("", "None", "", "Leave the global basis unset."),
-    c("sto-3g", "STO-3G", "Pople", ""),
-    c("3-21g", "3-21G", "Pople", ""),
-    c("6-31g", "6-31G", "Pople", ""),
-    c("6-31g*", "6-31G*", "Pople", ""),
-    c("6-31g**", "6-31G**", "Pople", ""),
-    c("6-31+g*", "6-31+G*", "Pople", ""),
-    c("6-311g**", "6-311G**", "Pople", ""),
-    c("6-311+g(2d,p)", "6-311+G(2d,p)", "Pople", ""),
-    c("6-311++g(2d,2p)", "6-311++G(2d,2p)", "Pople", ""),
-    c("cc-pvdz", "cc-pVDZ", "Dunning", ""),
-    c("cc-pvtz", "cc-pVTZ", "Dunning", ""),
-    c("cc-pvqz", "cc-pVQZ", "Dunning", ""),
-    c("aug-cc-pvdz", "aug-cc-pVDZ", "Dunning", "Diffuse; anions and weak interactions."),
-    c("aug-cc-pvtz", "aug-cc-pVTZ", "Dunning", "Diffuse; anions and weak interactions."),
-    c("aug-cc-pvqz", "aug-cc-pVQZ", "Dunning", "Diffuse; anions and weak interactions."),
-    c("jun-cc-pvdz", "jun-cc-pVDZ", "Dunning", "Partially augmented."),
-    c("jun-cc-pvtz", "jun-cc-pVTZ", "Dunning", "Partially augmented."),
-    c("cc-pcvdz", "cc-pCVDZ", "Dunning", "Core-valence."),
-    c("def2-sv(p)", "def2-SV(P)", "Karlsruhe", ""),
-    c("def2-svp", "def2-SVP", "Karlsruhe", ""),
-    c("def2-svpd", "def2-SVPD", "Karlsruhe", ""),
-    c("def2-tzvp", "def2-TZVP", "Karlsruhe", ""),
-    c("def2-tzvpd", "def2-TZVPD", "Karlsruhe", ""),
-    c("def2-tzvpp", "def2-TZVPP", "Karlsruhe", ""),
-    c("def2-tzvppd", "def2-TZVPPD", "Karlsruhe", ""),
-    c("def2-qzvp", "def2-QZVP", "Karlsruhe", ""),
-    c("def2-qzvpp", "def2-QZVPP", "Karlsruhe", ""),
-    c("pcseg-0", "pcseg-0", "Jensen", ""),
-    c("pcseg-1", "pcseg-1", "Jensen", ""),
-    c("pcseg-2", "pcseg-2", "Jensen", ""),
-    c("aug-pcseg-1", "aug-pcseg-1", "Jensen", ""),
-    c("cc-pv[dt]z", "cc-pV[DT]Z", "Extrapolated", "Two-point extrapolation to the basis set limit."),
-    c("cc-pv[tq]z", "cc-pV[TQ]Z", "Extrapolated", "Two-point extrapolation to the basis set limit."),
-    c("aug-cc-pv[dt]z", "aug-cc-pV[DT]Z", "Extrapolated", "Two-point extrapolation to the basis set limit."),
-    c("aug-cc-pv[tq]z", "aug-cc-pV[TQ]Z", "Extrapolated", "Two-point extrapolation to the basis set limit."),
-];
 
 #[rustfmt::skip]
 const PSI4_PROPERTIES: &[Choice] = &[
