@@ -6,14 +6,17 @@ use std::{
     thread,
 };
 
-use bio_files::molden::{BOHR_TO_ANGSTROM, Field as MolecularField, Wavefunction};
+use bio_files::molden::{BOHR_TO_ANGSTROM, Field as MolecularField, Wavefunction, is_molden};
 use egui::{Context, DragValue, Ui};
+use egui_file_dialog::DialogState;
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f32::Vec3;
 use rayon::prelude::*;
 
 use crate::{
+    file_io::FileDialogs,
     state::State,
+    util::{handle_err, handle_success},
     volume::{
         self,
         cube::{Atom, Cube, Dataset, Kind},
@@ -122,7 +125,7 @@ fn sample(w: &Wavefunction, region: Region, field: Field, selected: usize) -> io
 
 pub(crate) struct Item {
     pub path: PathBuf,
-    pub source: String,
+    pub source: Arc<str>,
     data: Arc<Wavefunction>,
     inspect: bool,
     orbital: usize,
@@ -154,7 +157,7 @@ impl Item {
         });
         Ok(Self {
             path,
-            source,
+            source: source.into(),
             data: Arc::new(w),
             inspect: false,
             orbital: 0,
@@ -177,6 +180,23 @@ impl Item {
             .unwrap_or_default()
             .to_string_lossy();
         format!("{parent} / {file}")
+    }
+    fn save_as(&self, dialogs: &mut FileDialogs) {
+        let name = if self
+            .path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("input"))
+        {
+            self.path.file_stem()
+        } else {
+            self.path.file_name()
+        };
+        let dialog = &mut dialogs.save_wavefunction;
+        dialog.config_mut().default_file_name = name
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "orbitals.molden".into());
+        dialogs.save_wavefunction_source = Some(Arc::clone(&self.source));
+        dialog.save_file();
     }
     fn controls(&mut self, ui: &mut Ui) {
         let w = &self.data;
@@ -303,29 +323,39 @@ pub(crate) fn open(state: &mut State, path: &Path) -> io::Result<()> {
 
 pub(crate) fn sidebar(state: &mut State, ui: &mut Ui) {
     let items = &mut state.wavefunctions;
+    let dialogs = &mut state.volatile.dialogs;
     let mut closed = None;
     if items.is_empty() {
         return;
     }
     ui.strong("Wavefunctions");
     items.retain_mut(|item| {
-        ui.horizontal(|ui| {
-            if ui
-                .selectable_label(item.inspect, item.title())
-                .on_hover_text(item.path.display().to_string())
-                .clicked()
-            {
-                item.inspect = true;
-            }
-            let close = ui
-                .small_button("×")
-                .on_hover_text("Close wavefunction")
-                .clicked();
-            if close {
-                closed = Some(item.path.clone());
-            }
-            !close
-        })
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                let close = ui
+                    .small_button("×")
+                    .on_hover_text("Close wavefunction")
+                    .clicked();
+                if close {
+                    closed = Some(item.path.clone());
+                }
+                if ui.small_button("Save As…").clicked() {
+                    item.save_as(dialogs);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::selectable(item.inspect, item.title()).truncate())
+                        .on_hover_text(item.path.display().to_string())
+                        .clicked()
+                    {
+                        item.inspect = true;
+                    }
+                });
+                !close
+            },
+        )
         .inner
     });
     if let Some(path) = closed {
@@ -335,6 +365,33 @@ pub(crate) fn sidebar(state: &mut State, ui: &mut Ui) {
             }
         }
         state.update_save_prefs();
+    }
+}
+
+pub(crate) fn update_save_dialog(state: &mut State, ctx: &Context) {
+    let dialogs = &mut state.volatile.dialogs;
+    let dialog = &mut dialogs.save_wavefunction;
+    dialog.update(ctx);
+    if matches!(dialog.state(), DialogState::Open) {
+        return;
+    }
+    let (Some(path), Some(source)) = (
+        dialog.take_picked(),
+        dialogs.save_wavefunction_source.take(),
+    ) else {
+        return;
+    };
+    let result = if is_molden(&path) {
+        fs::write(&path, source.as_bytes())
+    } else {
+        Err(invalid("Use a .molden or .molden.input file name."))
+    };
+    match result {
+        Ok(()) => handle_success(
+            &mut state.ui,
+            format!("Saved wavefunction: {}", path.display()),
+        ),
+        Err(error) => handle_err(&mut state.ui, format!("Error saving wavefunction: {error}")),
     }
 }
 

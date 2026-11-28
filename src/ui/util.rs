@@ -279,6 +279,7 @@ pub fn update_file_dialogs(
     state.volatile.dialogs.open_gromacs.update(ctx);
     state.volatile.dialogs.save_gro.update(ctx);
     state.volatile.dialogs.save_seq.update(ctx);
+    crate::wavefunction::update_save_dialog(state, ctx);
     state.volatile.dialogs.ff_params.update(ctx);
     state.volatile.dialogs.project_load.update(ctx);
     state.volatile.dialogs.project_save.update(ctx);

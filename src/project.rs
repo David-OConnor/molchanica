@@ -1266,7 +1266,7 @@ pub fn save(state: &State, scene: &Scene, path: &Path) -> io::Result<()> {
             let orbitals: Vec<_> = state
                 .wavefunctions
                 .iter()
-                .map(|item| (&item.path, &item.source))
+                .map(|item| (&item.path, item.source.as_ref()))
                 .collect();
             bytes.extend(bincode::encode_to_vec(orbitals, cfg).map_err(invalid)?);
             ORBITAL_MAGIC
