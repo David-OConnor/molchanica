@@ -14,7 +14,7 @@ use na_seq::{AaIdent, AtomTypeInRes};
 
 use crate::{
     drawing::{MoleculeView, representations::Representation},
-    mol_manip::{ManipMode, PeptideMeshTransform},
+    mol_manip::{ManipMode, ManipTarget, RigidTransform},
     selection::{MoleculeAtoms, Selection, expression},
     state::{OperatingMode, State},
     util::RedrawFlags,
@@ -713,7 +713,10 @@ impl Comparison {
         if undo != self.applied {
             return Err("This fit is already in the requested state".into());
         }
-        let before = crate::mol_manip::Pose::capture(state, ManipMode::Move((MolType::Peptide, m)));
+        let before = crate::mol_manip::Pose::capture(
+            state,
+            ManipMode::Move(ManipTarget::Mol(MolType::Peptide, m)),
+        );
         state.peptides[m].common.atom_posits = if undo {
             self.mobile.positions.clone()
         } else {
@@ -737,8 +740,8 @@ impl Comparison {
                 });
         }
         state.volatile.mol_manip.mode = ManipMode::None;
-        state.volatile.mol_manip.ribbon_mesh_transform = PeptideMeshTransform::default();
-        state.volatile.mol_manip.surface_mesh_transform = PeptideMeshTransform::default();
+        state.volatile.mol_manip.ribbon_mesh_transform = RigidTransform::default();
+        state.volatile.mol_manip.surface_mesh_transform = RigidTransform::default();
         state.volatile.flags.ss_mesh_created = false;
         state.volatile.flags.update_ss_mesh = true;
         state.volatile.flags.sas_mesh_created = false;

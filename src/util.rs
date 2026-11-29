@@ -39,7 +39,7 @@ use crate::{
         color_alternating_contrast, color_viridis, color_viridis_float, effective_mol_view_peptide,
         peptide::draw_peptide, ribbon_mesh::build_ribbon_mesh, wrappers::draw_all_ligs,
     },
-    mol_manip::{ManipMode, PeptideMeshTransform, transform_peptide_mesh},
+    mol_manip::{ManipMode, RigidTransform, transform_peptide_mesh},
     prefs::{OpenType, PREFS_SAVE_INTERVAL},
     rdkit_smiles,
     render::{
@@ -848,7 +848,7 @@ pub fn handle_scene_flags(state: &mut State, scene: &mut Scene, updates: &mut En
     if state.volatile.flags.update_ss_mesh {
         state.volatile.flags.update_ss_mesh = false;
         state.volatile.flags.ss_mesh_created = true;
-        state.volatile.mol_manip.ribbon_mesh_transform = PeptideMeshTransform::default();
+        state.volatile.mol_manip.ribbon_mesh_transform = RigidTransform::default();
 
         let selected_peptide = state.peptide_for_tools_i();
         state.volatile.flags.ss_mesh_peptide = selected_peptide;
@@ -955,7 +955,7 @@ pub fn handle_scene_flags(state: &mut State, scene: &mut Scene, updates: &mut En
                 // Skip surface mesh for large proteins to avoid vertex buffer overflow.
             } else {
                 state.volatile.flags.sas_mesh_created = true;
-                state.volatile.mol_manip.surface_mesh_transform = PeptideMeshTransform::default();
+                state.volatile.mol_manip.surface_mesh_transform = RigidTransform::default();
 
                 scene.meshes[MESH_PEP_SOLVENT_SURFACE] = {
                     let mut precision = state.to_save.sa_surface_precision;
@@ -1394,7 +1394,11 @@ pub fn get_computation_device() -> (
         .inspect_err(|e| eprintln!("Error loading the wavefunction CUDA kernels: {e}"))
         .ok();
 
-    (ComputationDevice::Gpu(stream), Some(reflections), wavefunction)
+    (
+        ComputationDevice::Gpu(stream),
+        Some(reflections),
+        wavefunction,
+    )
 }
 
 // /// See `find_missing_dihedrals` below. Used in the inference pipeline

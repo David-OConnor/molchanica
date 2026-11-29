@@ -24,7 +24,7 @@ use crate::{
         templates::Template,
     },
     mol_manip,
-    mol_manip::{ManipMode, set_manip},
+    mol_manip::{ManipMode, ManipTarget, set_manip},
     render::MESH_POCKET_START,
     selection::{Selection, ViewSelLevel},
     sfc_mesh::{apply_mesh_colors, get_mesh_colors},
@@ -1110,7 +1110,7 @@ fn transform_tools(
         .clicked()
         || actions::take(ui, "move")
     {
-        requested = Some(ManipMode::Move((MolType::Ligand, 0)));
+        requested = Some(ManipMode::Move(ManipTarget::Mol(MolType::Ligand, 0)));
     }
     if ui
         .add_enabled(
@@ -1126,7 +1126,7 @@ fn transform_tools(
         .clicked()
         || actions::take(ui, "rotate")
     {
-        requested = Some(ManipMode::Rotate((MolType::Ligand, 0)));
+        requested = Some(ManipMode::Rotate(ManipTarget::Mol(MolType::Ligand, 0)));
     }
     if let Some(mode) = requested {
         let mut flags = RedrawFlags::default();

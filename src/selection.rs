@@ -18,7 +18,7 @@ use crate::{
     drawing::MoleculeView,
     mol_editor::sync_md,
     mol_manip,
-    mol_manip::ManipMode,
+    mol_manip::{ManipMode, ManipTarget},
     state::{OperatingMode, State, StateUi},
     util::{RedrawFlags, orbit_center},
 };
@@ -1262,13 +1262,13 @@ pub fn handle_selection_attempt_mol_editor(
 
     // Adjust the atom or bond being manipulated, or deselect manipulation if appropriate.
     let manip_mode_new = match state.volatile.mol_manip.mode {
-        ManipMode::Rotate((_mol_type, mol_i)) => match &state.ui.selection {
+        ManipMode::Rotate(ManipTarget::Mol(_, mol_i)) => match &state.ui.selection {
             Selection::AtomLig(_) => ManipMode::None,
-            Selection::BondLig(_) => ManipMode::Rotate((MolType::Ligand, mol_i)),
+            Selection::BondLig(_) => ManipMode::Rotate(ManipTarget::Mol(MolType::Ligand, mol_i)),
             _ => ManipMode::None,
         },
-        ManipMode::Move((_mol_type, mol_i)) => match &state.ui.selection {
-            Selection::AtomLig(_) => ManipMode::Move((MolType::Ligand, mol_i)),
+        ManipMode::Move(ManipTarget::Mol(_, mol_i)) => match &state.ui.selection {
+            Selection::AtomLig(_) => ManipMode::Move(ManipTarget::Mol(MolType::Ligand, mol_i)),
             Selection::BondLig(_) => ManipMode::None,
             _ => ManipMode::None,
         },

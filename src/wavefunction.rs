@@ -18,7 +18,7 @@ use bio_files::molden::{
 use cudarc::driver::CudaStream;
 #[cfg(feature = "cuda")]
 use dynamics::ComputationDevice;
-use egui::{Context, DragValue, Ui};
+use egui::{Color32, Context, DragValue, Id, RichText, Ui};
 use egui_file_dialog::DialogState;
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f32::Vec3;
@@ -27,6 +27,7 @@ use rayon::prelude::*;
 use crate::{
     file_io::FileDialogs,
     state::State,
+    ui::sidebar::mol_picker::{RowInfo, RowPart, picker_row, row_drop},
     util::{handle_err, handle_success},
     volume::{
         self,
@@ -193,6 +194,7 @@ pub(crate) struct Item {
     pub path: PathBuf,
     pub source: Arc<str>,
     data: Arc<Wavefunction>,
+    /// Whether this is the active one, inspected in its own window.
     inspect: bool,
     orbital: usize,
     region: Region,
@@ -288,21 +290,29 @@ impl Item {
             ));
         });
         ui.strong("Atomic basis coefficients");
-        egui::ScrollArea::vertical().max_height(190.).show_rows(
-            ui,
-            ui.text_style_height(&egui::TextStyle::Monospace),
-            w.labels.len(),
-            |ui, rows| {
-                for i in rows {
-                    ui.monospace(format!(
-                        "{:>5}  {:>16.9e}    {}",
-                        i + 1,
-                        w.orbitals[self.orbital].coefficients[i],
-                        w.labels[i]
-                    ));
-                }
-            },
-        );
+
+        // Fill the window, leaving room for the controls below (measured last frame).
+        let below_id = ui.id().with("below_coefficients");
+        let below = ui.data(|d| d.get_temp(below_id)).unwrap_or(170.);
+        egui::ScrollArea::vertical()
+            .max_height((ui.available_height() - below).max(80.))
+            .show_rows(
+                ui,
+                ui.text_style_height(&egui::TextStyle::Monospace),
+                w.labels.len(),
+                |ui, rows| {
+                    for i in rows {
+                        ui.monospace(format!(
+                            "{:>5}  {:>16.9e}    {}",
+                            i + 1,
+                            w.orbitals[self.orbital].coefficients[i],
+                            w.labels[i]
+                        ));
+                    }
+                },
+            );
+
+        let below_top = ui.cursor().top();
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.label("Local plot");
@@ -357,6 +367,12 @@ impl Item {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         }
 
+        let below_new = ui.cursor().top() - below_top;
+        if (below_new - below).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(below_id, below_new));
+            ui.ctx().request_repaint();
+        }
+
         plot
     }
 
@@ -382,66 +398,134 @@ impl Item {
     }
 }
 
+/// Makes one wavefunction the active one, inspected in its window, or none.
+fn select(items: &mut [Item], index: Option<usize>) {
+    for (i, item) in items.iter_mut().enumerate() {
+        item.inspect = index == Some(i);
+    }
+}
+
 pub(crate) fn open(state: &mut State, path: &Path) -> io::Result<()> {
-    if let Some(item) = state.wavefunctions.iter_mut().find(|i| i.path == path) {
-        item.inspect = true;
+    if let Some(i) = state.wavefunctions.iter().position(|i| i.path == path) {
+        select(&mut state.wavefunctions, Some(i));
         return Ok(());
     }
-    let mut item = Item::load(path)?;
+    let item = Item::load(path)?;
     state.update_history(
         path,
         crate::prefs::OpenType::Wavefunction,
         Some(item.title()),
     );
-    item.inspect = true;
     state.wavefunctions.push(item);
+
+    let i = state.wavefunctions.len() - 1;
+    select(&mut state.wavefunctions, Some(i));
     Ok(())
 }
 
+/// The drag-and-drop payload of a wavefunction row being rearranged.
+struct DraggedWavefunction(usize);
+
+/// Rows for open wavefunctions, like the molecule rows.
 pub(crate) fn sidebar(state: &mut State, ui: &mut Ui) {
-    let items = &mut state.wavefunctions;
-    let dialogs = &mut state.volatile.dialogs;
-    let mut closed = None;
-    if items.is_empty() {
+    if state.wavefunctions.is_empty() {
         return;
     }
-    ui.strong("Wavefunctions");
-    items.retain_mut(|item| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                let close = ui
-                    .small_button("×")
-                    .on_hover_text("Close wavefunction")
-                    .clicked();
-                if close {
-                    closed = Some(item.path.clone());
-                }
-                if ui.small_button("Save As…").clicked() {
+
+    // Applied after the loop; avoids borrow errors, and index shifts while iterating.
+    let mut toggle = None;
+    let mut close = None;
+    let mut dropped = None;
+
+    let dialogs = &mut state.volatile.dialogs;
+    for (i, item) in state.wavefunctions.iter_mut().enumerate() {
+        let title = item.title();
+        let help = format!(
+            "{}\n\nMake this wavefunction the active / selected one, and inspect its orbitals. \
+            Middle click to close it.",
+            item.path.display()
+        );
+
+        let info = RowInfo {
+            active: item.inspect,
+            type_letter: 'W',
+            type_color: volume::TYPE_COLOR,
+            type_name: "Wavefunction",
+            name: &title,
+            help: &help,
+            close_help: "Close this wavefunction.",
+        };
+
+        let drag = (
+            Id::new(("wavefunction_drag", i)),
+            DraggedWavefunction(i),
+            "Drag up or down to rearrange wavefunctions.",
+        );
+
+        let (row, clicks) = picker_row(ui, info, drag, |ui, part| match part {
+            RowPart::Buttons => {
+                if ui
+                    .button("Save")
+                    .on_hover_text("Save this wavefunction as a Molden file.")
+                    .clicked()
+                {
                     item.save_as(dialogs);
                 }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    if ui
-                        .add(egui::Button::selectable(item.inspect, item.title()).truncate())
-                        .on_hover_text(item.path.display().to_string())
-                        .clicked()
-                    {
-                        item.inspect = true;
-                    }
-                });
-                !close
-            },
-        )
-        .inner
-    });
-    if let Some(path) = closed {
+            }
+            RowPart::Body => {
+                let color = if item.inspect {
+                    Color32::WHITE
+                } else {
+                    Color32::GRAY
+                };
+
+                let w = &item.data;
+                ui.label(
+                    RichText::new(format!(
+                        "{} atoms · {} basis functions · {} orbitals",
+                        w.atoms.len(),
+                        w.labels.len(),
+                        w.orbitals.len()
+                    ))
+                    .color(color),
+                );
+            }
+        });
+
+        if clicks.select {
+            toggle = Some(i);
+        }
+        if clicks.close {
+            close = Some(i);
+        }
+
+        if let Some((dragged, after)) = row_drop::<DraggedWavefunction>(ui, &row) {
+            dropped = Some((dragged.0, i, after));
+        }
+    }
+
+    let items = &mut state.wavefunctions;
+
+    if let Some(i) = toggle {
+        let next = (!items[i].inspect).then_some(i);
+        select(items, next);
+    }
+
+    if let Some(i) = close {
+        let path = items.remove(i).path;
+
         for history in &mut state.to_save.open_history {
             if history.type_ == crate::prefs::OpenType::Wavefunction && history.path == path {
                 history.last_session = false;
             }
         }
         state.update_save_prefs();
+    } else if let Some((from, to, after)) = dropped
+        && from != to
+    {
+        let item = items.remove(from);
+        let to = if from < to { to - 1 } else { to };
+        items.insert(to + after as usize, item);
     }
 }
 
@@ -485,6 +569,7 @@ pub(crate) fn update(
             let mut open = true;
             let plot = egui::Window::new(format!("Orbital coefficients · {}", item.title()))
                 .id(egui::Id::new(("orbitals", &item.path)))
+                .default_height(640.)
                 .open(&mut open)
                 .show(ctx, |ui| item.controls(ui))
                 .and_then(|response| response.inner)

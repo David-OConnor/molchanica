@@ -29,7 +29,7 @@ use crate::{
         viridis_lut::VIRIDIS,
     },
     mol_editor,
-    mol_manip::ManipMode,
+    mol_manip::{ManipMode, ManipTarget},
     nucleic_acid_creation::{base_color, nucleotide},
     prefs::OpenType,
     render::{
@@ -951,7 +951,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
             let mut manip_active = false;
 
             match manip_mode {
-                ManipMode::Move((mol_type, i)) => match mode {
+                ManipMode::Move(ManipTarget::Mol(mol_type, i)) => match mode {
                     OperatingMode::Primary => {
                         if mol_type == mol.mol_type() && i == mol_i {
                             color = COLOR_MOL_MOVING;
@@ -966,7 +966,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
                     }
                     OperatingMode::ProteinEditor => (),
                 },
-                ManipMode::Rotate((mol_type, i)) => match mode {
+                ManipMode::Rotate(ManipTarget::Mol(mol_type, i)) => match mode {
                     OperatingMode::Primary => {
                         if mol_type == mol.mol_type() && i == mol_i {
                             color = COLOR_MOL_ROTATE;
@@ -982,7 +982,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
                     }
                     OperatingMode::ProteinEditor => (),
                 },
-                ManipMode::None => (),
+                _ => (),
             }
 
             if !manip_active {
@@ -1152,7 +1152,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
         let mut manip_active = false;
 
         match manip_mode {
-            ManipMode::Move((mol_type, i)) => match mode {
+            ManipMode::Move(ManipTarget::Mol(mol_type, i)) => match mode {
                 OperatingMode::Primary => {
                     if mol_type == mol.mol_type() && i == mol_i {
                         color_0 = COLOR_MOL_MOVING;
@@ -1174,7 +1174,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
                 }
                 OperatingMode::ProteinEditor => (),
             },
-            ManipMode::Rotate((mol_type, i)) => match mode {
+            ManipMode::Rotate(ManipTarget::Mol(mol_type, i)) => match mode {
                 OperatingMode::Primary => {
                     if mol_type == mol.mol_type() && i == mol_i {
                         color_0 = COLOR_MOL_ROTATE;
@@ -1193,7 +1193,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
                 }
                 OperatingMode::ProteinEditor => (),
             },
-            ManipMode::None => (),
+            _ => (),
         }
 
         if !manip_active {
@@ -1442,7 +1442,8 @@ pub fn draw_pocket(
 
     let manipulating_pocket = matches!(
         manip_mode,
-        ManipMode::Move((MolType::Pocket, _)) | ManipMode::Rotate((MolType::Pocket, _))
+        ManipMode::Move(ManipTarget::Mol(MolType::Pocket, _))
+            | ManipMode::Rotate(ManipTarget::Mol(MolType::Pocket, _))
     );
 
     // todo: For now, drawing the spheres we use to compute exclusion.

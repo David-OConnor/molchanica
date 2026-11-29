@@ -51,7 +51,7 @@ mod panels;
 pub mod popup;
 mod primary_actions;
 mod safety;
-mod sidebar;
+pub(crate) mod sidebar;
 pub mod util;
 
 pub(crate) use util::{QueryResult, apply_query_result};

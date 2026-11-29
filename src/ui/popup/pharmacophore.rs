@@ -14,7 +14,7 @@ use crate::{
     button, drawing,
     drawing::blend_color,
     label, mol_manip,
-    mol_manip::ManipMode,
+    mol_manip::{ManipMode, ManipTarget},
     screening::PharmacophoreScreen,
     selection::Selection,
     state::{ComputationType, PopupState, State},
@@ -334,17 +334,17 @@ pub(in crate::ui) fn pharmacophore_edit_tools(
                 let mut color_rotate = COLOR_INACTIVE;
 
                 match state.volatile.mol_manip.mode {
-                    ManipMode::Move((mol_type, _mol_i)) => {
+                    ManipMode::Move(ManipTarget::Mol(mol_type, _)) => {
                         if mol_type == MolType::Pocket {
                             color_move = COLOR_ACTIVE;
                         }
                     }
-                    ManipMode::Rotate((mol_type, _mol_i)) => {
+                    ManipMode::Rotate(ManipTarget::Mol(mol_type, _)) => {
                         if mol_type == MolType::Pocket {
                             color_rotate = COLOR_ACTIVE;
                         }
                     }
-                    ManipMode::None => (),
+                    _ => (),
                 }
 
                 // dummy API interaction.
@@ -363,7 +363,7 @@ pub(in crate::ui) fn pharmacophore_edit_tools(
                         scene,
                         &mut redraw_flags,
                         &mut false,
-                        ManipMode::Move((MolType::Pocket, 0)),
+                        ManipMode::Move(ManipTarget::Mol(MolType::Pocket, 0)),
                         updates,
                     );
                     *redraw = redraw_flags.pocket;
@@ -379,7 +379,7 @@ pub(in crate::ui) fn pharmacophore_edit_tools(
                         scene,
                         &mut redraw_flags,
                         &mut false,
-                        ManipMode::Rotate((MolType::Pocket, 0)),
+                        ManipMode::Rotate(ManipTarget::Mol(MolType::Pocket, 0)),
                         updates,
                     );
                     *redraw = redraw_flags.pocket;

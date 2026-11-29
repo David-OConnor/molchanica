@@ -16,7 +16,7 @@ use bincode::{Decode, Encode};
 use bio_files::{AtomGeneric, bond_inference::create_bonds};
 pub(crate) use cube::is_cube;
 use cube::{Cube, Kind};
-use egui::{Color32, ComboBox, Context, DragValue, RichText, Slider, SliderClamping, Ui};
+use egui::{Color32, ComboBox, Context, DragValue, Id, RichText, Slider, SliderClamping, Ui};
 use graphics::{ControlScheme, EngineUpdates, Entity, EntityUpdate, Mesh, Scene, UP_VEC, Vertex};
 use lin_alg::f32::{Quaternion, Vec3};
 use mcubes::{MarchingCubes, MeshSide};
@@ -25,11 +25,16 @@ use na_seq::Element;
 use crate::{
     cam::{VIEW_DIR_FRONT, cam_look_at_outside},
     drawing::{EntityClass, append_translucent_mesh},
+    mol_manip::{self, RigidTransform, transform_peptide_mesh},
     prefs::OpenType,
-    render::{MESH_BOND, MESH_SPHERE_MEDRES, MESH_VOLUME, set_flashlight},
+    render::{MESH_BOND, MESH_SPHERE_MEDRES, MESH_VOLUME, MESH_VOLUME_APART, set_flashlight},
+    selection::Selection,
     state::{OperatingMode, State},
-    ui::misc::opacity_slider,
-    util::clear_mol_entity_indices,
+    ui::{
+        misc::{active_color, opacity_slider},
+        sidebar::mol_picker::{RowInfo, RowPart, picker_row, row_drop},
+    },
+    util::{RedrawFlags, clear_mol_entity_indices, orbit_center},
 };
 
 const DENSITY: [u8; 3] = [85, 200, 208];
@@ -37,6 +42,9 @@ const POSITIVE: [u8; 3] = [66, 145, 250];
 const NEGATIVE: [u8; 3] = [240, 85, 89];
 const NEUTRAL: [u8; 3] = [242, 242, 242];
 pub(crate) const TYPE_COLOR: Color32 = Color32::from_rgb(85, 200, 208);
+
+/// Marks the entities of the volume drawn apart, to update them in place.
+const ID_APART: u32 = 1;
 
 #[derive(Clone, Decode, Encode)]
 pub(crate) struct SavedVolume {
@@ -154,6 +162,24 @@ impl SavedVolume {
     }
 }
 
+/// Moves and rotates the grids and atoms.
+fn place_view(view: &mut SavedVolume, t: RigidTransform) {
+    let place = |cube: &mut Cube| {
+        cube.origin = t.transform_point(cube.origin);
+        for axis in &mut cube.axes {
+            *axis = t.rotation.rotate_vec(*axis);
+        }
+        for atom in &mut cube.atoms {
+            atom.position = t.transform_point(atom.position);
+        }
+    };
+
+    place(Arc::make_mut(&mut view.grid));
+    if let Some(potential) = &mut view.potential {
+        place(Arc::make_mut(potential));
+    }
+}
+
 fn matching_density(path: &Path, potential: &Cube) -> Option<Cube> {
     let folder = path.parent()?;
     for name in ["Dt.cube", "electron-density.cube", "input.eldens.cube"] {
@@ -199,10 +225,17 @@ struct Volume {
     job: Option<mpsc::Receiver<Mesh>>,
     atoms: Vec<Entity>,
     contour_peak: f32,
+    /// Identifies the volume in edit history, as indices shift.
+    id: u64,
+    /// Moves and rotations since opening.
+    placement: RigidTransform,
+    /// The part of `placement` applied to the geometry, mesh, and atoms. The rest is drawn as an
+    /// entity transform, so dragging doesn't rebuild the mesh.
+    baked: RigidTransform,
 }
 
 impl Volume {
-    fn new(view: SavedVolume) -> Self {
+    fn new(view: SavedVolume, id: u64) -> Self {
         let atoms = atom_entities(&view.grid);
         let contour_peak = contour_peak(&view.grid, view.dataset);
 
@@ -213,7 +246,50 @@ impl Volume {
             job: None,
             atoms,
             contour_peak,
+            id,
+            placement: RigidTransform::default(),
+            baked: RigidTransform::default(),
         }
+    }
+
+    fn unbaked(&self) -> RigidTransform {
+        if self.placement == self.baked {
+            return RigidTransform::default();
+        }
+
+        self.placement.relative_to(self.baked)
+    }
+
+    /// Center and radius, as drawn.
+    fn bounds(&self) -> (Vec3, f32) {
+        let (center, radius) = self.view.bounds();
+
+        (self.unbaked().transform_point(center), radius)
+    }
+
+    /// Applies moves and rotations to the geometry, mesh, and atoms.
+    fn bake(&mut self) {
+        if self.placement == self.baked {
+            return;
+        }
+
+        let t = self.unbaked();
+        place_view(&mut self.view, t);
+
+        if let Some(mesh) = &mut self.mesh {
+            transform_peptide_mesh(mesh, t);
+        }
+        for entity in &mut self.atoms {
+            entity.position = t.transform_point(entity.position);
+            entity.orientation = t.rotation * entity.orientation;
+        }
+
+        // A surface being meshed has the old geometry.
+        if self.job.take().is_some() {
+            self.stale = true;
+        }
+
+        self.baked = self.placement;
     }
 
     /// Collect a finished surface, and start meshing if settings changed. Returns true when a
@@ -254,18 +330,71 @@ pub(crate) struct Volumes {
     pub active: Option<usize>,
     dirty: bool,
     drawn: bool,
+    next_id: u64,
+    /// The volume being moved or rotated, drawn apart from the others.
+    apart: Option<usize>,
+    /// A placement changed; entity transforms need updating.
+    moved: bool,
 }
 
 impl Volumes {
     pub fn push(&mut self, volume: SavedVolume) -> usize {
-        self.items.push(Volume::new(volume));
+        self.items.push(Volume::new(volume, self.next_id));
+        self.next_id += 1;
         self.dirty = true;
 
         self.items.len() - 1
     }
 
-    pub fn saved(&self) -> impl Iterator<Item = &SavedVolume> {
-        self.items.iter().map(|volume| &volume.view)
+    /// Edit-history key, center, and placement.
+    pub fn placement(&self, i: usize) -> Option<(String, Vec3, RigidTransform)> {
+        let volume = self.items.get(i)?;
+
+        Some((volume.id.to_string(), volume.bounds().0, volume.placement))
+    }
+
+    /// Returns false if `key` no longer identifies volume `i`.
+    pub fn set_placement(&mut self, i: usize, key: &str, placement: RigidTransform) -> bool {
+        let Some(volume) = self.items.get_mut(i).filter(|v| v.id.to_string() == key) else {
+            return false;
+        };
+
+        volume.placement = placement;
+        self.moved = true;
+
+        true
+    }
+
+    pub fn center(&self, i: usize) -> Option<Vec3> {
+        self.items.get(i).map(|volume| volume.bounds().0)
+    }
+
+    /// Moves volume `from` before or after volume `to`.
+    fn reorder(&mut self, from: usize, to: usize, after: bool) {
+        let len = self.items.len();
+        if from == to || from >= len || to >= len {
+            return;
+        }
+
+        let active_id = self.active.map(|i| self.items[i].id);
+
+        let volume = self.items.remove(from);
+        let to = if from < to { to - 1 } else { to };
+        self.items.insert(to + after as usize, volume);
+
+        self.active = active_id.and_then(|id| self.items.iter().position(|v| v.id == id));
+    }
+
+    /// Includes moves not yet applied to the geometry.
+    pub fn saved(&self) -> impl Iterator<Item = SavedVolume> {
+        self.items.iter().map(|volume| {
+            let mut view = volume.view.clone();
+            if volume.placement != volume.baked {
+                place_view(&mut view, volume.unbaked());
+            }
+
+            view
+        })
     }
 
     pub fn restore(views: Vec<SavedVolume>, active: Option<usize>) -> io::Result<Self> {
@@ -286,14 +415,12 @@ impl Volumes {
     }
 
     pub fn active_bounds(&self) -> Option<(Vec3, f32)> {
-        self.items
-            .get(self.active?)
-            .map(|volume| volume.view.bounds())
+        self.items.get(self.active?).map(Volume::bounds)
     }
 
     pub fn visible_positions(&self) -> impl Iterator<Item = Vec3> + '_ {
         self.items.iter().filter(|v| v.view.visible).flat_map(|v| {
-            let (center, radius) = v.view.bounds();
+            let (center, radius) = v.bounds();
             let x = Vec3::new(radius, 0., 0.);
             let y = Vec3::new(0., radius, 0.);
             let z = Vec3::new(0., 0., radius);
@@ -350,20 +477,28 @@ pub(crate) fn show_sampled(
     focus(state, scene, updates, i);
 }
 
-fn focus(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates, index: usize) {
-    let (center, radius) = state.volumes.items[index].view.bounds();
+/// Makes a volume the active one, and orbits around it.
+fn select(state: &mut State, scene: &mut Scene, index: usize) {
     state.volumes.active = Some(index);
     state.volatile.active_mol = None;
     state.volatile.active_seq = None;
     state.volatile.orbit_center = None;
-    state.ui.selection = crate::selection::Selection::None;
+    state.ui.selection = Selection::None;
     state.ui.seq_selection.clear();
+
+    if let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme {
+        *center = orbit_center(state);
+    }
+}
+
+/// Selects a volume, and frames it.
+fn focus(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates, index: usize) {
+    let (center, radius) = state.volumes.items[index].bounds();
+    select(state, scene, index);
+
     state.ui.cam_snapshot = None;
     let distance = crate::cam::frame_dist(&scene.camera, radius);
     cam_look_at_outside(&mut scene.camera, center, center + VIEW_DIR_FRONT, distance);
-    if let ControlScheme::Arc { center: orbit } = &mut scene.input_settings.control_scheme {
-        *orbit = center;
-    }
 
     crate::cam::set_fog(state, &mut scene.camera);
     set_flashlight(scene);
@@ -388,10 +523,15 @@ pub(crate) fn close(state: &mut State, scene: &mut Scene, index: usize) {
     state.update_save_prefs();
 }
 
+/// The drag-and-drop payload of a volume map row being rearranged.
+struct DraggedVolume(usize);
+
+/// Rows for open volume maps, like the molecule rows.
 pub(crate) fn sidebar(
     state: &mut State,
     scene: &mut Scene,
     updates: &mut EngineUpdates,
+    redraw: &mut RedrawFlags,
     ui: &mut Ui,
 ) {
     if state.volumes.items.is_empty() {
@@ -401,53 +541,125 @@ pub(crate) fn sidebar(
         state.volumes.active = None;
     }
 
-    ui.label(RichText::new("Volume maps").strong());
-    let mut focus_index = None;
+    // Applied after the loop; avoids borrow errors, and index shifts while iterating.
+    let mut select_index = None;
+    let mut cam_index = None;
     let mut close_index = None;
+    let mut dropped = None;
     let mut changed = false;
-    for (index, volume) in state.volumes.items.iter_mut().enumerate() {
-        ui.push_id(("cube", index), |ui| {
-            let active = state.volumes.active == Some(index);
-            let view = &mut volume.view;
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("C").color(TYPE_COLOR).strong())
-                    .on_hover_text(view.label());
-                if ui
-                    .selectable_label(active, view.name())
-                    .on_hover_text(view.path.display().to_string())
-                    .clicked()
-                {
-                    focus_index = Some(index);
+
+    let volumes = &mut state.volumes;
+    for (i, volume) in volumes.items.iter_mut().enumerate() {
+        let active = volumes.active == Some(i);
+        let name = volume.view.name();
+        let help = format!(
+            "{}\n\nMake this volume map the active / selected one. Middle click to close it.",
+            volume.view.path.display()
+        );
+
+        let info = RowInfo {
+            active,
+            type_letter: 'V',
+            type_color: TYPE_COLOR,
+            type_name: volume.view.label(),
+            name: &name,
+            help: &help,
+            close_help: "Close this volume map.",
+        };
+
+        let drag = (
+            Id::new(("volume_drag", i)),
+            DraggedVolume(i),
+            "Drag up or down to rearrange volume maps.",
+        );
+
+        let row = ui.push_id(("volume", i), |ui| {
+            picker_row(ui, info, drag, |ui, part| match part {
+                RowPart::Buttons => {
+                    let vis_text = if volume.view.visible {
+                        "Visible"
+                    } else {
+                        "Hidden"
+                    };
+
+                    if ui
+                        .button(RichText::new("👁").color(active_color(volume.view.visible)))
+                        .on_hover_text(format!("{vis_text}. Click to show or hide."))
+                        .clicked()
+                    {
+                        volume.view.visible = !volume.view.visible;
+                        changed = true;
+                    }
+
+                    if ui
+                        .button("Cam")
+                        .on_hover_text("Move camera near this volume map, looking at it.")
+                        .clicked()
+                    {
+                        cam_index = Some(i);
+                    }
                 }
-                if ui
-                    .selectable_label(view.visible, "👁")
-                    .on_hover_text("Show or hide this Cube map")
-                    .clicked()
-                {
-                    view.visible = !view.visible;
-                    changed = true;
+                RowPart::Body => {
+                    if active {
+                        let (update, remesh) =
+                            settings_ui(&mut volume.view, &mut volume.contour_peak, ui);
+                        changed |= update;
+                        volume.stale |= remesh;
+                    }
                 }
-                if ui
-                    .small_button("×")
-                    .on_hover_text("Close this Cube map")
-                    .clicked()
-                {
-                    close_index = Some(index);
-                }
-            });
-            if active {
-                let (update, remesh) = settings_ui(view, &mut volume.contour_peak, ui);
-                changed |= update;
-                volume.stale |= remesh;
-            }
+            })
         });
+        let (row, clicks) = row.inner;
+
+        if clicks.select {
+            select_index = Some(i);
+        }
+        if clicks.close {
+            close_index = Some(i);
+        }
+
+        if let Some((dragged, after)) = row_drop::<DraggedVolume>(ui, &row) {
+            dropped = Some((dragged.0, i, after));
+        }
     }
+
     state.volumes.dirty |= changed;
-    if let Some(index) = focus_index {
-        focus(state, scene, updates, index);
+
+    // Closing or rearranging shifts the indices that manipulation uses.
+    if (close_index.is_some() || dropped.is_some())
+        && state.volatile.mol_manip.mode.volume().is_some()
+    {
+        mol_manip::end_transform(state, scene, false, redraw, updates);
     }
-    if let Some(index) = close_index {
-        close(state, scene, index);
+
+    // Selecting a volume clears the active molecule and atom selection, which are drawn
+    // highlighted.
+    if (select_index.is_some() || cam_index.is_some())
+        && (state.volatile.active_mol.is_some() || state.ui.selection != Selection::None)
+    {
+        redraw.set_all();
+    }
+
+    if let Some(i) = select_index {
+        if state.volumes.active == Some(i) {
+            state.volumes.active = None;
+
+            if let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme {
+                *center = orbit_center(state);
+            }
+        } else {
+            select(state, scene, i);
+        }
+    }
+
+    if let Some(i) = cam_index {
+        focus(state, scene, updates, i);
+    }
+
+    if let Some(i) = close_index {
+        close(state, scene, i);
+    } else if let Some((from, to, after)) = dropped {
+        state.volumes.reorder(from, to, after);
     }
 }
 
@@ -672,6 +884,106 @@ fn surface(view: &SavedVolume) -> Mesh {
     mesh
 }
 
+impl Volumes {
+    /// Rebuilds volume meshes and entities. The volume being moved or rotated gets its own mesh,
+    /// so dragging only changes its entity transforms.
+    fn draw(&self, scene: &mut Scene, show: bool) {
+        scene
+            .entities
+            .retain(|entity| entity.class != EntityClass::Volume as u32);
+
+        let mut combined = Mesh::default();
+        let mut apart = Mesh::default();
+
+        if show {
+            let mut geometry: Vec<&Cube> = Vec::new();
+            for (i, volume) in self.items.iter().enumerate() {
+                if !volume.view.visible {
+                    continue;
+                }
+
+                let is_apart = self.apart == Some(i);
+
+                if let Some(mesh) = &volume.mesh {
+                    let target = if is_apart { &mut apart } else { &mut combined };
+                    append_translucent_mesh(target, mesh, volume.view.opacity);
+                }
+
+                if !volume.view.show_atoms {
+                    continue;
+                }
+
+                if is_apart {
+                    scene
+                        .entities
+                        .extend(volume.atoms.iter().map(|atom| Entity {
+                            id: ID_APART,
+                            ..atom.clone()
+                        }));
+                } else if !geometry
+                    .iter()
+                    .any(|grid| volume.view.grid.matches_grid(grid))
+                {
+                    scene.entities.extend_from_slice(&volume.atoms);
+                    geometry.push(&volume.view.grid);
+                }
+            }
+
+            for (mesh_i, mesh, id) in [
+                (MESH_VOLUME, &combined, 0),
+                (MESH_VOLUME_APART, &apart, ID_APART),
+            ] {
+                if mesh.indices.is_empty() {
+                    continue;
+                }
+
+                let mut entity = Entity::new(
+                    mesh_i,
+                    Vec3::new_zero(),
+                    Quaternion::new_identity(),
+                    1.,
+                    (1., 1., 1.),
+                    0.25,
+                );
+                entity.class = EntityClass::Volume as u32;
+                entity.id = id;
+                // Select the translucent pass. Surface alpha comes from each vertex.
+                entity.opacity = 0.5;
+                scene.entities.push(entity);
+            }
+
+            self.place_apart(scene);
+        }
+
+        scene.meshes[MESH_VOLUME] = combined;
+        scene.meshes[MESH_VOLUME_APART] = apart;
+    }
+
+    /// Moves the entities of the volume drawn apart to its placement.
+    fn place_apart(&self, scene: &mut Scene) {
+        let Some(volume) = self.apart.and_then(|i| self.items.get(i)) else {
+            return;
+        };
+
+        let t = volume.unbaked();
+        let mut atoms = volume.atoms.iter();
+
+        for entity in scene
+            .entities
+            .iter_mut()
+            .filter(|e| e.class == EntityClass::Volume as u32 && e.id == ID_APART)
+        {
+            if entity.mesh == MESH_VOLUME_APART {
+                entity.position = t.translation;
+                entity.orientation = t.rotation;
+            } else if let Some(atom) = atoms.next() {
+                entity.position = t.transform_point(atom.position);
+                entity.orientation = t.rotation * atom.orientation;
+            }
+        }
+    }
+}
+
 pub(crate) fn sync_scene(
     state: &mut State,
     scene: &mut Scene,
@@ -679,67 +991,60 @@ pub(crate) fn sync_scene(
     ctx: &Context,
 ) {
     let viewing = state.volatile.operating_mode == OperatingMode::Primary;
-    let show = viewing && state.volumes.items.iter().any(|v| v.view.visible);
-    if show {
-        for volume in state.volumes.items.iter_mut().filter(|v| v.view.visible) {
-            state.volumes.dirty |= volume.update_mesh(ctx);
+    let volumes = &mut state.volumes;
+
+    let apart = state
+        .volatile
+        .mol_manip
+        .mode
+        .volume()
+        .filter(|&i| i < volumes.items.len());
+
+    if apart != volumes.apart {
+        volumes.apart = apart;
+        volumes.dirty = true;
+    }
+
+    for (i, volume) in volumes.items.iter_mut().enumerate() {
+        if apart != Some(i) && volume.placement != volume.baked {
+            volume.bake();
+            volumes.dirty = true;
         }
     }
-    if !state.volumes.dirty && !state.volumes.drawn && !show {
+
+    let show = viewing && volumes.items.iter().any(|v| v.view.visible);
+    if show {
+        for volume in volumes.items.iter_mut().filter(|v| v.view.visible) {
+            volumes.dirty |= volume.update_mesh(ctx);
+        }
+    }
+    if !volumes.dirty && !volumes.drawn && !show {
+        volumes.moved = false;
         return;
     }
+
     let lost = show
         && matches!(updates.entities, EntityUpdate::All)
         && !scene
             .entities
             .iter()
             .any(|entity| entity.class == EntityClass::Volume as u32);
-    if !state.volumes.dirty && show == state.volumes.drawn && !lost {
+
+    if !volumes.dirty && show == volumes.drawn && !lost {
+        if volumes.moved && show {
+            volumes.place_apart(scene);
+            updates.entities.push_class(EntityClass::Volume as u32);
+        }
+        volumes.moved = false;
+
         return;
     }
 
-    scene
-        .entities
-        .retain(|entity| entity.class != EntityClass::Volume as u32);
-    let mut combined = Mesh::default();
-    if show {
-        let mut geometry: Vec<&Cube> = Vec::new();
-        for volume in &mut state.volumes.items {
-            if !volume.view.visible {
-                continue;
-            }
+    volumes.draw(scene, show);
+    volumes.dirty = false;
+    volumes.moved = false;
+    volumes.drawn = show;
 
-            if let Some(mesh) = &volume.mesh {
-                append_translucent_mesh(&mut combined, mesh, volume.view.opacity);
-            }
-            if volume.view.show_atoms
-                && !geometry
-                    .iter()
-                    .any(|grid| volume.view.grid.matches_grid(grid))
-            {
-                scene.entities.extend_from_slice(&volume.atoms);
-                geometry.push(&volume.view.grid);
-            }
-        }
-        if !combined.indices.is_empty() {
-            let mut entity = Entity::new(
-                MESH_VOLUME,
-                Vec3::new_zero(),
-                Quaternion::new_identity(),
-                1.,
-                (1., 1., 1.),
-                0.25,
-            );
-            entity.class = EntityClass::Volume as u32;
-            // Select the translucent pass. Surface alpha comes from each vertex.
-            entity.opacity = 0.5;
-            scene.entities.push(entity);
-        }
-    }
-
-    state.volumes.dirty = false;
-    state.volumes.drawn = show;
-    scene.meshes[MESH_VOLUME] = combined;
     clear_mol_entity_indices(state, None);
     updates.entities = EntityUpdate::All;
     updates.meshes = true;

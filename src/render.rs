@@ -37,7 +37,7 @@ pub const MESH_SPHERE_LOWRES: usize = 3;
 pub const MESH_SPHERE_MEDRES: usize = 4;
 pub const MESH_DOCKING_BOX: usize = 5;
 pub const MESH_PEP_SOLVENT_SURFACE: usize = 6; // Van Der Waals surface.
-// pub const MESH_DOCKING_SURFACE: usize = 7;
+pub const MESH_VOLUME_APART: usize = 7; // The volume map being moved or rotated.
 pub const MESH_DENSITY_SURFACE: usize = 8;
 pub const MESH_SECONDARY_STRUCTURE: usize = 9; // Active peptide ribbon.
 pub const MESH_OTHER_RIBBONS: usize = 10; // Combined ribbons for other open peptides.
@@ -217,7 +217,7 @@ pub fn render(state: State) {
             Mesh::new_sphere(1., 2), // med-res sphere
             Mesh::new_box(1., 1., 1.),
             Mesh::new_box(1., 1., 1.), // Placeholder for VDW/SA surface; populated later.
-            Mesh::new_box(1., 1., 1.), // Placeholder for docking site surface; populated later.
+            Mesh::default(),           // Volume map being moved or rotated.
             Mesh::default(),           // Crystallographic isosurfaces.
             Mesh::new_box(1., 1., 1.), // Placeholder for secondary structure surface; populated later.
             Mesh::default(),           // Ribbons for other open peptides.

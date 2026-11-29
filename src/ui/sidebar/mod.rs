@@ -22,7 +22,7 @@ use crate::{
         viewer,
         viewer::ViewerMolSet,
     },
-    mol_manip::{ManipMode, set_manip},
+    mol_manip::{ManipMode, ManipTarget, active_target, set_manip},
     pocket_render::PocketRender,
     properties::{crystal, logp, sol_shrinking_box, water_sol, water_sol_mix},
     state::{MetadataTarget, OperatingMode, State},
@@ -177,7 +177,7 @@ fn manip_toolbar(
     engine_updates: &mut EngineUpdates,
 ) {
     ui.horizontal(|ui| {
-        let Some((active_mol_type, active_mol_i)) = state.volatile.active_mol else {
+        let Some(target) = active_target(state) else {
             return;
         };
 
@@ -186,17 +186,9 @@ fn manip_toolbar(
             let mut color_rotate = COLOR_INACTIVE;
 
             match state.volatile.mol_manip.mode {
-                ManipMode::Move((mol_type, mol_i)) => {
-                    if mol_type == active_mol_type && mol_i == active_mol_i {
-                        color_move = COLOR_ACTIVE;
-                    }
-                }
-                ManipMode::Rotate((mol_type, mol_i)) => {
-                    if mol_type == active_mol_type && mol_i == active_mol_i {
-                        color_rotate = COLOR_ACTIVE;
-                    }
-                }
-                ManipMode::None => (),
+                ManipMode::Move(t) if t == target => color_move = COLOR_ACTIVE,
+                ManipMode::Rotate(t) if t == target => color_rotate = COLOR_ACTIVE,
+                _ => (),
             }
 
             // ✥ doesn't work in EGUI.
@@ -207,7 +199,7 @@ fn manip_toolbar(
                 "M: move. Drag an axis or plane. X/Y/Z and a number: Å. Shift: fine. Ctrl: snap. Enter: accept. Esc: cancel."
             ).clicked() {
                 set_manip(state, scene, redraw, &mut false,
-                          ManipMode::Move((active_mol_type, active_mol_i)), engine_updates);
+                          ManipMode::Move(target), engine_updates);
             }
 
             if button!(
@@ -218,9 +210,14 @@ fn manip_toolbar(
             ).clicked() {
                 set_manip(state,
                           scene, redraw, &mut false,
-                          ManipMode::Rotate((active_mol_type, active_mol_i)), engine_updates, );
+                          ManipMode::Rotate(target), engine_updates, );
             }
         }
+
+        // The rest are for molecules only.
+        let ManipTarget::Mol(active_mol_type, active_mol_i) = target else {
+            return;
+        };
 
         let mut pocket_mesh_stale = false;
         let mut add_copy = false;

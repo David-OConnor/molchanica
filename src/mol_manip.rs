@@ -25,23 +25,24 @@ use crate::{
 };
 
 #[derive(Clone, Copy)]
-enum PeptideMeshDelta {
+pub(crate) enum RigidDelta {
     Translate(Vec3),
     Rotate { rotation: Quaternion, pivot: Vec3 },
 }
 
-/// Accumulated world-space transform from a cached peptide mesh to the current atom positions.
+/// Accumulated world-space transform, e.g. from a cached peptide mesh to the current atom
+/// positions, or of a volume map from its stored geometry.
 ///
-/// Ribbon and surface meshes are expensive, but peptide manipulation is rigid. Keeping this
+/// Ribbon, surface, and volume meshes are expensive, but manipulation is rigid. Keeping this
 /// transform on their render entities avoids rebuilding and re-uploading every vertex for each
 /// mouse event.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PeptideMeshTransform {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RigidTransform {
     pub(crate) rotation: Quaternion,
     pub(crate) translation: Vec3,
 }
 
-impl Default for PeptideMeshTransform {
+impl Default for RigidTransform {
     fn default() -> Self {
         Self {
             rotation: Quaternion::new_identity(),
@@ -50,13 +51,13 @@ impl Default for PeptideMeshTransform {
     }
 }
 
-impl PeptideMeshTransform {
-    fn apply_delta(&mut self, delta: PeptideMeshDelta) {
+impl RigidTransform {
+    pub(crate) fn apply_delta(&mut self, delta: RigidDelta) {
         match delta {
-            PeptideMeshDelta::Translate(translation) => {
+            RigidDelta::Translate(translation) => {
                 self.translation += translation;
             }
-            PeptideMeshDelta::Rotate { rotation, pivot } => {
+            RigidDelta::Rotate { rotation, pivot } => {
                 self.rotation = (rotation * self.rotation).to_normalized();
                 self.translation = rotation.rotate_vec(self.translation - pivot) + pivot;
             }
@@ -66,11 +67,21 @@ impl PeptideMeshTransform {
     pub(crate) fn transform_point(self, point: Vec3) -> Vec3 {
         self.rotation.rotate_vec(point) + self.translation
     }
+
+    /// The transform from `from` to this one.
+    pub(crate) fn relative_to(self, from: Self) -> Self {
+        let rotation = (self.rotation * from.rotation.inverse()).to_normalized();
+
+        Self {
+            rotation,
+            translation: self.translation - rotation.rotate_vec(from.translation),
+        }
+    }
 }
 
 /// Transform a mesh copy for CPU-side operations such as surface coloring. Manipulation itself
 /// uses the much cheaper entity transform and does not mutate or upload the cached mesh.
-pub(crate) fn transform_peptide_mesh(mesh: &mut Mesh, transform: PeptideMeshTransform) -> bool {
+pub(crate) fn transform_peptide_mesh(mesh: &mut Mesh, transform: RigidTransform) -> bool {
     if mesh.vertices.is_empty() {
         return false;
     }
@@ -90,7 +101,7 @@ fn record_cached_peptide_mesh_transform(
     state: &mut State,
     ss_mesh_created: bool,
     sas_mesh_created: bool,
-    delta: PeptideMeshDelta,
+    delta: RigidDelta,
 ) {
     let manip = &mut state.volatile.mol_manip;
     manip.peptide_mesh_manip_pending = true;
@@ -160,7 +171,7 @@ fn handle_cached_peptide_mesh_delta(
     scene: &mut Scene,
     ss_mesh_created: bool,
     sas_mesh_created: bool,
-    delta: PeptideMeshDelta,
+    delta: RigidDelta,
     redraw: &mut RedrawFlags,
     updates: &mut EngineUpdates,
 ) {
@@ -192,21 +203,53 @@ pub fn finish_peptide_mesh_manipulation(state: &mut State, redraw: &mut RedrawFl
     }
 }
 
+/// What a move or rotation applies to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ManipTarget {
+    /// In the molecule editor, the index is of the atom moved, or bond rotated.
+    Mol(MolType, usize),
+    /// By index.
+    Volume(usize),
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub enum ManipMode {
     #[default]
     None,
-    Move((MolType, usize)),
-    Rotate((MolType, usize)),
+    Move(ManipTarget),
+    Rotate(ManipTarget),
 }
 
 impl ManipMode {
-    pub(crate) fn target(self) -> Option<(MolType, usize)> {
+    pub(crate) fn target(self) -> Option<ManipTarget> {
         match self {
             Self::Move(target) | Self::Rotate(target) => Some(target),
             Self::None => None,
         }
     }
+
+    pub(crate) fn mol(self) -> Option<(MolType, usize)> {
+        match self.target()? {
+            ManipTarget::Mol(mol_type, i) => Some((mol_type, i)),
+            ManipTarget::Volume(_) => None,
+        }
+    }
+
+    pub(crate) fn volume(self) -> Option<usize> {
+        match self.target()? {
+            ManipTarget::Volume(i) => Some(i),
+            ManipTarget::Mol(..) => None,
+        }
+    }
+}
+
+/// The active molecule or volume map: what M and R move and rotate in the primary view.
+pub(crate) fn active_target(state: &State) -> Option<ManipTarget> {
+    state
+        .volatile
+        .active_mol
+        .map(|(mol_type, i)| ManipTarget::Mol(mol_type, i))
+        .or_else(|| state.volumes.active.map(ManipTarget::Volume))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,6 +312,8 @@ pub(crate) struct Pose {
     topology: u64,
     object_key: String,
     gizmo_orientation: Quaternion,
+    /// Volume maps only. `positions` then holds the map's center, as the pivot.
+    placement: Option<RigidTransform>,
 }
 
 #[derive(Clone, Debug)]
@@ -312,8 +357,8 @@ pub struct MolManip {
     pub(crate) snap: bool,
     pub(crate) pixels_per_point: f32,
     session: Option<TransformSession>,
-    pub(crate) ribbon_mesh_transform: PeptideMeshTransform,
-    pub(crate) surface_mesh_transform: PeptideMeshTransform,
+    pub(crate) ribbon_mesh_transform: RigidTransform,
+    pub(crate) surface_mesh_transform: RigidTransform,
     pub(crate) peptide_mesh_manip_pending: bool,
 }
 
@@ -331,15 +376,15 @@ impl Default for MolManip {
             snap: false,
             pixels_per_point: 1.,
             session: None,
-            ribbon_mesh_transform: PeptideMeshTransform::default(),
-            surface_mesh_transform: PeptideMeshTransform::default(),
+            ribbon_mesh_transform: RigidTransform::default(),
+            surface_mesh_transform: RigidTransform::default(),
             peptide_mesh_manip_pending: false,
         }
     }
 }
 
 fn target_mol(state: &State, mode: ManipMode, op: OperatingMode) -> Option<&MoleculeCommon> {
-    let (kind, i) = mode.target()?;
+    let (kind, i) = mode.mol()?;
 
     match op {
         OperatingMode::Primary => match kind {
@@ -370,7 +415,7 @@ fn target_mol_mut(
     mode: ManipMode,
     op: OperatingMode,
 ) -> Option<&mut MoleculeCommon> {
-    let (kind, i) = mode.target()?;
+    let (kind, i) = mode.mol()?;
 
     match op {
         OperatingMode::Primary => match kind {
@@ -414,6 +459,22 @@ impl Pose {
 
     pub(crate) fn capture(state: &State, mode: ManipMode) -> Option<Self> {
         let op = state.volatile.operating_mode;
+
+        if let Some(i) = mode.volume() {
+            let (key, center, placement) = state.volumes.placement(i)?;
+
+            return Some(Self {
+                mode,
+                operating_mode: op,
+                positions: vec![center.into()],
+                atom_positions: Vec::new(),
+                topology: 0,
+                object_key: key,
+                gizmo_orientation: state.volatile.mol_manip.gizmo_orientation,
+                placement: Some(placement),
+            });
+        }
+
         let mol = target_mol(state, mode, op)?;
         if mol.atom_posits.is_empty() {
             return None;
@@ -431,10 +492,19 @@ impl Pose {
             topology: Self::topology(mol),
             object_key: mol.ident.clone(),
             gizmo_orientation: state.volatile.mol_manip.gizmo_orientation,
+            placement: None,
         })
     }
 
     pub(crate) fn matches(&self, state: &State) -> bool {
+        if let (Some(i), Some(placement)) = (self.mode.volume(), self.placement) {
+            return state.volatile.operating_mode == self.operating_mode
+                && state
+                    .volumes
+                    .placement(i)
+                    .is_some_and(|(key, _, p)| key == self.object_key && p == placement);
+        }
+
         state.volatile.operating_mode == self.operating_mode
             && target_mol(state, self.mode, self.operating_mode).is_some_and(|m| {
                 m.ident == self.object_key
@@ -484,7 +554,7 @@ fn ensure_session(state: &mut State) -> bool {
 }
 
 fn update_pocket_and_bonds(state: &mut State, mode: ManipMode) {
-    if let Some((MolType::Pocket, i)) = mode.target() {
+    if let Some((MolType::Pocket, i)) = mode.mol() {
         match state.volatile.operating_mode {
             OperatingMode::Primary => {
                 if let Some(p) = state.pockets.get_mut(i) {
@@ -505,6 +575,13 @@ fn update_pocket_and_bonds(state: &mut State, mode: ManipMode) {
 }
 
 pub(crate) fn restore_pose(state: &mut State, pose: &Pose, redraw: &mut RedrawFlags) {
+    if let (Some(i), Some(placement)) = (pose.mode.volume(), pose.placement) {
+        state.volumes.set_placement(i, &pose.object_key, placement);
+        state.volatile.mol_manip.gizmo_orientation = pose.gizmo_orientation;
+
+        return;
+    }
+
     if let Some(mol) = target_mol_mut(state, pose.mode, pose.operating_mode) {
         if mol.ident != pose.object_key || Pose::topology(mol) != pose.topology {
             return;
@@ -516,9 +593,9 @@ pub(crate) fn restore_pose(state: &mut State, pose: &Pose, redraw: &mut RedrawFl
         }
     }
     state.volatile.mol_manip.gizmo_orientation = pose.gizmo_orientation;
-    if matches!(pose.mode.target(), Some((MolType::Peptide, _))) {
-        state.volatile.mol_manip.ribbon_mesh_transform = PeptideMeshTransform::default();
-        state.volatile.mol_manip.surface_mesh_transform = PeptideMeshTransform::default();
+    if matches!(pose.mode.mol(), Some((MolType::Peptide, _))) {
+        state.volatile.mol_manip.ribbon_mesh_transform = RigidTransform::default();
+        state.volatile.mol_manip.surface_mesh_transform = RigidTransform::default();
         state.volatile.flags.ss_mesh_created = false;
         state.volatile.flags.sas_mesh_created = false;
         state.volatile.flags.update_ss_mesh = true;
@@ -529,15 +606,37 @@ pub(crate) fn restore_pose(state: &mut State, pose: &Pose, redraw: &mut RedrawFl
         state.volatile.thread_receivers.peptide_mesh_coloring = None;
     }
     update_pocket_and_bonds(state, pose.mode);
-    if let Some((kind, _)) = pose.mode.target() {
+    if let Some((kind, _)) = pose.mode.mol() {
         redraw.set(kind);
     }
 }
 
 pub(crate) fn apply_values(state: &mut State, before: &Pose, values: &TransformValues) -> bool {
+    if let (Some(i), Some(mut placement)) = (before.mode.volume(), before.placement) {
+        placement.apply_delta(match before.mode {
+            ManipMode::Move(_) => RigidDelta::Translate(values.translation.into()),
+            _ => RigidDelta::Rotate {
+                rotation: values.rotation.into(),
+                pivot: before.pivot().into(),
+            },
+        });
+
+        if !state
+            .volumes
+            .set_placement(i, &before.object_key, placement)
+        {
+            return false;
+        }
+
+        state.volatile.mol_manip.gizmo_orientation =
+            (Quaternion::from(values.rotation) * before.gizmo_orientation).to_normalized();
+
+        return true;
+    }
+
     if before.operating_mode == OperatingMode::MolEditor
         && state.mol_editor.md.running
-        && let ManipMode::Move((MolType::Ligand, i)) = before.mode
+        && let ManipMode::Move(ManipTarget::Mol(MolType::Ligand, i)) = before.mode
     {
         let mol = &state.mol_editor.mol.common;
         if state.mol_editor.md.pinned_atoms.contains(&i)
@@ -570,7 +669,7 @@ pub(crate) fn apply_values(state: &mut State, before: &Pose, values: &TransformV
     }
 
     mol.atom_posits.clone_from(&before.positions);
-    let (kind, index) = before.mode.target().unwrap();
+    let (kind, index) = before.mode.mol().unwrap();
     match before.mode {
         ManipMode::Move(_) => {
             if before.operating_mode == OperatingMode::MolEditor && kind == MolType::Ligand {
@@ -651,7 +750,7 @@ fn preview(
     let bond = state.volatile.operating_mode == OperatingMode::MolEditor
         && matches!(
             state.volatile.mol_manip.mode,
-            ManipMode::Rotate((MolType::Ligand, _))
+            ManipMode::Rotate(ManipTarget::Mol(MolType::Ligand, _))
         );
     let Some(mut session) = state.volatile.mol_manip.session.take() else {
         return;
@@ -712,14 +811,15 @@ fn preview(
         }
         ManipMode::None => (),
     }
-    if apply_values(state, &session.before, values) {
-        let (kind, i) = session.before.mode.target().unwrap();
+    if apply_values(state, &session.before, values)
+        && let Some((kind, i)) = session.before.mode.mol()
+    {
         if kind == MolType::Peptide && state.peptide_for_tools_i() == Some(i) {
             let delta = match session.before.mode {
                 ManipMode::Move(_) => {
-                    PeptideMeshDelta::Translate((values.translation - old.translation).into())
+                    RigidDelta::Translate((values.translation - old.translation).into())
                 }
-                _ => PeptideMeshDelta::Rotate {
+                _ => RigidDelta::Rotate {
                     rotation: (values.rotation * old.rotation.inverse()).into(),
                     pivot: session.before.pivot().into(),
                 },
@@ -783,7 +883,7 @@ pub(crate) fn begin_drag(state: &mut State, scene: &Scene, handle: Option<Handle
     }
     let before = &manip.session.as_ref().unwrap().before;
     manip.pivot = Some(match before.mode {
-        ManipMode::Move((MolType::Ligand, i))
+        ManipMode::Move(ManipTarget::Mol(MolType::Ligand, i))
             if state.volatile.operating_mode == OperatingMode::MolEditor =>
         {
             before.positions[i].into()
@@ -932,7 +1032,8 @@ pub(crate) fn finish_drag(state: &mut State, redraw: &mut RedrawFlags) {
         && session.before.mode == state.volatile.mol_manip.mode
         && session.before.operating_mode == state.volatile.operating_mode
         && let Some(after) = Pose::capture(state, session.before.mode)
-        && after.positions != session.before.positions
+        && (after.positions != session.before.positions
+            || after.placement != session.before.placement)
     {
         state
             .volatile
@@ -956,7 +1057,7 @@ fn finish_pocket(
     redraw: &mut RedrawFlags,
     updates: &mut EngineUpdates,
 ) {
-    let Some((MolType::Pocket, i)) = mode.target() else {
+    let Some((MolType::Pocket, i)) = mode.mol() else {
         return;
     };
     let pocket = if state.volatile.operating_mode == OperatingMode::MolEditor {
@@ -997,7 +1098,7 @@ pub(crate) fn end_transform(
 
     let imd_pull = state.volatile.operating_mode == OperatingMode::MolEditor
         && state.mol_editor.md.running
-        && matches!(mode, ManipMode::Move((MolType::Ligand, _)));
+        && matches!(mode, ManipMode::Move(ManipTarget::Mol(MolType::Ligand, _)));
     if cancel && !imd_pull {
         if let Some(session) = state.volatile.mol_manip.session.take()
             && !session.before.matches(state)
@@ -1188,19 +1289,21 @@ pub fn set_manip(
     let previous = state.volatile.mol_manip.mode;
     let op = state.volatile.operating_mode;
     let target = match op {
-        OperatingMode::Primary => state.volatile.active_mol,
+        OperatingMode::Primary => active_target(state),
         OperatingMode::MolEditor => {
             if matches!(state.volatile.active_mol, Some((MolType::Pocket, _))) {
-                Some((MolType::Pocket, 0))
+                Some(ManipTarget::Mol(MolType::Pocket, 0))
             } else {
                 match &state.ui.selection {
                     Selection::AtomLig((_, i)) if matches!(requested, ManipMode::Move(_)) => {
-                        Some((MolType::Ligand, *i))
+                        Some(ManipTarget::Mol(MolType::Ligand, *i))
                     }
                     Selection::AtomsLig((_, indices))
                         if matches!(requested, ManipMode::Move(_)) =>
                     {
-                        indices.first().map(|i| (MolType::Ligand, *i))
+                        indices
+                            .first()
+                            .map(|i| ManipTarget::Mol(MolType::Ligand, *i))
                     }
                     Selection::BondLig((_, i)) if matches!(requested, ManipMode::Rotate(_)) => {
                         state
@@ -1210,7 +1313,7 @@ pub fn set_manip(
                             .bonds
                             .get(*i)
                             .filter(|b| !b.in_a_cycle(&state.mol_editor.mol.common.adjacency_list))
-                            .map(|_| (MolType::Ligand, *i))
+                            .map(|_| ManipTarget::Mol(MolType::Ligand, *i))
                     }
                     _ => None,
                 }
@@ -1230,8 +1333,8 @@ pub fn set_manip(
     if mode == ManipMode::None || mode == previous {
         return;
     }
-    let imd_move =
-        op == OperatingMode::MolEditor && matches!(mode, ManipMode::Move((MolType::Ligand, _)));
+    let imd_move = op == OperatingMode::MolEditor
+        && matches!(mode, ManipMode::Move(ManipTarget::Mol(MolType::Ligand, _)));
     if state.volatile.md_local.running() || (state.mol_editor.md.running && !imd_move) {
         return;
     }
@@ -1245,7 +1348,7 @@ pub fn set_manip(
     state.volatile.mol_manip.constraint = Constraint::Free;
     state.volatile.mol_manip.numeric.clear();
     ensure_session(state);
-    if let Some((kind, _)) = mode.target() {
+    if let Some((kind, _)) = mode.mol() {
         redraw.set(kind);
     }
 }
@@ -1288,8 +1391,8 @@ mod tests {
             material: 0,
         };
 
-        let mut transform = PeptideMeshTransform::default();
-        transform.apply_delta(PeptideMeshDelta::Translate(Vec3::new(4.0, -2.0, 1.0)));
+        let mut transform = RigidTransform::default();
+        transform.apply_delta(RigidDelta::Translate(Vec3::new(4.0, -2.0, 1.0)));
 
         assert!(transform_peptide_mesh(&mut mesh, transform));
 
@@ -1308,8 +1411,8 @@ mod tests {
             material: 0,
         };
 
-        let mut transform = PeptideMeshTransform::default();
-        transform.apply_delta(PeptideMeshDelta::Rotate {
+        let mut transform = RigidTransform::default();
+        transform.apply_delta(RigidDelta::Rotate {
             rotation: Quaternion::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), FRAC_PI_2),
             pivot: Vec3::new(1.0, 1.0, 0.0),
         });
@@ -1325,9 +1428,9 @@ mod tests {
 
     #[test]
     fn peptide_mesh_transform_composes_deltas_in_world_order() {
-        let mut transform = PeptideMeshTransform::default();
-        transform.apply_delta(PeptideMeshDelta::Translate(Vec3::new(1.0, 0.0, 0.0)));
-        transform.apply_delta(PeptideMeshDelta::Rotate {
+        let mut transform = RigidTransform::default();
+        transform.apply_delta(RigidDelta::Translate(Vec3::new(1.0, 0.0, 0.0)));
+        transform.apply_delta(RigidDelta::Rotate {
             rotation: Quaternion::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), FRAC_PI_2),
             pivot: Vec3::new_zero(),
         });

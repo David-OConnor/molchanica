@@ -31,7 +31,7 @@ use crate::{
         },
         effective_mol_view_peptide,
     },
-    mol_manip::{ManipMode, PeptideMeshTransform},
+    mol_manip::{ManipMode, ManipTarget, RigidTransform},
     render::{MESH_CUBE, MESH_OTHER_RIBBONS, MESH_PEP_SOLVENT_SURFACE, MESH_SECONDARY_STRUCTURE},
     selection::Selection,
     state::{DistFilter, OperatingMode, ResColoring, State, StateUi},
@@ -42,7 +42,7 @@ use crate::{
 fn draw_dots(
     update_mesh: &mut bool,
     mesh_created: bool,
-    transform: PeptideMeshTransform,
+    transform: RigidTransform,
     scene: &mut Scene,
 ) {
     // If the mesh is the default cube, build it. (On demand.)
@@ -79,7 +79,7 @@ fn draw_dots(
 fn draw_sa_surface(
     update_mesh: &mut bool,
     mesh_created: bool,
-    transform: PeptideMeshTransform,
+    transform: RigidTransform,
     scene: &mut Scene,
 ) {
     // If the mesh is the default cube, build it. (On demand.)
@@ -262,7 +262,7 @@ fn residue_text_overlay_entities(
 pub fn draw_secondary_structure(
     update_mesh: &mut bool,
     mesh_created: bool,
-    transform: PeptideMeshTransform,
+    transform: RigidTransform,
     mesh_i: usize,
     scene: &mut Scene,
 ) {
@@ -488,7 +488,7 @@ pub fn draw_peptide(state: &mut State, scene: &mut Scene, updates: &mut EngineUp
         draw_secondary_structure(
             &mut state.volatile.flags.update_ss_mesh,
             state.volatile.flags.ss_mesh_created,
-            PeptideMeshTransform::default(),
+            RigidTransform::default(),
             MESH_OTHER_RIBBONS,
             scene,
         );
@@ -556,7 +556,7 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
             if state.volatile.flags.ss_mesh_created && !state.volatile.flags.update_ss_mesh {
                 state.volatile.mol_manip.ribbon_mesh_transform
             } else {
-                PeptideMeshTransform::default()
+                RigidTransform::default()
             };
 
         draw_secondary_structure(
@@ -591,7 +591,7 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
         let transform = if state.volatile.flags.sas_mesh_created {
             state.volatile.mol_manip.surface_mesh_transform
         } else {
-            PeptideMeshTransform::default()
+            RigidTransform::default()
         };
         draw_sa_surface(
             &mut state.volatile.flags.update_sas_mesh,
@@ -729,19 +729,19 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
         let mut manip_active = false;
 
         match state.volatile.mol_manip.mode {
-            ManipMode::Move((mol_type, i)) => {
+            ManipMode::Move(ManipTarget::Mol(mol_type, i)) => {
                 if mol_type == MolType::Peptide && i == mol_i {
                     color_atom = COLOR_MOL_MOVING;
                     manip_active = true;
                 }
             }
-            ManipMode::Rotate((mol_type, i)) => {
+            ManipMode::Rotate(ManipTarget::Mol(mol_type, i)) => {
                 if mol_type == MolType::Peptide && i == mol_i {
                     color_atom = COLOR_MOL_ROTATE;
                     manip_active = true;
                 }
             }
-            ManipMode::None => (),
+            _ => (),
         }
 
         if !manip_active {
@@ -977,21 +977,21 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
         let mut manip_active = false;
 
         match state.volatile.mol_manip.mode {
-            ManipMode::Move((mol_type, i)) => {
+            ManipMode::Move(ManipTarget::Mol(mol_type, i)) => {
                 if mol_type == MolType::Peptide && i == mol_i {
                     color_0 = COLOR_MOL_MOVING;
                     color_1 = COLOR_MOL_MOVING;
                     manip_active = true;
                 }
             }
-            ManipMode::Rotate((mol_type, i)) => {
+            ManipMode::Rotate(ManipTarget::Mol(mol_type, i)) => {
                 if mol_type == MolType::Peptide && i == mol_i {
                     color_0 = COLOR_MOL_ROTATE;
                     color_1 = COLOR_MOL_ROTATE;
                     manip_active = true;
                 }
             }
-            ManipMode::None => (),
+            _ => (),
         }
 
         if !manip_active {

@@ -64,6 +64,9 @@ def read(document, values):
         result["cube_spacing"] = str(options[-1])
         if project(result).strip() != document.strip():
             raise ValueError("The edited export requires Python mode.")
+        # Older scripts export Molden inside the cube block.
+        if result.pop("wavefunction") == "true":
+            result["save_molden"] = "true"
     return result
 
 request = json.load(sys.stdin)
