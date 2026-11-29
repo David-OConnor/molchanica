@@ -76,6 +76,7 @@ jobs:
           clone dynamics ../dynamics
           clone mol_defs ../mol_defs
           clone ewald ../ewald
+          clone mcubes ../mcubes
           clone Bio-tools ../bio_tools
           clone graphics ../../graphics
           clone lin_alg ../../lin_alg
