@@ -29,8 +29,8 @@ use super::{
     external_tools::tool_links,
     flex_lists::{self, PageLists},
     quantum_chem::{
-        self, PythonPreview, QcRequest,
-        orca::{ActiveMol, OrcaForm},
+        self, GeometryFrom, PythonPreview, QcRequest,
+        orca::{GeometrySources, OrcaForm},
     },
 };
 use crate::{
@@ -991,7 +991,7 @@ pub(crate) struct ToolWindow {
     /// The ORCA backend's form, for the quantum chemistry window.
     pub(super) orca: OrcaForm,
     /// For the quantum chemistry window, which sets it each frame.
-    pub(super) active_mol: Option<ActiveMol>,
+    pub(super) sources: GeometrySources,
     /// Work for the quantum chemistry window, which has the rest of the program's state.
     request: Option<QcRequest>,
     /// The generated quantum chemistry input, shown above it.
@@ -1032,7 +1032,7 @@ impl ToolWindow {
             boltz_outputs: HashMap::new(),
             footer_height: 0.,
             orca: OrcaForm::default(),
-            active_mol: None,
+            sources: GeometrySources::default(),
             request: None,
             python_preview: PythonPreview::default(),
         }
@@ -1365,7 +1365,7 @@ impl ToolWindow {
         let mut pick_sequence = None;
         let mut use_sequence = None;
         let mut use_protein = None;
-        let mut use_active_mol = false;
+        let mut use_geometry = None;
         let mut project_input = false;
         let form = self.forms.get_mut(&self.tool).unwrap();
 
@@ -1435,14 +1435,14 @@ impl ToolWindow {
                 &mut pick,
                 &mut pick_sequence,
                 &mut use_sequence,
-                &mut use_active_mol,
+                &mut use_geometry,
                 self.footer_height,
                 ui,
             );
         });
 
-        if use_active_mol {
-            self.request = Some(QcRequest::FormGeometry);
+        if let Some(from) = use_geometry {
+            self.request = Some(QcRequest::FormGeometry(from));
         }
 
         if let Some((target, index)) = use_sequence
@@ -1632,17 +1632,13 @@ impl ToolWindow {
 
         let mut event = Default::default();
         ui.add_enabled_ui(!busy, |ui| {
-            event = quantum_chem::orca::form_ui(
-                &mut self.orca,
-                self.active_mol.as_ref(),
-                self.footer_height,
-                ui,
-            );
+            event =
+                quantum_chem::orca::form_ui(&mut self.orca, &self.sources, self.footer_height, ui);
         });
         let quantum_chem::orca::FormEvent {
             pick_file,
             make_text,
-            use_active_mol,
+            use_geometry,
         } = event;
 
         if pick_file {
@@ -1653,8 +1649,8 @@ impl ToolWindow {
         if make_text {
             self.request = Some(QcRequest::OrcaText);
         }
-        if use_active_mol {
-            self.request = Some(QcRequest::OrcaGeometry);
+        if let Some(from) = use_geometry {
+            self.request = Some(QcRequest::OrcaGeometry(from));
         }
 
         // See `draw`.
@@ -2573,7 +2569,7 @@ fn fields_ui(
     pick: &mut Option<String>,
     pick_sequence: &mut Option<SequenceTarget>,
     use_sequence: &mut Option<(SequenceTarget, usize)>,
-    use_active_mol: &mut bool,
+    use_geometry: &mut Option<GeometryFrom>,
     footer_height: f32,
     ui: &mut Ui,
 ) {
@@ -2641,7 +2637,7 @@ fn fields_ui(
                                     pick,
                                     pick_sequence,
                                     use_sequence,
-                                    use_active_mol,
+                                    use_geometry,
                                     height,
                                     ui,
                                 );
@@ -2749,7 +2745,7 @@ fn draw_field(
     pick: &mut Option<String>,
     pick_sequence: &mut Option<SequenceTarget>,
     use_sequence: &mut Option<(SequenceTarget, usize)>,
-    use_active_mol: &mut bool,
+    use_geometry: &mut Option<GeometryFrom>,
     // The height of the form's scroll area.
     form_height: f32,
     ui: &mut Ui,
@@ -2819,7 +2815,16 @@ fn draw_field(
                         .on_hover_text("Replace the geometry with the active molecule's atoms.")
                         .clicked()
                     {
-                        *use_active_mol = true;
+                        *use_geometry = Some(GeometryFrom::Active);
+                    }
+                    if ui
+                        .button("Use mols selected for MD")
+                        .on_hover_text(
+                            "Replace the geometry with the atoms of every molecule selected for                             MD, at their current positions. Each is used once, whatever its MD                             copy count.",
+                        )
+                        .clicked()
+                    {
+                        *use_geometry = Some(GeometryFrom::MdSelection);
                     }
                 });
             } else {

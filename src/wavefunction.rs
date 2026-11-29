@@ -1,4 +1,8 @@
 //! Imported wavefunctions and on-demand sampling on a user-defined Cartesian grid.
+
+#[cfg(feature = "cuda")]
+pub(crate) mod gpu;
+
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -6,7 +10,14 @@ use std::{
     thread,
 };
 
-use bio_files::molden::{BOHR_TO_ANGSTROM, Field as MolecularField, Wavefunction, is_molden};
+use bio_files::molden::{
+    BOHR_TO_ANGSTROM, Field as MolecularField, Grid, OrbitalField, RowScratch, Wavefunction,
+    is_molden,
+};
+#[cfg(feature = "cuda")]
+use cudarc::driver::CudaStream;
+#[cfg(feature = "cuda")]
+use dynamics::ComputationDevice;
 use egui::{Context, DragValue, Ui};
 use egui_file_dialog::DialogState;
 use graphics::{EngineUpdates, Scene};
@@ -77,8 +88,57 @@ fn vec3(x: [f64; 3]) -> Vec3 {
     Vec3::new(x[0] as f32, x[1] as f32, x[2] as f32)
 }
 
-fn sample(w: &Wavefunction, region: Region, field: Field, selected: usize) -> io::Result<Cube> {
-    let (dims, count) = region.dimensions()?;
+/// Where grids are sampled.
+#[derive(Clone)]
+enum Sampler {
+    Cpu,
+    #[cfg(feature = "cuda")]
+    Gpu(Arc<CudaStream>, gpu::Kernels),
+}
+
+impl Sampler {
+    fn new(state: &State) -> Self {
+        #[cfg(feature = "cuda")]
+        {
+            let resources = state.computation_resources();
+            if let (ComputationDevice::Gpu(stream), Some(kernels)) =
+                (&resources.device, &resources.kernels_wavefunction)
+            {
+                return Self::Gpu(Arc::clone(stream), kernels.clone());
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = state;
+
+        Self::Cpu
+    }
+}
+
+fn sample_cpu(field: &OrbitalField, grid: Grid) -> Vec<f32> {
+    let field = field.on_grid(grid);
+    let nx = grid.dims[0];
+    let mut values = vec![0.; grid.dims.iter().product()];
+    values.par_chunks_mut(nx).enumerate().for_each_init(
+        || (RowScratch::default(), vec![0.; nx]),
+        |(scratch, row), (index, out)| {
+            field.row(index, scratch, row);
+            for (o, v) in out.iter_mut().zip(row.iter()) {
+                *o = *v as f32;
+            }
+        },
+    );
+
+    values
+}
+
+fn sample(
+    w: &Wavefunction,
+    region: Region,
+    field: Field,
+    selected: usize,
+    sampler: &Sampler,
+) -> io::Result<Cube> {
+    let (dims, _) = region.dimensions()?;
     let step: [f64; 3] =
         std::array::from_fn(|i| (region.high[i] - region.low[i]) / (dims[i] - 1) as f64);
     let evaluator = w.field(match field {
@@ -86,16 +146,22 @@ fn sample(w: &Wavefunction, region: Region, field: Field, selected: usize) -> io
         Field::Spin => MolecularField::SpinDensity,
         Field::Orbital => MolecularField::Orbital(selected),
     })?;
-    let values = (0..count)
-        .into_par_iter()
-        .map_init(Vec::new, |basis, k| {
-            let ijk = [k % dims[0], k / dims[0] % dims[1], k / (dims[0] * dims[1])];
-            let point = std::array::from_fn(|i| {
-                (region.low[i] + step[i] * ijk[i] as f64) / BOHR_TO_ANGSTROM
-            });
-            evaluator.value_at(point, basis) as f32
-        })
-        .collect();
+    let grid = Grid {
+        origin: region.low.map(|x| x / BOHR_TO_ANGSTROM),
+        step: step.map(|x| x / BOHR_TO_ANGSTROM),
+        dims,
+    };
+
+    let values = match sampler {
+        Sampler::Cpu => sample_cpu(&evaluator, grid),
+        #[cfg(feature = "cuda")]
+        Sampler::Gpu(stream, kernels) => gpu::sample(stream, kernels, w, &evaluator, grid)
+            .unwrap_or_else(|e| {
+                eprintln!("GPU wavefunction sampling failed; using the CPU. Error: {e}");
+                sample_cpu(&evaluator, grid)
+            }),
+    };
+
     let kind = field.kind();
     let cube = Cube {
         kind,
@@ -198,7 +264,9 @@ impl Item {
         dialogs.save_wavefunction_source = Some(Arc::clone(&self.source));
         dialog.save_file();
     }
-    fn controls(&mut self, ui: &mut Ui) {
+    /// Returns true when the user asks for a plot.
+    fn controls(&mut self, ui: &mut Ui) -> bool {
+        let mut plot = false;
         let w = &self.data;
         ui.label(format!(
             "{} atoms · {} basis functions · {} orbitals",
@@ -280,28 +348,37 @@ impl Item {
             match self.region.dimensions() {
                 Err(e) => self.error = Some(e.to_string()),
                 Ok(_) => {
-                    let (tx, rx) = mpsc::channel();
-                    self.pending = Some(rx);
                     self.error = None;
-                    let (w, region, field, orbital) =
-                        (Arc::clone(w), self.region, self.field, self.orbital);
-                    let name = if field == Field::Orbital {
-                        format!("Orbital {}", orbital + 1)
-                    } else {
-                        field.kind().label().into()
-                    };
-                    let ctx = ui.ctx().clone();
-                    thread::spawn(move || {
-                        let _ =
-                            tx.send(sample(&w, region, field, orbital).map(|cube| (name, cube)));
-                        ctx.request_repaint();
-                    });
+                    plot = true;
                 }
             }
         }
         if let Some(error) = &self.error {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         }
+
+        plot
+    }
+
+    fn plot(&mut self, sampler: Sampler, ctx: &Context) {
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        let (w, region, field, orbital) = (
+            Arc::clone(&self.data),
+            self.region,
+            self.field,
+            self.orbital,
+        );
+        let name = if field == Field::Orbital {
+            format!("Orbital {}", orbital + 1)
+        } else {
+            field.kind().label().into()
+        };
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(sample(&w, region, field, orbital, &sampler).map(|cube| (name, cube)));
+            ctx.request_repaint();
+        });
     }
 }
 
@@ -402,14 +479,20 @@ pub(crate) fn update(
     ctx: &Context,
 ) {
     let mut plots = Vec::new();
-    for item in &mut state.wavefunctions {
+    let mut requests = Vec::new();
+    for (index, item) in state.wavefunctions.iter_mut().enumerate() {
         if item.inspect {
             let mut open = true;
-            egui::Window::new(format!("Orbital coefficients · {}", item.title()))
+            let plot = egui::Window::new(format!("Orbital coefficients · {}", item.title()))
                 .id(egui::Id::new(("orbitals", &item.path)))
                 .open(&mut open)
-                .show(ctx, |ui| item.controls(ui));
+                .show(ctx, |ui| item.controls(ui))
+                .and_then(|response| response.inner)
+                .unwrap_or(false);
             item.inspect = open;
+            if plot {
+                requests.push(index);
+            }
         }
         if let Some(rx) = &item.pending {
             match rx.try_recv() {
@@ -433,6 +516,12 @@ pub(crate) fn update(
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
+        }
+    }
+    if !requests.is_empty() {
+        let sampler = Sampler::new(state);
+        for index in requests {
+            state.wavefunctions[index].plot(sampler.clone(), ctx);
         }
     }
     for (name, cube) in plots {

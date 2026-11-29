@@ -1337,16 +1337,20 @@ pub fn make_lig_3d(
 /// it, but it also means calling into cudarc *before* checking `is_culib_present` would panic
 /// rather than return an error.
 #[cfg(feature = "cuda")]
-pub fn get_computation_device() -> (ComputationDevice, Option<CudaFunction>) {
+pub fn get_computation_device() -> (
+    ComputationDevice,
+    Option<CudaFunction>,
+    Option<crate::wavefunction::gpu::Kernels>,
+) {
     // SAFETY: This only attempts to open the CUDA driver library; it does not call into it.
     if !unsafe { cudarc::driver::sys::is_culib_present() } {
         println!("No CUDA driver library found; using the CPU.");
-        return (ComputationDevice::Cpu, None);
+        return (ComputationDevice::Cpu, None, None);
     }
 
     if let Err(e) = cudarc::driver::result::init() {
         eprintln!("Unable to init Cuda module: {e:?}");
-        return (ComputationDevice::Cpu, None);
+        return (ComputationDevice::Cpu, None, None);
     }
 
     // Present but unusable: e.g. a driver with no NVIDIA device attached, or one too old for the
@@ -1355,7 +1359,7 @@ pub fn get_computation_device() -> (ComputationDevice, Option<CudaFunction>) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Unable to create a CUDA context; using the CPU. Error: {e}");
-            return (ComputationDevice::Cpu, None);
+            return (ComputationDevice::Cpu, None, None);
         }
     };
 
@@ -1364,7 +1368,7 @@ pub fn get_computation_device() -> (ComputationDevice, Option<CudaFunction>) {
     // molecular dynamics can't actually use.
     if !ewald::gpu_fft_available() {
         eprintln!("The cuFFT library is unavailable; using the CPU.");
-        return (ComputationDevice::Cpu, None);
+        return (ComputationDevice::Cpu, None, None);
     }
 
     let stream = ctx.default_stream();
@@ -1373,17 +1377,24 @@ pub fn get_computation_device() -> (ComputationDevice, Option<CudaFunction>) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("Error loading CUDA module; not using CUDA. Error: {e}");
-            return (ComputationDevice::Cpu, None);
+            return (ComputationDevice::Cpu, None, None);
         }
     };
 
-    match module_reflections.load_function("make_densities_kernel") {
-        Ok(function) => (ComputationDevice::Gpu(stream), Some(function)),
+    let reflections = match module_reflections.load_function("make_densities_kernel") {
+        Ok(function) => function,
         Err(e) => {
             eprintln!("Error loading the density CUDA kernel; not using CUDA. Error: {e}");
-            (ComputationDevice::Cpu, None)
+            return (ComputationDevice::Cpu, None, None);
         }
-    }
+    };
+
+    // Optional: wavefunction sampling falls back to the CPU without these.
+    let wavefunction = crate::wavefunction::gpu::Kernels::load(&module_reflections)
+        .inspect_err(|e| eprintln!("Error loading the wavefunction CUDA kernels: {e}"))
+        .ok();
+
+    (ComputationDevice::Gpu(stream), Some(reflections), wavefunction)
 }
 
 // /// See `find_missing_dihedrals` below. Used in the inference pipeline

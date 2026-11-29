@@ -19,7 +19,7 @@ use egui::{
 use egui_file_dialog::{FileDialogConfig, Filter};
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
-use mol_defs::molecules::common::MoleculeCommon;
+use mol_defs::molecules::{MolType, common::MoleculeCommon};
 use na_seq::Element;
 use serde_json::Value;
 
@@ -45,12 +45,22 @@ use crate::{
 /// The backends this window offers.
 const BACKENDS: [Tool; 3] = [Tool::Psi4, Tool::PyScf, Tool::Orca];
 
+const NO_MD_MOLS: &str = "No molecules are selected for MD. Select them with MD in the sidebar.";
+
+/// Which molecules a form's geometry is taken from.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum GeometryFrom {
+    Active,
+    /// Every molecule selected for MD, at their current positions.
+    MdSelection,
+}
+
 /// Work the tool window asks of this window, which needs the rest of the program's state.
 pub(super) enum QcRequest {
-    /// Put the active molecule's atoms in the selected form's geometry.
-    FormGeometry,
-    /// Put the active molecule's atoms in the ORCA geometry.
-    OrcaGeometry,
+    /// Put these molecules' atoms in the selected form's geometry.
+    FormGeometry(GeometryFrom),
+    /// Put these molecules' atoms in the ORCA geometry.
+    OrcaGeometry(GeometryFrom),
     /// Write the ORCA input text from its parameters.
     OrcaText,
     OrcaRun,
@@ -121,8 +131,13 @@ pub(super) fn window(
 
     ui.separator();
 
-    let active = active_mol(state);
-    state.ui.tool_windows.quantum_chem().active_mol = active;
+    let sources = orca::GeometrySources {
+        active: active_mol(state).map(|mol| summary(&[mol])),
+        md: Some(md_mols(state))
+            .filter(|mols| !mols.is_empty())
+            .map(|mols| summary(&mols)),
+    };
+    state.ui.tool_windows.quantum_chem().sources = sources;
     tool_window(state, ToolWindowKind::QuantumChemistry, scene, updates, ui);
 
     if let Some(request) = state.ui.tool_windows.quantum_chem().take_request() {
@@ -145,69 +160,152 @@ fn atom_positions(common: &MoleculeCommon) -> impl Iterator<Item = (Element, Vec
     })
 }
 
-/// The active molecule's atoms, and how to find it again.
-fn active_geometry(state: &State) -> Option<(MolTarget, Vec<(Element, Vec3)>)> {
-    let (mol_type, index) = state.volatile.active_mol?;
-    let mol = state.get_mol(mol_type, index)?;
-    let common = mol.common();
-    let geometry = atom_positions(common).collect();
+/// A molecule, and where to find it.
+type MolRef<'a> = (MolType, usize, &'a MoleculeCommon);
 
-    let target = MolTarget {
-        mol_type,
-        index,
-        ident: common.ident.clone(),
-        atom_count: common.atoms.len(),
-    };
-
-    Some((target, geometry))
+fn common(state: &State, mol_type: MolType, index: usize) -> Option<&MoleculeCommon> {
+    match mol_type {
+        MolType::Peptide => state.peptides.get(index).map(|mol| &mol.common),
+        MolType::Ligand => state.ligands.get(index).map(|mol| &mol.common),
+        MolType::NucleicAcid => state.nucleic_acids.get(index).map(|mol| &mol.common),
+        MolType::Lipid => state.lipids.get(index).map(|mol| &mol.common),
+        MolType::Pocket => state.pockets.get(index).map(|mol| &mol.common),
+        MolType::Water => None,
+    }
 }
 
-fn active_mol(state: &State) -> Option<orca::ActiveMol> {
-    let mol = state.active_mol()?;
-    let common = mol.common();
-    let atoms = &common.atoms;
+fn active_mol(state: &State) -> Option<MolRef<'_>> {
+    let (mol_type, index) = state.volatile.active_mol?;
 
-    let charge_sum = atoms
-        .iter()
+    Some((mol_type, index, common(state, mol_type, index)?))
+}
+
+/// The molecules selected for MD. Pockets aren't simulated, so are left out.
+fn md_mols(state: &State) -> Vec<MolRef<'_>> {
+    let counts = [
+        (MolType::Peptide, state.peptides.len()),
+        (MolType::Ligand, state.ligands.len()),
+        (MolType::NucleicAcid, state.nucleic_acids.len()),
+        (MolType::Lipid, state.lipids.len()),
+    ];
+
+    counts
+        .into_iter()
+        .flat_map(|(mol_type, count)| (0..count).map(move |index| (mol_type, index)))
+        .filter_map(|(mol_type, index)| Some((mol_type, index, common(state, mol_type, index)?)))
+        .filter(|(_, _, mol)| mol.selected_for_md.is_some())
+        .collect()
+}
+
+/// A name for these molecules together, e.g. an input's title.
+fn ensemble_name(mols: &[MolRef]) -> String {
+    if mols.len() > 3 {
+        return format!("{} molecules", mols.len());
+    }
+
+    mols.iter()
+        .map(|(_, _, mol)| mol.ident.as_str())
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+/// The sum of the atoms' partial charges, where every atom has one.
+fn charge_sum(mols: &[MolRef]) -> Option<f32> {
+    let atoms = || mols.iter().flat_map(|(_, _, mol)| &mol.atoms);
+
+    atoms()
         .map(|atom| atom.partial_charge)
         .sum::<Option<f32>>()
-        .filter(|_| !atoms.is_empty());
+        .filter(|_| atoms().next().is_some())
+}
 
-    Some(orca::ActiveMol {
-        name: common.name.clone().unwrap_or_else(|| common.ident.clone()),
-        atom_count: atoms.len(),
-        charge_sum,
+fn summary(mols: &[MolRef]) -> orca::MolSummary {
+    let name = match mols {
+        [(_, _, mol)] => mol.name.clone().unwrap_or_else(|| mol.ident.clone()),
+        _ => ensemble_name(mols),
+    };
+
+    orca::MolSummary {
+        name,
+        atom_count: mols.iter().map(|(_, _, mol)| mol.atoms.len()).sum(),
+    }
+}
+
+/// Atoms to put in a form's geometry, and where they came from.
+struct Geometry {
+    atoms: Vec<(Element, Vec3)>,
+    /// The input's title.
+    name: String,
+    /// Where to apply results. Only for a single molecule.
+    target: Option<MolTarget>,
+    charge_sum: Option<f32>,
+}
+
+fn geometry(state: &State, from: GeometryFrom) -> Result<Geometry, &'static str> {
+    let mols = match from {
+        GeometryFrom::Active => active_mol(state).into_iter().collect(),
+        GeometryFrom::MdSelection => md_mols(state),
+    };
+
+    if mols.is_empty() {
+        return Err(match from {
+            GeometryFrom::Active => "No active molecule. Select one first.",
+            GeometryFrom::MdSelection => NO_MD_MOLS,
+        });
+    }
+
+    let target = match mols.as_slice() {
+        [(mol_type, index, mol)] => Some(MolTarget {
+            mol_type: *mol_type,
+            index: *index,
+            ident: mol.ident.clone(),
+            atom_count: mol.atoms.len(),
+        }),
+        _ => None,
+    };
+
+    Ok(Geometry {
+        atoms: mols
+            .iter()
+            .flat_map(|(_, _, mol)| atom_positions(mol))
+            .collect(),
+        name: ensemble_name(&mols),
+        target,
+        charge_sum: charge_sum(&mols),
     })
 }
 
 fn handle_request(state: &mut State, request: QcRequest, redraw: &mut RedrawFlags, ui: &Ui) {
-    let geometry = match request {
-        QcRequest::FormGeometry | QcRequest::OrcaGeometry => active_geometry(state),
-        _ => None,
-    };
-    let computations = &state.volatile.ongoing_computations;
-    let window = state.ui.tool_windows.quantum_chem();
-
     match request {
-        QcRequest::FormGeometry | QcRequest::OrcaGeometry => {
-            let Some((target, atoms)) = geometry else {
-                window.set_error("No active molecule. Select one first.".to_owned());
-                return;
+        QcRequest::FormGeometry(from) | QcRequest::OrcaGeometry(from) => {
+            let geometry = geometry(state, from);
+            let window = state.ui.tool_windows.quantum_chem();
+
+            let geometry = match geometry {
+                Ok(geometry) => geometry,
+                Err(error) => {
+                    window.set_error(error.to_owned());
+                    return;
+                }
             };
 
-            let rows = xyz_rows(&atoms);
-            if matches!(request, QcRequest::FormGeometry) {
-                window.set_form_geometry(rows, &target.ident);
+            let rows = xyz_rows(&geometry.atoms);
+            if matches!(request, QcRequest::FormGeometry(_)) {
+                window.set_form_geometry(rows, &geometry.name);
             } else {
-                let charge_sum = window.active_mol.as_ref().and_then(|mol| mol.charge_sum);
-                window.orca.set_geometry(rows, target, charge_sum);
+                window
+                    .orca
+                    .set_geometry(rows, geometry.name, geometry.target, geometry.charge_sum);
             }
         }
         QcRequest::OrcaText => {
+            let window = state.ui.tool_windows.quantum_chem();
             let text = window.orca.params.make_input(window.orca.title());
             window.orca.set_text_from_params(text);
         }
         QcRequest::OrcaRun => {
+            let computations = &state.volatile.ongoing_computations;
+            let window = state.ui.tool_windows.quantum_chem();
             let form = &mut window.orca;
             form.refresh();
 

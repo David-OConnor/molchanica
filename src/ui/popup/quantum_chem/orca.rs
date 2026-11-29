@@ -13,7 +13,8 @@ use na_seq::Element;
 use serde_json::Value;
 
 use super::{
-    InputPreview, QcApply, TWO_COLUMN_MIN_WIDTH, choice_override, input_preview_ui, override_box,
+    GeometryFrom, InputPreview, NO_MD_MOLS, QcApply, TWO_COLUMN_MIN_WIDTH, choice_override,
+    input_preview_ui, override_box,
 };
 use crate::{
     orca::{
@@ -49,18 +50,26 @@ impl InputMode {
     }
 }
 
-/// The active molecule, as the form describes it.
-pub(in crate::ui::popup) struct ActiveMol {
+/// Molecules a geometry can be taken from, as the form describes them.
+pub(in crate::ui::popup) struct MolSummary {
     pub name: String,
     pub atom_count: usize,
-    /// The sum of the atoms' partial charges, where every atom has one.
-    pub charge_sum: Option<f32>,
 }
 
-/// The molecule the geometry was taken from.
+/// Where the geometry buttons can take atoms from. Set by the window each frame.
+#[derive(Default)]
+pub(in crate::ui::popup) struct GeometrySources {
+    pub active: Option<MolSummary>,
+    /// Every molecule selected for MD, together.
+    pub md: Option<MolSummary>,
+}
+
+/// The molecules the geometry was taken from.
 struct GeometrySource {
-    target: MolTarget,
-    /// Its rows' elements; the geometry is still this molecule's while they match.
+    name: String,
+    /// Set when from a single molecule.
+    target: Option<MolTarget>,
+    /// Its rows' elements; the geometry is still these molecules' while they match.
     elements: Vec<Option<Element>>,
     charge_sum: Option<f32>,
 }
@@ -108,9 +117,16 @@ impl OrcaForm {
         self.text_source = Some(self.params.clone());
     }
 
-    /// Replace the geometry with a molecule's atoms.
-    pub fn set_geometry(&mut self, rows: String, target: MolTarget, charge_sum: Option<f32>) {
+    /// Replace the geometry with molecules' atoms.
+    pub fn set_geometry(
+        &mut self,
+        rows: String,
+        name: String,
+        target: Option<MolTarget>,
+        charge_sum: Option<f32>,
+    ) {
         self.geometry_source = Some(GeometrySource {
+            name,
             target,
             elements: geometry_elements(&rows),
             charge_sum,
@@ -129,12 +145,12 @@ impl OrcaForm {
 
     /// The molecule to apply results to.
     pub fn target(&self) -> Option<&MolTarget> {
-        self.source().map(|source| &source.target)
+        self.source().and_then(|source| source.target.as_ref())
     }
 
-    /// The input's title: the molecule the geometry came from.
+    /// The input's title: the molecules the geometry came from.
     pub fn title(&self) -> &str {
-        self.target().map_or("Molecule", |target| &target.ident)
+        self.source().map_or("Molecule", |source| &source.name)
     }
 
     /// Remake the preview, and reread the geometry, if the parameters changed. Very large molecules
@@ -163,14 +179,14 @@ pub(in crate::ui::popup) struct FormEvent {
     pub pick_file: bool,
     /// Write the input text from the parameters.
     pub make_text: bool,
-    /// Replace the geometry with the active molecule's.
-    pub use_active_mol: bool,
+    /// Replace the geometry with these molecules'.
+    pub use_geometry: Option<GeometryFrom>,
 }
 
 /// The input mode selector, and the selected mode's inputs.
 pub(in crate::ui::popup) fn form_ui(
     form: &mut OrcaForm,
-    active: Option<&ActiveMol>,
+    sources: &GeometrySources,
     footer_height: f32,
     ui: &mut Ui,
 ) -> FormEvent {
@@ -204,9 +220,9 @@ pub(in crate::ui::popup) fn form_ui(
             // Start from the active molecule, once there is one.
             if form.params.geometry.trim().is_empty()
                 && form.geometry_source.is_none()
-                && active.is_some()
+                && sources.active.is_some()
             {
-                event.use_active_mol = true;
+                event.use_geometry = Some(GeometryFrom::Active);
             }
 
             let top = ui.min_rect().bottom();
@@ -220,8 +236,8 @@ pub(in crate::ui::popup) fn form_ui(
                 .max_height(height)
                 .auto_shrink([true, false])
                 .show(ui, |ui| {
-                    if parameters_ui(form, active, two_columns, ui) {
-                        event.use_active_mol = true;
+                    if let Some(from) = parameters_ui(form, sources, two_columns, ui) {
+                        event.use_geometry = Some(from);
                     }
                 });
         }
@@ -329,19 +345,19 @@ struct GeometryInfo {
 }
 
 /// Every section, in two columns where there's room: what's computed on the left, and how on the
-/// right. Returns whether "Use active molecule" was clicked.
+/// right. Returns which molecules to take the geometry from, if a button for it was clicked.
 fn parameters_ui(
     form: &mut OrcaForm,
-    active: Option<&ActiveMol>,
+    sources: &GeometrySources,
     two_columns: bool,
     ui: &mut Ui,
-) -> bool {
+) -> Option<GeometryFrom> {
     let geometry = GeometryInfo {
         atom_count: form.elements.len(),
         has_hydrogens: form.elements.contains(&Some(Element::Hydrogen)),
         source: form
             .source()
-            .map(|source| (source.target.ident.clone(), source.charge_sum)),
+            .map(|source| (source.name.clone(), source.charge_sum)),
     };
     let electrons = form
         .elements
@@ -351,18 +367,18 @@ fn parameters_ui(
         .and_then(electron_count);
     let params = &mut form.params;
 
-    let use_active_mol = if two_columns {
+    let use_geometry = if two_columns {
         // `vertical`, as columns are justified, which would widen links and checkboxes' click
         // areas to the column.
         ui.columns_const(|[left, right]| {
             let clicked = left
-                .vertical(|ui| system_sections_ui(params, active, &geometry, ui))
+                .vertical(|ui| system_sections_ui(params, sources, &geometry, ui))
                 .inner;
             right.vertical(|ui| setup_sections_ui(params, ui));
             clicked
         })
     } else {
-        let clicked = system_sections_ui(params, active, &geometry, ui);
+        let clicked = system_sections_ui(params, sources, &geometry, ui);
         setup_sections_ui(params, ui);
         clicked
     };
@@ -374,18 +390,18 @@ fn parameters_ui(
         ui.colored_label(COLOR_AMBER, error);
     }
 
-    use_active_mol
+    use_geometry
 }
 
-/// The molecule, the calculation, and the solvent. Returns whether "Use active molecule" was
-/// clicked.
+/// The molecule, the calculation, and the solvent. Returns which molecules to take the geometry
+/// from, if a button for it was clicked.
 fn system_sections_ui(
     params: &mut OrcaParams,
-    active: Option<&ActiveMol>,
+    sources: &GeometrySources,
     geometry: &GeometryInfo,
     ui: &mut Ui,
-) -> bool {
-    let mut use_active_mol = false;
+) -> Option<GeometryFrom> {
+    let mut use_geometry = None;
     let atom_count = geometry.atom_count;
     let source = &geometry.source;
 
@@ -393,6 +409,7 @@ fn system_sections_ui(
         ui.horizontal(|ui| {
             ui.label("Molecular geometry").on_hover_text(GEOMETRY_HELP);
 
+            let active = sources.active.as_ref();
             let hover = active.map_or_else(String::new, |mol| {
                 format!(
                     "Replace the geometry with {}'s {} atoms.",
@@ -405,7 +422,24 @@ fn system_sections_ui(
                 .on_disabled_hover_text("No active molecule. Select one first.")
                 .clicked()
             {
-                use_active_mol = true;
+                use_geometry = Some(GeometryFrom::Active);
+            }
+
+            let md = sources.md.as_ref();
+            let hover = md.map_or_else(String::new, |mols| {
+                format!(
+                    "Replace the geometry with the molecules selected for MD ({}): {} atoms, at \
+                    their current positions. Each is used once, whatever its MD copy count.",
+                    mols.name, mols.atom_count
+                )
+            });
+            if ui
+                .add_enabled(md.is_some(), Button::new("Use mols selected for MD"))
+                .on_hover_text(hover)
+                .on_disabled_hover_text(NO_MD_MOLS)
+                .clicked()
+            {
+                use_geometry = Some(GeometryFrom::MdSelection);
             }
         });
 
@@ -589,7 +623,7 @@ fn system_sections_ui(
         },
     );
 
-    use_active_mol
+    use_geometry
 }
 
 /// SCF and numerics, resources, plots, and anything else to add to the input.

@@ -1,6 +1,7 @@
 #include <cstdint>
 
 #include "util.cu"
+#include "wavefunction.cu"
 
 // Currently unused
 // In this approach, we parallelize operations per sample, but run the

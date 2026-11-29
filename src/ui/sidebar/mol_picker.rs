@@ -203,7 +203,7 @@ fn mol_picker_one(
                     if ui
                         .button(RichText::new("MD").color(color_md))
                         .on_hover_text(
-                            "Select or deselect this molecule for molecular dynamics simulation.",
+                            "Select or deselect this molecule for molecular dynamics simulation, or quantum chemistry.",
                         )
                         .clicked()
                     {
