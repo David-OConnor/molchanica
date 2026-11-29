@@ -98,7 +98,7 @@ lin_alg = { path = "../../lin_alg" }
 #na_seq = { path = "../na_seq" }
 bio_apis = { path = "../bio_apis" }
 bio_tools = { path = "../bio_tools" }
-#mcubes = { path = "../mcubes" }
+mcubes = { path = "../mcubes" }
 bio_files = { path = "../bio_files" }
 dynamics = { path = "../dynamics" }
 mol_defs = { path = "../mol_defs" }

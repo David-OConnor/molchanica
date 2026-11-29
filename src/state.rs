@@ -64,6 +64,8 @@ pub struct ComputationResources {
     pub device: ComputationDevice,
     #[cfg(feature = "cuda")]
     pub kernel_reflections: Option<CudaFunction>,
+    #[cfg(feature = "cuda")]
+    pub kernels_wavefunction: Option<crate::wavefunction::gpu::Kernels>,
 }
 
 pub struct State {
@@ -168,7 +170,8 @@ impl State {
     pub fn computation_resources(&self) -> &ComputationResources {
         self.computation.get_or_init(|| {
             #[cfg(feature = "cuda")]
-            let (device, kernel_reflections) = crate::util::get_computation_device();
+            let (device, kernel_reflections, kernels_wavefunction) =
+                crate::util::get_computation_device();
             #[cfg(not(feature = "cuda"))]
             let device = ComputationDevice::Cpu;
 
@@ -178,6 +181,8 @@ impl State {
                 device,
                 #[cfg(feature = "cuda")]
                 kernel_reflections,
+                #[cfg(feature = "cuda")]
+                kernels_wavefunction,
             }
         })
     }

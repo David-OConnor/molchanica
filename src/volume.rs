@@ -5,13 +5,18 @@ pub(crate) mod cube;
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        mpsc::{self, TryRecvError},
+    },
+    thread,
 };
 
 use bincode::{Decode, Encode};
 use bio_files::{AtomGeneric, bond_inference::create_bonds};
 pub(crate) use cube::is_cube;
 use cube::{Cube, Kind};
-use egui::{Color32, ComboBox, DragValue, RichText, Slider, SliderClamping, Ui};
+use egui::{Color32, ComboBox, Context, DragValue, RichText, Slider, SliderClamping, Ui};
 use graphics::{ControlScheme, EngineUpdates, Entity, EntityUpdate, Mesh, Scene, UP_VEC, Vertex};
 use lin_alg::f32::{Quaternion, Vec3};
 use mcubes::{MarchingCubes, MeshSide};
@@ -36,8 +41,9 @@ pub(crate) const TYPE_COLOR: Color32 = Color32::from_rgb(85, 200, 208);
 #[derive(Clone, Decode, Encode)]
 pub(crate) struct SavedVolume {
     path: PathBuf,
-    grid: Cube,
-    potential: Option<Cube>,
+    // Shared so meshing threads can take cheap snapshots.
+    grid: Arc<Cube>,
+    potential: Option<Arc<Cube>>,
     dataset: usize,
     contour: f32,
     opacity: f32,
@@ -64,8 +70,8 @@ impl SavedVolume {
 
         Self {
             path: path.to_owned(),
-            grid,
-            potential,
+            grid: Arc::new(grid),
+            potential: potential.map(Arc::new),
             dataset: 0,
             contour,
             opacity: 0.68,
@@ -186,7 +192,11 @@ fn default_contour(kind: Kind, peak: f32) -> f32 {
 
 struct Volume {
     view: SavedVolume,
+    /// The latest finished surface, drawn until a newer one replaces it.
     mesh: Option<Mesh>,
+    /// Settings changed since the current mesh or job started.
+    stale: bool,
+    job: Option<mpsc::Receiver<Mesh>>,
     atoms: Vec<Entity>,
     contour_peak: f32,
 }
@@ -199,9 +209,42 @@ impl Volume {
         Self {
             view,
             mesh: None,
+            stale: true,
+            job: None,
             atoms,
             contour_peak,
         }
+    }
+
+    /// Collect a finished surface, and start meshing if settings changed. Returns true when a
+    /// new surface is ready. One job runs at a time; the latest settings win.
+    fn update_mesh(&mut self, ctx: &Context) -> bool {
+        let mut ready = false;
+        if let Some(job) = &self.job {
+            match job.try_recv() {
+                Ok(mesh) => {
+                    self.mesh = Some(mesh);
+                    self.job = None;
+                    ready = true;
+                }
+                Err(TryRecvError::Disconnected) => self.job = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if self.stale && self.job.is_none() {
+            self.stale = false;
+            let (tx, rx) = mpsc::channel();
+            let view = self.view.clone();
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                let _ = tx.send(surface(&view));
+                ctx.request_repaint();
+            });
+            self.job = Some(rx);
+        }
+
+        ready
     }
 }
 
@@ -394,10 +437,8 @@ pub(crate) fn sidebar(
             });
             if active {
                 let (update, remesh) = settings_ui(view, &mut volume.contour_peak, ui);
-                changed |= update || remesh;
-                if remesh {
-                    volume.mesh = None;
-                }
+                changed |= update;
+                volume.stale |= remesh;
             }
         });
     }
@@ -631,9 +672,19 @@ fn surface(view: &SavedVolume) -> Mesh {
     mesh
 }
 
-pub(crate) fn sync_scene(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates) {
+pub(crate) fn sync_scene(
+    state: &mut State,
+    scene: &mut Scene,
+    updates: &mut EngineUpdates,
+    ctx: &Context,
+) {
     let viewing = state.volatile.operating_mode == OperatingMode::Primary;
     let show = viewing && state.volumes.items.iter().any(|v| v.view.visible);
+    if show {
+        for volume in state.volumes.items.iter_mut().filter(|v| v.view.visible) {
+            state.volumes.dirty |= volume.update_mesh(ctx);
+        }
+    }
     if !state.volumes.dirty && !state.volumes.drawn && !show {
         return;
     }
@@ -658,8 +709,9 @@ pub(crate) fn sync_scene(state: &mut State, scene: &mut Scene, updates: &mut Eng
                 continue;
             }
 
-            let mesh = volume.mesh.get_or_insert_with(|| surface(&volume.view));
-            append_translucent_mesh(&mut combined, mesh, volume.view.opacity);
+            if let Some(mesh) = &volume.mesh {
+                append_translucent_mesh(&mut combined, mesh, volume.view.opacity);
+            }
             if volume.view.show_atoms
                 && !geometry
                     .iter()
