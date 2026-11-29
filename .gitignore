@@ -33,6 +33,7 @@ Cargo.lock
 *.xtc
 *.prmtop
 *.fasta
+*.molden
 
 # Parquet mol DBs
 *.pqt

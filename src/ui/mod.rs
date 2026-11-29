@@ -53,6 +53,7 @@ mod primary_actions;
 mod safety;
 pub(crate) mod sidebar;
 pub mod util;
+mod wavefunction;
 
 pub(crate) use util::{QueryResult, apply_query_result};
 
@@ -1242,7 +1243,7 @@ pub fn ui_handler(state: &mut State, ui: &mut Ui, scene: &mut Scene) -> EngineUp
 
     handle_redraw(state, scene, &mut redraw, &mut updates);
 
-    crate::wavefunction::update(state, scene, &mut updates, ui.ctx());
+    wavefunction::update(state, scene, &mut updates, ui.ctx());
 
     // Load a finished Dynamics run's output. The run itself is on a worker thread.
     crate::md::poll_dynamics_run(state, scene, &mut updates);

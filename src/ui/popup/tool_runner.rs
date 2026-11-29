@@ -2041,10 +2041,16 @@ impl ToolWindow {
             for path in &result.files {
                 ui.horizontal(|ui| {
                     if bio_files::molden::is_molden(path)
-                        && ui.button("Inspect coefficients").clicked()
+                        && ui
+                            .button(
+                                RichText::new("Load wavefunction / coefficients")
+                                    .color(COLOR_ACTION),
+                            )
+                            .clicked()
                     {
                         load = Some(path.clone());
                     }
+
                     if matches!(tool, Tool::Psi4 | Tool::PyScf | Tool::Orca)
                         && crate::volume::is_cube(path)
                         && ui
@@ -2053,6 +2059,7 @@ impl ToolWindow {
                     {
                         load = Some(path.clone());
                     }
+
                     if output_category(path) == Some(DataCategory::Structure)
                         && ui
                             .button(RichText::new("Load structure").color(COLOR_ACTION))
@@ -2123,6 +2130,7 @@ impl ToolWindow {
             self.file_action = Some(FileAction::Export(path));
             self.dialog.save_file();
         }
+
         load
     }
 }
