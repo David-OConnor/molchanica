@@ -114,7 +114,8 @@ winresource = "0.1"
 # We feature-gate the CUDA dependency, so this program can be run on computers that don't have a
 # suitable graphics chip.
 [features]
-default = ["cuda", "synthesis"]
+#default = ["cuda", "synthesis"]
+default = ["cuda"]
 
 #cuda = ["cuda_setup", "cudarc", "lin_alg/cuda", "dynamics/cuda", "dynamics/vkfft", "ewald/vkfft"]
 cuda = ["cuda_setup", "cudarc", "nvml-wrapper", "lin_alg/cuda", "dynamics/cuda", "dynamics/cufft", "ewald/cufft"]
