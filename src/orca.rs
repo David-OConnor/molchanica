@@ -364,7 +364,7 @@ pub struct OrcaPlots {
 impl Default for OrcaPlots {
     fn default() -> Self {
         Self {
-            wavefunction: false,
+            wavefunction: true,
             density: false,
             esp: false,
             grid_points: 40,
@@ -1080,7 +1080,9 @@ pub fn run(job: OrcaJob, control: &RunControl) -> io::Result<AdapterResult> {
     }
 
     let mut details = parse_output(&text);
-    if job.input.lines().any(|line| line.trim() == MOLDEN_REQUEST) {
+    if job.input.lines().any(|line| line.trim() == MOLDEN_REQUEST)
+        && directory.join(format!("{BASE}.gbw")).is_file()
+    {
         control.set_note("Exporting orbital coefficients");
         let name = if cfg!(windows) {
             "orca_2mkl.exe"

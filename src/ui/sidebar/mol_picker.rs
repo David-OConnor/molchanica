@@ -1,3 +1,5 @@
+use std::{any::Any, sync::Arc};
+
 use bio_files::md_params::ForceFieldParams;
 use egui::{Color32, ComboBox, Id, Response, RichText, Sense, Slider, Stroke, TextEdit, Ui, vec2};
 use graphics::{ControlScheme, EngineUpdates, Scene};
@@ -52,6 +54,9 @@ const DRAG_HANDLE_WIDTH: f32 = 8.;
 
 /// The eye button's color when its molecule is dimmed.
 const COLOR_DIMMED: Color32 = Color32::from_rgb(70, 130, 70);
+
+/// The active row's background, for rows other than molecules.
+const COLOR_ROW_OTHER: Color32 = Color32::from_rgb(40, 45, 60);
 
 /// Width of the type-indicator letter at the start of each row; fixed, so names line up.
 const TYPE_INDICATOR_WIDTH: f32 = 12.;
@@ -117,11 +122,9 @@ struct PickerActions {
     audio_action: Option<AudioAction>,
 }
 
-/// A grip to drag a molecule row by, to rearrange the rows.
-fn drag_handle(ui: &mut Ui, mol_type: MolType, i_mol: usize) {
-    let id = Id::new(("mol_picker_drag", mol_type as u8, i_mol));
-
-    ui.dnd_drag_source(id, DraggedMol(mol_type, i_mol), |ui| {
+/// A grip to drag a row by, to rearrange the rows. `payload` identifies the row when dropped.
+pub(crate) fn drag_handle<P: Any + Send + Sync>(ui: &mut Ui, id: Id, payload: P, hover_text: &str) {
+    ui.dnd_drag_source(id, payload, |ui| {
         let size = vec2(DRAG_HANDLE_WIDTH, ui.spacing().interact_size.y);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
 
@@ -134,7 +137,115 @@ fn drag_handle(ui: &mut Ui, mol_type: MolType, i_mol: usize) {
         }
     })
     .response
-    .on_hover_text("Drag up or down to rearrange molecules.");
+    .on_hover_text(hover_text);
+}
+
+/// Marks where a row dragged onto `row` will go. On release, returns the dragged row's payload,
+/// and whether to place it after `row`.
+pub(crate) fn row_drop<P: Any + Send + Sync>(ui: &Ui, row: &Response) -> Option<(Arc<P>, bool)> {
+    row.dnd_hover_payload::<P>()?;
+    let pointer = ui.ctx().pointer_interact_pos()?;
+
+    let after = pointer.y > row.rect.center().y;
+    let y = if after {
+        row.rect.bottom()
+    } else {
+        row.rect.top()
+    };
+    ui.painter()
+        .hline(row.rect.x_range(), y, Stroke::new(2., COLOR_ACTIVE));
+
+    row.dnd_release_payload::<P>()
+        .map(|payload| (payload, after))
+}
+
+/// A row's state and labels, for `picker_row`.
+pub(crate) struct RowInfo<'a> {
+    pub active: bool,
+    pub type_letter: char,
+    pub type_color: Color32,
+    /// The type indicator's hover text.
+    pub type_name: &'a str,
+    pub name: &'a str,
+    /// The name button's hover text.
+    pub help: &'a str,
+    pub close_help: &'a str,
+}
+
+/// Where `picker_row` asks for content.
+pub(crate) enum RowPart {
+    /// Buttons between the name and the close button, placed right to left.
+    Buttons,
+    /// Below the name, e.g. details and settings.
+    Body,
+}
+
+/// Name button clicks in a row.
+pub(crate) struct RowClicks {
+    pub select: bool,
+    pub close: bool,
+}
+
+/// A row styled like the molecule rows: drag handle, type indicator, name button to select, and
+/// close button. Returns the row's response, for dropping dragged rows onto.
+pub(crate) fn picker_row<P: Any + Send + Sync>(
+    ui: &mut Ui,
+    info: RowInfo,
+    (drag_id, payload, drag_help): (Id, P, &str),
+    mut content: impl FnMut(&mut Ui, RowPart),
+) -> (Response, RowClicks) {
+    let mut clicks = RowClicks {
+        select: false,
+        close: false,
+    };
+
+    let row = highlighted_box(info.active, COLOR_ROW_OTHER).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            drag_handle(ui, drag_id, payload, drag_help);
+            type_indicator(ui, info.type_letter, info.type_color, info.type_name);
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(COL_SPACING / 2.);
+                clicks.close = close_button(ui, info.close_help);
+
+                content(ui, RowPart::Buttons);
+
+                let name_btn = name_button(ui, info.name, info.help, info.active);
+                clicks.select = name_btn.clicked();
+                clicks.close |= name_btn.middle_clicked();
+            });
+        });
+
+        content(ui, RowPart::Body);
+
+        ui.separator();
+    });
+
+    (row.response, clicks)
+}
+
+fn close_button(ui: &mut Ui, hover_text: &str) -> bool {
+    ui.button(RichText::new("❌").color(COLOR_REMOVE))
+        .on_hover_text(hover_text)
+        .clicked()
+}
+
+/// Fills the row's remaining width. Truncates long names.
+fn name_button(ui: &mut Ui, name: &str, help: &str, active: bool) -> Response {
+    let color = if active {
+        COLOR_ACTIVE_RADIO
+    } else {
+        COLOR_INACTIVE
+    };
+
+    let row_h = ui.spacing().interact_size.y;
+    let (name_disp, help_text) = picker_name(name, help);
+
+    ui.add_sized(
+        vec2(ui.available_width(), row_h),
+        egui::Button::new(RichText::new(name_disp).color(color)),
+    )
+    .on_hover_text(help_text)
 }
 
 /// This displays a single molecule, for selection as the active molecule, and
@@ -164,15 +275,14 @@ fn mol_picker_one(
 
     let active = state.volatile.active_mol == Some((mol_type, i_mol));
 
-    let color = if active {
-        COLOR_ACTIVE_RADIO
-    } else {
-        COLOR_INACTIVE
-    };
-
     let row = highlighted_box(active, Color32::from_rgb(55, 40, 40)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            drag_handle(ui, mol_type, i_mol);
+            drag_handle(
+                ui,
+                Id::new(("mol_picker_drag", mol_type as u8, i_mol)),
+                DraggedMol(mol_type, i_mol),
+                "Drag up or down to rearrange molecules.",
+            );
 
             // Placed left-to-right, before the right-to-left controls; the name button
             // fills the remaining width, so anything after it overflows onto the handle.
@@ -181,11 +291,7 @@ fn mol_picker_one(
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(COL_SPACING / 2.);
-                if ui
-                    .button(RichText::new("❌").color(COLOR_REMOVE))
-                    .on_hover_text("(Hotkey: Delete) Close this molecule.")
-                    .clicked()
-                {
+                if close_button(ui, "(Hotkey: Delete) Close this molecule.") {
                     actions.close = Some((mol_type, i_mol));
                 }
 
@@ -241,19 +347,12 @@ fn mol_picker_one(
                 }
 
                 {
-                    let row_h = ui.spacing().interact_size.y;
-
-                    let (name_disp, help_text) = picker_name(
+                    let sel_btn = name_button(
+                        ui,
                         &mol.name(idents),
                         "Make this molecule the active / selected one. Middle click to close it.",
+                        active,
                     );
-
-                    let sel_btn = ui
-                        .add_sized(
-                            vec2(ui.available_width(), row_h),
-                            egui::Button::new(RichText::new(name_disp).color(color)),
-                        )
-                        .on_hover_text(help_text);
 
                     if sel_btn.clicked() {
                         if active && state.volatile.active_mol.is_some() {
@@ -685,21 +784,9 @@ pub fn mol_picker(
 
         // Mark where a dragged row will go, and move it there on release.
         if let Some(row) = row
-            && row.dnd_hover_payload::<DraggedMol>().is_some()
-            && let Some(pointer) = ui.ctx().pointer_interact_pos()
+            && let Some((dragged, after)) = row_drop::<DraggedMol>(ui, &row)
         {
-            let after = pointer.y > row.rect.center().y;
-            let y = if after {
-                row.rect.bottom()
-            } else {
-                row.rect.top()
-            };
-            ui.painter()
-                .hline(row.rect.x_range(), y, Stroke::new(2., COLOR_ACTIVE));
-
-            if let Some(dragged) = row.dnd_release_payload::<DraggedMol>() {
-                dropped = Some(((dragged.0, dragged.1), (mol_type, i), after));
-            }
+            dropped = Some(((dragged.0, dragged.1), (mol_type, i), after));
         }
     }
 
@@ -767,7 +854,7 @@ pub fn mol_picker(
         *center = orbit_center(state);
     }
 
-    crate::volume::sidebar(state, scene, updates, ui);
+    crate::volume::sidebar(state, scene, updates, redraw, ui);
     crate::wavefunction::sidebar(state, ui);
     seq_picker(state, ui);
     density_picker(state, scene, updates, ui);
@@ -785,7 +872,7 @@ fn density_picker(state: &mut State, scene: &mut Scene, updates: &mut EngineUpda
     for (i, map) in maps.items.iter_mut().enumerate() {
         ui.push_id(("density_map", i), |ui| {
             let active = maps.active == Some(i);
-            highlighted_box(active, Color32::from_rgb(40, 45, 60)).show(ui, |ui| {
+            highlighted_box(active, COLOR_ROW_OTHER).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(DRAG_HANDLE_WIDTH + ui.spacing().item_spacing.x);
                     type_indicator(ui, 'D', COLOR_TYPE_DENSITY_MAP, "Electron density map");
@@ -879,13 +966,7 @@ fn seq_picker(state: &mut State, ui: &mut Ui) {
     for (i, seq) in state.sequences.iter().enumerate() {
         let active = state.volatile.active_seq == Some(i);
 
-        let color = if active {
-            COLOR_ACTIVE_RADIO
-        } else {
-            COLOR_INACTIVE
-        };
-
-        highlighted_box(active, Color32::from_rgb(40, 45, 60)).show(ui, |ui| {
+        highlighted_box(active, COLOR_ROW_OTHER).show(ui, |ui| {
             ui.horizontal(|ui| {
                 // No drag handle here; pad by its width so the indicator lines up with the
                 // molecule rows'.
@@ -894,11 +975,7 @@ fn seq_picker(state: &mut State, ui: &mut Ui) {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(COL_SPACING / 2.);
-                    if ui
-                        .button(RichText::new("❌").color(COLOR_REMOVE))
-                        .on_hover_text("Close this sequence.")
-                        .clicked()
-                    {
+                    if close_button(ui, "Close this sequence.") {
                         close = Some(i);
                     }
 
@@ -911,19 +988,12 @@ fn seq_picker(state: &mut State, ui: &mut Ui) {
                     label!(ui, seq_label, Color32::GRAY);
 
                     {
-                        let row_h = ui.spacing().interact_size.y;
-
-                        let (name_disp, help_text) = picker_name(
+                        let sel_btn = name_button(
+                            ui,
                             seq.display_name(),
                             "Make this sequence the active / selected one. Middle click to close it.",
+                            active,
                         );
-
-                        let sel_btn = ui
-                            .add_sized(
-                                egui::vec2(ui.available_width(), row_h),
-                                egui::Button::new(RichText::new(name_disp).color(color)),
-                            )
-                            .on_hover_text(help_text);
 
                         if sel_btn.clicked() {
                             toggle_active = Some(i);

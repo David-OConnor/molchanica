@@ -2820,7 +2820,8 @@ fn draw_field(
                     if ui
                         .button("Use mols selected for MD")
                         .on_hover_text(
-                            "Replace the geometry with the atoms of every molecule selected for                             MD, at their current positions. Each is used once, whatever its MD                             copy count.",
+                            "Replace the geometry with the atoms of every molecule selected for MD, \
+                            at their current positions. Each is used once, whatever its MD copy count.",
                         )
                         .clicked()
                     {

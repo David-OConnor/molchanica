@@ -17,7 +17,7 @@ use crate::{
     mol_editor,
     mol_editor::{add_atoms::add_atom, sync_md},
     mol_manip,
-    mol_manip::{ManipMode, set_manip},
+    mol_manip::{ManipMode, ManipTarget, active_target, set_manip},
     prefs::DepthMode,
     render::set_flashlight,
     selection,
@@ -394,7 +394,7 @@ fn imd_pull_mode(state: &State) -> bool {
         && state.mol_editor.md.running
         && matches!(
             state.volatile.mol_manip.mode,
-            ManipMode::Move((MolType::Ligand, _))
+            ManipMode::Move(ManipTarget::Mol(MolType::Ligand, _))
         )
 }
 
@@ -909,11 +909,11 @@ fn handle_physical_key(
                     OperatingMode::MolEditor | OperatingMode::ProteinEditor => (),
                 },
                 KeyCode::KeyM => {
-                    let mol_type = if op_mode == OperatingMode::MolEditor {
-                        MolType::Ligand
+                    let target = if op_mode == OperatingMode::MolEditor {
+                        ManipTarget::Mol(MolType::Ligand, 0)
                     } else {
-                        match state.active_mol() {
-                            Some(m) => m.mol_type(),
+                        match active_target(state) {
+                            Some(t) => t,
                             None => return true,
                         }
                     };
@@ -925,7 +925,7 @@ fn handle_physical_key(
                         scene,
                         redraw_in_place,
                         &mut rebuild_md_editor,
-                        ManipMode::Move((mol_type, 0)),
+                        ManipMode::Move(target),
                         updates,
                     );
 
@@ -934,11 +934,11 @@ fn handle_physical_key(
                     }
                 }
                 KeyCode::KeyR => {
-                    let mol_type = if op_mode == OperatingMode::MolEditor {
-                        MolType::Ligand
+                    let target = if op_mode == OperatingMode::MolEditor {
+                        ManipTarget::Mol(MolType::Ligand, 0)
                     } else {
-                        match state.active_mol() {
-                            Some(m) => m.mol_type(),
+                        match active_target(state) {
+                            Some(t) => t,
                             None => return true,
                         }
                     };
@@ -960,7 +960,7 @@ fn handle_physical_key(
                             scene,
                             redraw_in_place,
                             &mut rebuild_md_editor,
-                            ManipMode::Rotate((mol_type, 0)),
+                            ManipMode::Rotate(target),
                             updates,
                         );
                     }

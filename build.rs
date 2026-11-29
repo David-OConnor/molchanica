@@ -29,7 +29,11 @@ fn main() {
     build_ptx(
         // Select the min supported GPU architecture.
         GpuArchitecture::Rtx3,
-        &["src/cuda/cuda.cu", "src/cuda/util.cu", "src/cuda/wavefunction.cu"],
+        &[
+            "src/cuda/cuda.cu",
+            "src/cuda/util.cu",
+            "src/cuda/wavefunction.cu",
+        ],
         "molchanica",
     );
 

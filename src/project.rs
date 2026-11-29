@@ -1445,6 +1445,7 @@ pub fn load(
     state.wavefunctions = wavefunctions;
     state.density_maps = density_maps;
     scene.meshes[crate::render::MESH_VOLUME] = graphics::Mesh::default();
+    scene.meshes[crate::render::MESH_VOLUME_APART] = graphics::Mesh::default();
     let mesh_start = crate::render::MESH_POCKET_START;
     scene.meshes.resize_with(
         scene

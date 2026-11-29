@@ -12,7 +12,7 @@ use mol_defs::molecules::MolType;
 
 use crate::{
     cam,
-    mol_manip::{self, Axis, Constraint, Handle, ManipMode},
+    mol_manip::{self, Axis, Constraint, Handle, ManipMode, ManipTarget},
     prefs::DepthMode,
     render::set_flashlight,
     state::{OperatingMode, State},
@@ -384,22 +384,24 @@ fn add_rotation_rings(
     primitives.extend(front);
 }
 
-fn mol_type_name(mol_type: MolType) -> &'static str {
-    match mol_type {
-        MolType::Peptide => "peptide",
-        MolType::Ligand => "ligand",
-        MolType::NucleicAcid => "nucleic acid",
-        MolType::Lipid => "lipid",
-        MolType::Pocket => "pocket",
-        MolType::Water => "water",
+fn target_name(target: ManipTarget) -> &'static str {
+    match target {
+        ManipTarget::Mol(MolType::Peptide, _) => "peptide",
+        ManipTarget::Mol(MolType::Ligand, _) => "ligand",
+        ManipTarget::Mol(MolType::NucleicAcid, _) => "nucleic acid",
+        ManipTarget::Mol(MolType::Lipid, _) => "lipid",
+        ManipTarget::Mol(MolType::Pocket, _) => "pocket",
+        ManipTarget::Mol(MolType::Water, _) => "water",
+        ManipTarget::Volume(_) => "volume map",
     }
 }
 
-pub(crate) fn manipulation_position(
-    state: &State,
-    mol_type: MolType,
-    index: usize,
-) -> Option<Vec3> {
+pub(crate) fn manipulation_position(state: &State, target: ManipTarget) -> Option<Vec3> {
+    let (mol_type, index) = match target {
+        ManipTarget::Mol(mol_type, index) => (mol_type, index),
+        ManipTarget::Volume(i) => return state.volumes.center(i),
+    };
+
     match state.volatile.operating_mode {
         OperatingMode::Primary => state
             .get_mol(mol_type, index)
@@ -441,12 +443,12 @@ pub(crate) fn manipulation_position(
 fn molecule_overlay(state: &State, scene: &Scene) -> Option<VectorOverlay> {
     const AXIS_RADIUS: f32 = 48.;
 
-    let (mode_label, mol_type, index, rotating) = match state.volatile.mol_manip.mode {
+    let (mode_label, target, rotating) = match state.volatile.mol_manip.mode {
         ManipMode::None => return None,
-        ManipMode::Move((mol_type, index)) => ("MOVE", mol_type, index, false),
-        ManipMode::Rotate((mol_type, index)) => ("ROTATE", mol_type, index, true),
+        ManipMode::Move(target) => ("MOVE", target, false),
+        ManipMode::Rotate(target) => ("ROTATE", target, true),
     };
-    let position = manipulation_position(state, mol_type, index)?;
+    let position = manipulation_position(state, target)?;
     let orientation = Quaternion::new_identity();
     let mut overlay = overlay_at(
         scene,
@@ -533,7 +535,7 @@ fn molecule_overlay(state: &State, scene: &Scene) -> Option<VectorOverlay> {
         position: (0., 60.),
         text: format!(
             "{mode_label} {}  x {:+.2}  y {:+.2}  z {:+.2}",
-            mol_type_name(mol_type),
+            target_name(target),
             position.x,
             position.y,
             position.z
@@ -657,8 +659,8 @@ pub(crate) fn viewport_points(scene: &Scene, scale: f32) -> (f32, f32, f32, f32)
 }
 
 fn molecule_screen_center(state: &State, scene: &Scene) -> Option<(f32, f32)> {
-    let (kind, index) = state.volatile.mol_manip.mode.target()?;
-    let position = manipulation_position(state, kind, index)?;
+    let target = state.volatile.mol_manip.mode.target()?;
+    let position = manipulation_position(state, target)?;
     let (visible, ndc) = scene.camera.in_view(position);
     if !visible {
         return None;
