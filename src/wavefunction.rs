@@ -18,17 +18,14 @@ use bio_files::molden::{
 use cudarc::driver::CudaStream;
 #[cfg(feature = "cuda")]
 use dynamics::ComputationDevice;
-use egui::{Color32, Context, DragValue, Id, RichText, Ui};
-use egui_file_dialog::DialogState;
+use egui::Context;
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f32::Vec3;
 use rayon::prelude::*;
 
 use crate::{
-    file_io::FileDialogs,
+    prefs::OpenType,
     state::State,
-    ui::sidebar::mol_picker::{RowInfo, RowPart, picker_row, row_drop},
-    util::{handle_err, handle_success},
     volume::{
         self,
         cube::{Atom, Cube, Dataset, Kind},
@@ -36,7 +33,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Field {
+pub(crate) enum Field {
     Density,
     Spin,
     Orbital,
@@ -51,10 +48,10 @@ impl Field {
     }
 }
 #[derive(Clone, Copy)]
-struct Region {
-    low: [f64; 3],
-    high: [f64; 3],
-    spacing: f64,
+pub(crate) struct Region {
+    pub low: [f64; 3],
+    pub high: [f64; 3],
+    pub spacing: f64,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -62,7 +59,7 @@ fn invalid(message: &str) -> io::Error {
 }
 
 impl Region {
-    fn dimensions(self) -> io::Result<([usize; 3], usize)> {
+    pub fn dimensions(self) -> io::Result<([usize; 3], usize)> {
         if !self.spacing.is_finite() || self.spacing <= 0. {
             return Err(invalid("Enter a positive grid spacing."));
         }
@@ -193,20 +190,21 @@ fn sample(
 pub(crate) struct Item {
     pub path: PathBuf,
     pub source: Arc<str>,
-    data: Arc<Wavefunction>,
+    pub data: Arc<Wavefunction>,
     /// Whether this is the active one, inspected in its own window.
-    inspect: bool,
-    orbital: usize,
-    region: Region,
-    field: Field,
+    pub inspect: bool,
+    pub orbital: usize,
+    pub region: Region,
+    pub field: Field,
     pending: Option<mpsc::Receiver<io::Result<(String, Cube)>>>,
-    error: Option<String>,
+    pub error: Option<String>,
 }
 
 impl Item {
     pub fn load(path: &Path) -> io::Result<Self> {
         Self::new(path.into(), fs::read_to_string(path)?)
     }
+
     pub fn new(path: PathBuf, source: String) -> io::Result<Self> {
         let w = Wavefunction::parse(&source)?;
         let low = std::array::from_fn(|i| {
@@ -239,7 +237,8 @@ impl Item {
             error: None,
         })
     }
-    fn title(&self) -> String {
+
+    pub fn title(&self) -> String {
         let file = self.path.file_name().unwrap_or_default().to_string_lossy();
         let parent = self
             .path
@@ -249,131 +248,10 @@ impl Item {
             .to_string_lossy();
         format!("{parent} / {file}")
     }
-    fn save_as(&self, dialogs: &mut FileDialogs) {
-        let name = if self
-            .path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("input"))
-        {
-            self.path.file_stem()
-        } else {
-            self.path.file_name()
-        };
-        let dialog = &mut dialogs.save_wavefunction;
-        dialog.config_mut().default_file_name = name
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "orbitals.molden".into());
-        dialogs.save_wavefunction_source = Some(Arc::clone(&self.source));
-        dialog.save_file();
-    }
-    /// Returns true when the user asks for a plot.
-    fn controls(&mut self, ui: &mut Ui) -> bool {
-        let mut plot = false;
-        let w = &self.data;
-        ui.label(format!(
-            "{} atoms · {} basis functions · {} orbitals",
-            w.atoms.len(),
-            w.labels.len(),
-            w.orbitals.len()
-        ));
-        let mut number = self.orbital + 1;
-        ui.horizontal(|ui| {
-            ui.label("Orbital");
-            ui.add(DragValue::new(&mut number).range(1..=w.orbitals.len()));
-            self.orbital = number - 1;
-            let o = &w.orbitals[self.orbital];
-            ui.label(format!(
-                "{}    E = {:.8} Eh    Occupation = {}",
-                if o.beta { "Beta" } else { "Alpha" },
-                o.energy,
-                o.occupation
-            ));
-        });
-        ui.strong("Atomic basis coefficients");
 
-        // Fill the window, leaving room for the controls below (measured last frame).
-        let below_id = ui.id().with("below_coefficients");
-        let below = ui.data(|d| d.get_temp(below_id)).unwrap_or(170.);
-        egui::ScrollArea::vertical()
-            .max_height((ui.available_height() - below).max(80.))
-            .show_rows(
-                ui,
-                ui.text_style_height(&egui::TextStyle::Monospace),
-                w.labels.len(),
-                |ui, rows| {
-                    for i in rows {
-                        ui.monospace(format!(
-                            "{:>5}  {:>16.9e}    {}",
-                            i + 1,
-                            w.orbitals[self.orbital].coefficients[i],
-                            w.labels[i]
-                        ));
-                    }
-                },
-            );
-
-        let below_top = ui.cursor().top();
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Local plot");
-            for (field, label) in [
-                (Field::Density, "Total density"),
-                (Field::Spin, "Spin density"),
-                (Field::Orbital, "Selected orbital"),
-            ] {
-                ui.selectable_value(&mut self.field, field, label);
-            }
-        });
-        ui.small("Density uses the exported orbital occupations.");
-        egui::Grid::new("region").show(ui, |ui| {
-            for h in ["Region (Å)", "X", "Y", "Z"] {
-                ui.label(h);
-            }
-            ui.end_row();
-            for (label, bounds) in [
-                ("Minimum", &mut self.region.low),
-                ("Maximum", &mut self.region.high),
-            ] {
-                ui.label(label);
-                for b in bounds {
-                    ui.add(DragValue::new(b).speed(0.1));
-                }
-                ui.end_row();
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Grid spacing (Å)");
-            ui.add(
-                DragValue::new(&mut self.region.spacing)
-                    .speed(0.01)
-                    .max_decimals(5),
-            );
-            if let Ok(([x, y, z], _)) = self.region.dimensions() {
-                ui.label(format!("{x} × {y} × {z}"));
-            }
-        });
-        if self.pending.is_some() {
-            ui.label("Sampling grid…");
-        } else if ui.button("Plot in viewer").clicked() {
-            match self.region.dimensions() {
-                Err(e) => self.error = Some(e.to_string()),
-                Ok(_) => {
-                    self.error = None;
-                    plot = true;
-                }
-            }
-        }
-        if let Some(error) = &self.error {
-            ui.colored_label(egui::Color32::LIGHT_RED, error);
-        }
-
-        let below_new = ui.cursor().top() - below_top;
-        if (below_new - below).abs() > 0.5 {
-            ui.data_mut(|d| d.insert_temp(below_id, below_new));
-            ui.ctx().request_repaint();
-        }
-
-        plot
+    /// Whether a grid is being sampled.
+    pub fn sampling(&self) -> bool {
+        self.pending.is_some()
     }
 
     fn plot(&mut self, sampler: Sampler, ctx: &Context) {
@@ -399,7 +277,7 @@ impl Item {
 }
 
 /// Makes one wavefunction the active one, inspected in its window, or none.
-fn select(items: &mut [Item], index: Option<usize>) {
+pub(crate) fn select(items: &mut [Item], index: Option<usize>) {
     for (i, item) in items.iter_mut().enumerate() {
         item.inspect = index == Some(i);
     }
@@ -411,11 +289,7 @@ pub(crate) fn open(state: &mut State, path: &Path) -> io::Result<()> {
         return Ok(());
     }
     let item = Item::load(path)?;
-    state.update_history(
-        path,
-        crate::prefs::OpenType::Wavefunction,
-        Some(item.title()),
-    );
+    state.update_history(path, OpenType::Wavefunction, Some(item.title()));
     state.wavefunctions.push(item);
 
     let i = state.wavefunctions.len() - 1;
@@ -423,192 +297,70 @@ pub(crate) fn open(state: &mut State, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The drag-and-drop payload of a wavefunction row being rearranged.
-struct DraggedWavefunction(usize);
+/// Closes a wavefunction, and stops it reopening next session.
+pub(crate) fn close(state: &mut State, index: usize) {
+    let path = state.wavefunctions.remove(index).path;
 
-/// Rows for open wavefunctions, like the molecule rows.
-pub(crate) fn sidebar(state: &mut State, ui: &mut Ui) {
-    if state.wavefunctions.is_empty() {
+    for history in &mut state.to_save.open_history {
+        if history.type_ == OpenType::Wavefunction && history.path == path {
+            history.last_session = false;
+        }
+    }
+    state.update_save_prefs();
+}
+
+/// Writes a wavefunction's Molden source.
+pub(crate) fn save(path: &Path, source: &str) -> io::Result<()> {
+    if !is_molden(path) {
+        return Err(invalid("Use a .molden or .molden.input file name."));
+    }
+
+    fs::write(path, source)
+}
+
+/// Starts sampling grids for these wavefunctions.
+pub(crate) fn start_plots(state: &mut State, indices: &[usize], ctx: &Context) {
+    if indices.is_empty() {
         return;
     }
 
-    // Applied after the loop; avoids borrow errors, and index shifts while iterating.
-    let mut toggle = None;
-    let mut close = None;
-    let mut dropped = None;
+    let sampler = Sampler::new(state);
+    for &i in indices {
+        state.wavefunctions[i].plot(sampler.clone(), ctx);
+    }
+}
 
-    let dialogs = &mut state.volatile.dialogs;
-    for (i, item) in state.wavefunctions.iter_mut().enumerate() {
-        let title = item.title();
-        let help = format!(
-            "{}\n\nMake this wavefunction the active / selected one, and inspect its orbitals. \
-            Middle click to close it.",
-            item.path.display()
-        );
-
-        let info = RowInfo {
-            active: item.inspect,
-            type_letter: 'W',
-            type_color: volume::TYPE_COLOR,
-            type_name: "Wavefunction",
-            name: &title,
-            help: &help,
-            close_help: "Close this wavefunction.",
+/// Shows grids that finished sampling.
+pub(crate) fn receive_plots(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates) {
+    let mut plots = Vec::new();
+    for item in &mut state.wavefunctions {
+        let Some(rx) = &item.pending else {
+            continue;
         };
 
-        let drag = (
-            Id::new(("wavefunction_drag", i)),
-            DraggedWavefunction(i),
-            "Drag up or down to rearrange wavefunctions.",
-        );
-
-        let (row, clicks) = picker_row(ui, info, drag, |ui, part| match part {
-            RowPart::Buttons => {
-                if ui
-                    .button("Save")
-                    .on_hover_text("Save this wavefunction as a Molden file.")
-                    .clicked()
-                {
-                    item.save_as(dialogs);
-                }
+        match rx.try_recv() {
+            Ok(Ok((name, cube))) => {
+                plots.push((
+                    item.path.with_file_name(format!(
+                        "{} · {name}.grid",
+                        item.path.file_stem().unwrap_or_default().to_string_lossy()
+                    )),
+                    cube,
+                ));
+                item.pending = None;
             }
-            RowPart::Body => {
-                let color = if item.inspect {
-                    Color32::WHITE
-                } else {
-                    Color32::GRAY
-                };
-
-                let w = &item.data;
-                ui.label(
-                    RichText::new(format!(
-                        "{} atoms · {} basis functions · {} orbitals",
-                        w.atoms.len(),
-                        w.labels.len(),
-                        w.orbitals.len()
-                    ))
-                    .color(color),
-                );
+            Ok(Err(error)) => {
+                item.error = Some(error.to_string());
+                item.pending = None;
             }
-        });
-
-        if clicks.select {
-            toggle = Some(i);
-        }
-        if clicks.close {
-            close = Some(i);
-        }
-
-        if let Some((dragged, after)) = row_drop::<DraggedWavefunction>(ui, &row) {
-            dropped = Some((dragged.0, i, after));
-        }
-    }
-
-    let items = &mut state.wavefunctions;
-
-    if let Some(i) = toggle {
-        let next = (!items[i].inspect).then_some(i);
-        select(items, next);
-    }
-
-    if let Some(i) = close {
-        let path = items.remove(i).path;
-
-        for history in &mut state.to_save.open_history {
-            if history.type_ == crate::prefs::OpenType::Wavefunction && history.path == path {
-                history.last_session = false;
+            Err(mpsc::TryRecvError::Disconnected) => {
+                item.error = Some("Sampling worker stopped".into());
+                item.pending = None;
             }
+            Err(mpsc::TryRecvError::Empty) => {}
         }
-        state.update_save_prefs();
-    } else if let Some((from, to, after)) = dropped
-        && from != to
-    {
-        let item = items.remove(from);
-        let to = if from < to { to - 1 } else { to };
-        items.insert(to + after as usize, item);
     }
-}
 
-pub(crate) fn update_save_dialog(state: &mut State, ctx: &Context) {
-    let dialogs = &mut state.volatile.dialogs;
-    let dialog = &mut dialogs.save_wavefunction;
-    dialog.update(ctx);
-    if matches!(dialog.state(), DialogState::Open) {
-        return;
-    }
-    let (Some(path), Some(source)) = (
-        dialog.take_picked(),
-        dialogs.save_wavefunction_source.take(),
-    ) else {
-        return;
-    };
-    let result = if is_molden(&path) {
-        fs::write(&path, source.as_bytes())
-    } else {
-        Err(invalid("Use a .molden or .molden.input file name."))
-    };
-    match result {
-        Ok(()) => handle_success(
-            &mut state.ui,
-            format!("Saved wavefunction: {}", path.display()),
-        ),
-        Err(error) => handle_err(&mut state.ui, format!("Error saving wavefunction: {error}")),
-    }
-}
-
-pub(crate) fn update(
-    state: &mut State,
-    scene: &mut Scene,
-    updates: &mut EngineUpdates,
-    ctx: &Context,
-) {
-    let mut plots = Vec::new();
-    let mut requests = Vec::new();
-    for (index, item) in state.wavefunctions.iter_mut().enumerate() {
-        if item.inspect {
-            let mut open = true;
-            let plot = egui::Window::new(format!("Orbital coefficients · {}", item.title()))
-                .id(egui::Id::new(("orbitals", &item.path)))
-                .default_height(640.)
-                .open(&mut open)
-                .show(ctx, |ui| item.controls(ui))
-                .and_then(|response| response.inner)
-                .unwrap_or(false);
-            item.inspect = open;
-            if plot {
-                requests.push(index);
-            }
-        }
-        if let Some(rx) = &item.pending {
-            match rx.try_recv() {
-                Ok(Ok((name, cube))) => {
-                    plots.push((
-                        item.path.with_file_name(format!(
-                            "{} · {name}.grid",
-                            item.path.file_stem().unwrap_or_default().to_string_lossy()
-                        )),
-                        cube,
-                    ));
-                    item.pending = None;
-                }
-                Ok(Err(error)) => {
-                    item.error = Some(error.to_string());
-                    item.pending = None;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    item.error = Some("Sampling worker stopped".into());
-                    item.pending = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-    }
-    if !requests.is_empty() {
-        let sampler = Sampler::new(state);
-        for index in requests {
-            state.wavefunctions[index].plot(sampler.clone(), ctx);
-        }
-    }
     for (name, cube) in plots {
         volume::show_sampled(state, scene, updates, name, cube);
     }
