@@ -46,6 +46,8 @@ const LEGACY_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x01";
 const VOLUME_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x03";
 const DENSITY_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x04";
 const ORBITAL_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x05";
+/// Adds volume and wavefunction display names.
+const NAMED_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x06";
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
 fn invalid(message: impl ToString) -> io::Error {
@@ -1247,7 +1249,18 @@ pub fn save(state: &State, scene: &Scene, path: &Path) -> io::Result<()> {
     let cfg = bincode::config::standard();
     let mut bytes = bincode::encode_to_vec(project, cfg).map_err(invalid)?;
     let volumes: Vec<_> = state.volumes.saved().collect();
-    let magic = if !state.density_maps.items.is_empty() || !state.wavefunctions.is_empty() {
+    let names = (
+        state.volumes.names(),
+        state
+            .wavefunctions
+            .iter()
+            .map(|item| item.name.clone())
+            .collect::<Vec<_>>(),
+    );
+    let named = names.0.iter().chain(&names.1).any(Option::is_some);
+
+    let magic = if named || !state.density_maps.items.is_empty() || !state.wavefunctions.is_empty()
+    {
         let maps = state
             .density_maps
             .items
@@ -1260,7 +1273,7 @@ pub fn save(state: &State, scene: &Scene, path: &Path) -> io::Result<()> {
             bincode::encode_to_vec((maps, state.density_maps.active), cfg).map_err(invalid)?,
         );
 
-        if state.wavefunctions.is_empty() {
+        if !named && state.wavefunctions.is_empty() {
             DENSITY_MAGIC
         } else {
             let orbitals: Vec<_> = state
@@ -1269,7 +1282,13 @@ pub fn save(state: &State, scene: &Scene, path: &Path) -> io::Result<()> {
                 .map(|item| (&item.path, item.source.as_ref()))
                 .collect();
             bytes.extend(bincode::encode_to_vec(orbitals, cfg).map_err(invalid)?);
-            ORBITAL_MAGIC
+
+            if named {
+                bytes.extend(bincode::encode_to_vec(names, cfg).map_err(invalid)?);
+                NAMED_MAGIC
+            } else {
+                ORBITAL_MAGIC
+            }
         }
     } else if !volumes.is_empty() {
         bytes
@@ -1321,6 +1340,7 @@ pub fn load(
         VOLUME_MAGIC,
         DENSITY_MAGIC,
         ORBITAL_MAGIC,
+        NAMED_MAGIC,
     ]
     .contains(&magic.as_slice())
     {
@@ -1338,19 +1358,24 @@ pub fn load(
         bincode::config::standard().with_limit::<1073741824>(),
     )
     .map_err(invalid)?;
-    let (volumes, volume_bytes) =
-        if magic == VOLUME_MAGIC || magic == DENSITY_MAGIC || magic == ORBITAL_MAGIC {
-            let ((volumes, active), more) = bincode::decode_from_slice(
-                &bytes[read..],
-                bincode::config::standard().with_limit::<1073741824>(),
-            )
-            .map_err(invalid)?;
-            (crate::volume::Volumes::restore(volumes, active)?, more)
-        } else {
-            (Default::default(), 0)
-        };
+    let named = magic == NAMED_MAGIC;
+    let has_orbitals = magic == ORBITAL_MAGIC || named;
+    let has_density = magic == DENSITY_MAGIC || has_orbitals;
+
+    let ((volumes, active_volume), volume_bytes): (
+        (Vec<crate::volume::SavedVolume>, Option<usize>),
+        _,
+    ) = if magic == VOLUME_MAGIC || has_density {
+        bincode::decode_from_slice(
+            &bytes[read..],
+            bincode::config::standard().with_limit::<1073741824>(),
+        )
+        .map_err(invalid)?
+    } else {
+        ((Vec::new(), None), 0)
+    };
     let mut density_maps = crate::reflection::DensityMaps::default();
-    let density_bytes = if magic == DENSITY_MAGIC || magic == ORBITAL_MAGIC {
+    let density_bytes = if has_density {
         let ((maps, active), consumed): (
             (Vec<SavedDensityMap<DensityGrid>>, Option<usize>),
             usize,
@@ -1369,14 +1394,14 @@ pub fn load(
         0
     };
     let offset = read + volume_bytes + density_bytes;
-    let (wavefunctions, orbital_bytes) = if magic == ORBITAL_MAGIC {
+    let (mut wavefunctions, orbital_bytes) = if has_orbitals {
         let (saved, consumed): (Vec<(std::path::PathBuf, String)>, usize) =
             bincode::decode_from_slice(
                 &bytes[offset..],
                 bincode::config::standard().with_limit::<1073741824>(),
             )
             .map_err(invalid)?;
-        let items = saved
+        let items: Vec<_> = saved
             .into_iter()
             .map(|(path, source)| crate::wavefunction::Item::new(path, source))
             .collect::<io::Result<_>>()?;
@@ -1384,8 +1409,25 @@ pub fn load(
     } else {
         (Vec::new(), 0)
     };
-    if offset + orbital_bytes != bytes.len() {
+    let offset = offset + orbital_bytes;
+
+    type Names = Vec<Option<String>>;
+    let ((volume_names, wavefunction_names), name_bytes): ((Names, Names), _) = if named {
+        bincode::decode_from_slice(
+            &bytes[offset..],
+            bincode::config::standard().with_limit::<1073741824>(),
+        )
+        .map_err(invalid)?
+    } else {
+        Default::default()
+    };
+    if offset + name_bytes != bytes.len() {
         return Err(invalid("Trailing project data"));
+    }
+
+    let volumes = crate::volume::Volumes::restore(volumes, volume_names, active_volume)?;
+    for (item, name) in wavefunctions.iter_mut().zip(wavefunction_names) {
+        item.name = name;
     }
     project.appearance.validate().map_err(invalid)?;
     for snapshot in &project.scenes {

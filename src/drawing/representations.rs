@@ -17,13 +17,15 @@ use na_seq::Element;
 use crate::{
     drawing::{
         ATOM_SHININESS, BALL_STICK_RADIUS, COLOR_SELECTED, EntityClass, MESH_BALL_STICK_SPHERE,
-        MESH_SPACEFILL_SPHERE, MoleculeView, atoms_bonds::bond_entities,
+        MESH_SPACEFILL_SPHERE, MoleculeView,
+        atoms_bonds::{bond_entities, bond_extent_radius},
         ribbon_mesh::build_ribbon_mesh,
     },
     render::MESH_POCKET_START,
     selection::{
         Selection, ViewSelLevel,
         expression::{self, object_key},
+        pick::{self, PickRay, PickScore},
     },
     state::{OperatingMode, ResColoring, State},
     util::clear_mol_entity_indices,
@@ -76,10 +78,9 @@ pub fn default_visible(state: &State, mol: &MolGenericRef<'_>) -> bool {
 }
 
 /// Layer picking uses its own atom set, independently of the default-view filters.
-pub fn pick(state: &State, ray: (Vec3, Vec3)) -> Option<(Selection, f32, (MolType, usize))> {
-    let direction = (ray.1 - ray.0).to_normalized();
+pub fn pick(state: &State, ray: &PickRay) -> Option<(Selection, PickScore, (MolType, usize))> {
     let mut best = None;
-    let (mut best_distance, mut best_depth) = (f32::INFINITY, f32::INFINITY);
+    let mut best_score = PickScore::NONE;
     for layer in &state.to_save.representations {
         if !layer.visible || layer.opacity <= 0. {
             continue;
@@ -103,14 +104,15 @@ pub fn pick(state: &State, ray: (Vec3, Vec3)) -> Option<(Selection, f32, (MolTyp
                 mask[a] = true;
             }
             if layer.view == MoleculeView::Ribbon {
+                // Backbone atoms of the selected residues stand in for the ribbon.
                 let residues: std::collections::HashSet<_> = selected
                     .atoms
                     .iter()
                     .filter_map(|&a| common.atoms[a].residue)
                     .collect();
                 for (i, atom) in common.atoms.iter().enumerate() {
-                    mask[i] = atom.role == Some(mol_defs::molecules::AtomRole::C_Alpha)
-                        && atom.residue.is_some_and(|r| residues.contains(&r));
+                    mask[i] =
+                        atom.is_backbone() && atom.residue.is_some_and(|r| residues.contains(&r));
                 }
             } else if layer.view == MoleculeView::Backbone {
                 for (i, atom) in common.atoms.iter().enumerate() {
@@ -125,33 +127,30 @@ pub fn pick(state: &State, ray: (Vec3, Vec3)) -> Option<(Selection, f32, (MolTyp
                     .unwrap_or(common.atoms[a].posit)
                     .into()
             };
-            let mut consider = |position: Vec3, radius: f32, selection: Selection| {
-                let offset = position - ray.0;
-                let depth = offset.dot(direction);
-                let distance = (offset - direction * depth).magnitude();
-                if depth >= 0.
-                    && depth <= (ray.1 - ray.0).magnitude()
-                    && distance < radius
-                    && (distance < best_distance - 1e-4
-                        || ((distance - best_distance).abs() <= 1e-4 && depth < best_depth))
+            let mut consider = |score: Option<PickScore>, selection: Selection| {
+                if let Some(score) = score
+                    && score < best_score
                 {
-                    best_distance = distance;
-                    best_depth = depth;
-                    best = Some((selection, distance, (selected.mol_type, selected.mol_i)));
+                    best_score = score;
+                    best = Some((selection, score, (selected.mol_type, selected.mol_i)));
                 }
+            };
+            // Ribbon and surfaces aren't scaled by size.
+            let size = match layer.view {
+                MoleculeView::Ribbon | MoleculeView::Surface | MoleculeView::Dots => 1.,
+                _ => layer.size,
             };
             for (a, &included) in mask.iter().enumerate() {
                 if !included {
                     continue;
                 }
+                // Layers draw every ball-and-stick atom at the same radius.
                 let radius = match layer.view {
-                    MoleculeView::SpaceFill => common.atoms[a].element.vdw_radius() * layer.size,
-                    MoleculeView::Ribbon | MoleculeView::Surface | MoleculeView::Dots => 1.2,
-                    _ => 0.8 * layer.size,
+                    MoleculeView::BallAndStick => Some(BALL_STICK_RADIUS),
+                    view => pick::atom_radius(view, &common.atoms[a]),
                 };
                 consider(
-                    position(a),
-                    radius,
+                    radius.and_then(|r| ray.sphere(position(a), r * size)),
                     Selection::from_atom(selected.mol_type, selected.mol_i, a),
                 );
             }
@@ -160,14 +159,17 @@ pub fn pick(state: &State, ray: (Vec3, Vec3)) -> Option<(Selection, f32, (MolTyp
                 MoleculeView::Sticks | MoleculeView::BallAndStick | MoleculeView::Backbone
             ) {
                 for (i, bond) in common.bonds.iter().enumerate() {
-                    if mask.get(bond.atom_0) == Some(&true) && mask.get(bond.atom_1) == Some(&true)
+                    if mask.get(bond.atom_0) != Some(&true) || mask.get(bond.atom_1) != Some(&true)
                     {
-                        consider(
-                            (position(bond.atom_0) + position(bond.atom_1)) / 2.,
-                            0.6 * layer.size,
-                            Selection::from_bond(selected.mol_type, selected.mol_i, i),
-                        );
+                        continue;
                     }
+                    let to_h = common.atoms[bond.atom_0].element == Element::Hydrogen
+                        || common.atoms[bond.atom_1].element == Element::Hydrogen;
+                    let radius = bond_extent_radius(bond.bond_type, selected.mol_type, to_h) * size;
+                    consider(
+                        ray.capsule(position(bond.atom_0), position(bond.atom_1), radius),
+                        Selection::from_bond(selected.mol_type, selected.mol_i, i),
+                    );
                 }
             }
         }

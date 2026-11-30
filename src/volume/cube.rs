@@ -1,9 +1,17 @@
-use std::{fs, io, path::Path};
+use std::{
+    fs,
+    io::{self, BufWriter, Write},
+    path::Path,
+};
 
 use bincode::{Decode, Encode};
 use lin_alg::f32::Vec3;
 
 const BOHR_TO_ANGSTROM: f32 = 0.529_177_2;
+
+/// Starts the comment line of Cube files we write, followed by the kind's label. Our file names
+/// may not classify reliably.
+const KIND_MARKER: &str = "Molchanica: ";
 
 #[derive(Clone, Copy, Debug, Decode, Encode, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -47,6 +55,21 @@ pub(crate) struct Cube {
     pub axes: [Vec3; 3],
     pub atoms: Vec<Atom>,
     pub datasets: Vec<Dataset>,
+}
+
+/// The kind a Cube file we wrote marks in its comment line.
+fn marked_kind(comment: &str) -> Option<Kind> {
+    let label = comment.trim().strip_prefix(KIND_MARKER)?;
+
+    [
+        Kind::Density,
+        Kind::Orbital,
+        Kind::Spin,
+        Kind::Potential,
+        Kind::Scalar,
+    ]
+    .into_iter()
+    .find(|kind| kind.label() == label)
 }
 
 pub(crate) fn is_cube(path: &Path) -> bool {
@@ -178,7 +201,8 @@ impl Cube {
             .filter(|&n| n > 0 && n <= text.len() / 2 + 1)
             .ok_or_else(|| invalid("Cube dataset sizes do not match the file"))?;
 
-        let kind = classify(path, &format!("{title} {comment}"), signed_atoms < 0);
+        let kind = marked_kind(comment)
+            .unwrap_or_else(|| classify(path, &format!("{title} {comment}"), signed_atoms < 0));
         let mut datasets = Vec::new();
         for i in 0..dataset_count {
             let label = if signed_atoms < 0 {
@@ -221,6 +245,61 @@ impl Cube {
         cube.validate()?;
 
         Ok(cube)
+    }
+
+    /// Writes a Gaussian Cube file, in Bohr.
+    pub fn save(&self, path: &Path, title: &str) -> io::Result<()> {
+        let bohr = |v: Vec3| v / BOHR_TO_ANGSTROM;
+        let mut out = BufWriter::new(fs::File::create(path)?);
+
+        writeln!(out, "{}", title.lines().next().unwrap_or_default())?;
+        writeln!(out, "{KIND_MARKER}{}", self.kind.label())?;
+
+        let o = bohr(self.origin);
+        writeln!(
+            out,
+            "{:5} {:12.6} {:12.6} {:12.6} {:5}",
+            self.atoms.len(),
+            o.x,
+            o.y,
+            o.z,
+            self.datasets.len()
+        )?;
+        for (n, axis) in self.dims.iter().zip(self.axes) {
+            let a = bohr(axis);
+            writeln!(out, "{n:5} {:12.6} {:12.6} {:12.6}", a.x, a.y, a.z)?;
+        }
+        for atom in &self.atoms {
+            let p = bohr(atom.position);
+            writeln!(
+                out,
+                "{:5} {:12.6} {:12.6} {:12.6} {:12.6}",
+                atom.number, atom.number as f32, p.x, p.y, p.z
+            )?;
+        }
+
+        // Z varies fastest; six values per line, and a new line for each Z row.
+        let [nx, ny, nz] = self.dims;
+        for x in 0..nx {
+            for y in 0..ny {
+                let mut column = 0;
+                for z in 0..nz {
+                    let i = x + nx * (y + ny * z);
+                    for dataset in &self.datasets {
+                        write!(out, " {:.5E}", dataset.values[i])?;
+                        column += 1;
+                        if column % 6 == 0 {
+                            writeln!(out)?;
+                        }
+                    }
+                }
+                if column % 6 != 0 {
+                    writeln!(out)?;
+                }
+            }
+        }
+
+        out.flush()
     }
 
     pub fn validate(&self) -> io::Result<()> {

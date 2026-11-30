@@ -9,7 +9,7 @@ pub mod pharmacophore;
 pub mod protein_comparison;
 pub mod protein_design;
 mod protein_res_management;
-mod quantum_chem;
+pub(in crate::ui) mod quantum_chem;
 pub(in crate::ui) mod rama_plot;
 pub mod reactions;
 #[cfg(feature = "synthesis")]

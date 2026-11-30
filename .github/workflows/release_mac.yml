@@ -80,6 +80,7 @@ jobs:
           clone Bio-tools ../bio_tools
           clone graphics ../../graphics
           clone lin_alg ../../lin_alg
+          clone software_manager ../../software_manager
 
       # No CUDA on macOS.
       - name: Build
