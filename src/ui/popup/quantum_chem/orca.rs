@@ -150,7 +150,12 @@ impl OrcaForm {
 
     /// The input's title: the molecules the geometry came from.
     pub fn title(&self) -> &str {
-        self.source().map_or("Molecule", |source| &source.name)
+        self.source_name().unwrap_or("Molecule")
+    }
+
+    /// The molecules the geometry came from, while it's still theirs.
+    pub fn source_name(&self) -> Option<&str> {
+        self.source().map(|source| source.name.as_str())
     }
 
     /// Remake the preview, and reread the geometry, if the parameters changed. Very large molecules

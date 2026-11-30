@@ -24,7 +24,7 @@ use lin_alg::f32::Vec3;
 use rayon::prelude::*;
 
 use crate::{
-    prefs::OpenType,
+    prefs::{OpenHistory, OpenType},
     state::State,
     volume::{
         self,
@@ -187,8 +187,39 @@ fn sample(
     Ok(cube)
 }
 
+/// Under the prefs folder. Holds sampled grids, each in its own folder, so they reopen next
+/// session.
+const GRIDS_DIR: &str = "orbital_grids";
+
+/// A sampled grid, and where it was written.
+struct Plot {
+    path: PathBuf,
+    cube: Cube,
+    name: String,
+    saved: io::Result<()>,
+}
+
+/// Replaces characters file names can't hold.
+fn file_label(text: &str) -> String {
+    let label: String = text
+        .chars()
+        .map(|c| {
+            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+                '-'
+            } else {
+                c
+            }
+        })
+        .take(80)
+        .collect();
+
+    label.trim().to_owned()
+}
+
 pub(crate) struct Item {
     pub path: PathBuf,
+    /// E.g. the molecule it was computed for. Shown instead of the file name.
+    pub name: Option<String>,
     pub source: Arc<str>,
     pub data: Arc<Wavefunction>,
     /// Whether this is the active one, inspected in its own window.
@@ -196,7 +227,7 @@ pub(crate) struct Item {
     pub orbital: usize,
     pub region: Region,
     pub field: Field,
-    pending: Option<mpsc::Receiver<io::Result<(String, Cube)>>>,
+    pending: Option<mpsc::Receiver<io::Result<Plot>>>,
     pub error: Option<String>,
 }
 
@@ -223,6 +254,7 @@ impl Item {
         });
         Ok(Self {
             path,
+            name: None,
             source: source.into(),
             data: Arc::new(w),
             inspect: false,
@@ -239,6 +271,14 @@ impl Item {
     }
 
     pub fn title(&self) -> String {
+        match &self.name {
+            Some(name) => format!("{name} orbitals"),
+            None => self.file_title(),
+        }
+    }
+
+    /// From the file's name and folder.
+    fn file_title(&self) -> String {
         let file = self.path.file_name().unwrap_or_default().to_string_lossy();
         let parent = self
             .path
@@ -254,7 +294,8 @@ impl Item {
         self.pending.is_some()
     }
 
-    fn plot(&mut self, sampler: Sampler, ctx: &Context) {
+    /// Samples a grid, and writes it under `grids_dir`.
+    fn plot(&mut self, sampler: Sampler, grids_dir: &Path, ctx: &Context) {
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         let (w, region, field, orbital) = (
@@ -263,14 +304,38 @@ impl Item {
             self.field,
             self.orbital,
         );
-        let name = if field == Field::Orbital {
-            format!("Orbital {}", orbital + 1)
-        } else {
-            field.kind().label().into()
+
+        let field_name = match field {
+            Field::Density => "elec density".to_owned(),
+            Field::Spin => "spin density".to_owned(),
+            Field::Orbital => format!("orbital {}", orbital + 1),
         };
+        let label = match &self.name {
+            Some(name) => name.clone(),
+            None => self
+                .path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let name = format!("{label} {field_name}");
+        let dir = grids_dir.join(format!("{:016x}", rand::random::<u64>()));
+        let path = dir.join(format!("{}.cube", file_label(&name)));
+
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let _ = tx.send(sample(&w, region, field, orbital, &sampler).map(|cube| (name, cube)));
+            let plot = sample(&w, region, field, orbital, &sampler).map(|cube| {
+                let saved = fs::create_dir_all(&dir).and_then(|_| cube.save(&path, &name));
+                Plot {
+                    path,
+                    cube,
+                    name,
+                    saved,
+                }
+            });
+
+            let _ = tx.send(plot);
             ctx.request_repaint();
         });
     }
@@ -283,18 +348,54 @@ pub(crate) fn select(items: &mut [Item], index: Option<usize>) {
     }
 }
 
-pub(crate) fn open(state: &mut State, path: &Path) -> io::Result<()> {
+/// `name`: e.g. the molecule it was computed for. Defaults to the name it had when last open.
+/// `inspect`: make it the active one, and show its orbital coefficients.
+pub(crate) fn open(
+    state: &mut State,
+    path: &Path,
+    name: Option<String>,
+    inspect: bool,
+) -> io::Result<usize> {
     if let Some(i) = state.wavefunctions.iter().position(|i| i.path == path) {
-        select(&mut state.wavefunctions, Some(i));
-        return Ok(());
+        if name.is_some() {
+            state.wavefunctions[i].name = name;
+        }
+        if inspect {
+            select(&mut state.wavefunctions, Some(i));
+        }
+
+        return Ok(i);
     }
-    let item = Item::load(path)?;
-    state.update_history(path, OpenType::Wavefunction, Some(item.title()));
+
+    let mut item = Item::load(path)?;
+    item.name = name.or_else(|| {
+        let history = state
+            .to_save
+            .open_history
+            .iter()
+            .find(|h| h.type_ == OpenType::Wavefunction && h.path == path)?;
+
+        restored_name(&item, history)
+    });
+
+    let ident = item.name.clone().unwrap_or_else(|| item.file_title());
+    state.update_history(path, OpenType::Wavefunction, Some(ident));
     state.wavefunctions.push(item);
 
     let i = state.wavefunctions.len() - 1;
-    select(&mut state.wavefunctions, Some(i));
-    Ok(())
+    if inspect {
+        select(&mut state.wavefunctions, Some(i));
+    }
+
+    Ok(i)
+}
+
+/// The name a wavefunction had in its history entry, if not its file title.
+pub(crate) fn restored_name(item: &Item, history: &OpenHistory) -> Option<String> {
+    history
+        .ident
+        .clone()
+        .filter(|name| *name != item.file_title())
 }
 
 /// Closes a wavefunction, and stops it reopening next session.
@@ -325,9 +426,28 @@ pub(crate) fn start_plots(state: &mut State, indices: &[usize], ctx: &Context) {
     }
 
     let sampler = Sampler::new(state);
+    let grids_dir = state.volatile.prefs_dir.join(GRIDS_DIR);
     for &i in indices {
-        state.wavefunctions[i].plot(sampler.clone(), ctx);
+        state.wavefunctions[i].plot(sampler.clone(), &grids_dir, ctx);
     }
+}
+
+/// Removes sampled grids no history entry refers to.
+pub(crate) fn cleanup_grids(prefs_dir: &Path, referenced: &[PathBuf]) -> io::Result<()> {
+    let entries = match fs::read_dir(prefs_dir.join(GRIDS_DIR)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+
+    for entry in entries {
+        let dir = entry?.path();
+        if dir.is_dir() && !referenced.iter().any(|path| path.starts_with(&dir)) {
+            fs::remove_dir_all(dir)?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Shows grids that finished sampling.
@@ -339,14 +459,13 @@ pub(crate) fn receive_plots(state: &mut State, scene: &mut Scene, updates: &mut 
         };
 
         match rx.try_recv() {
-            Ok(Ok((name, cube))) => {
-                plots.push((
-                    item.path.with_file_name(format!(
-                        "{} · {name}.grid",
-                        item.path.file_stem().unwrap_or_default().to_string_lossy()
-                    )),
-                    cube,
-                ));
+            Ok(Ok(plot)) => {
+                if let Err(error) = &plot.saved {
+                    item.error = Some(format!(
+                        "Couldn't save the grid, so it won't reopen next session: {error}"
+                    ));
+                }
+                plots.push(plot);
                 item.pending = None;
             }
             Ok(Err(error)) => {
@@ -361,7 +480,10 @@ pub(crate) fn receive_plots(state: &mut State, scene: &mut Scene, updates: &mut 
         }
     }
 
-    for (name, cube) in plots {
-        volume::show_sampled(state, scene, updates, name, cube);
+    for plot in plots {
+        let saved = plot.saved.is_ok();
+        volume::show_sampled(
+            state, scene, updates, plot.path, plot.cube, plot.name, saved,
+        );
     }
 }

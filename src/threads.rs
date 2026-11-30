@@ -336,6 +336,9 @@ pub fn start_session_restore(state: &mut State) {
         if let Err(error) = managed_mols::cleanup_orphans(&prefs_dir, &referenced) {
             eprintln!("Unable to clean managed molecule cache: {error}");
         }
+        if let Err(error) = crate::wavefunction::cleanup_grids(&prefs_dir, &referenced) {
+            eprintln!("Unable to clean sampled orbital grids: {error}");
+        }
 
         for history in histories.into_iter().filter(|history| history.last_session) {
             let path = history.path.clone();
@@ -421,7 +424,8 @@ fn apply_session_restore_item(
             }
         }
         SessionRestorePayload::Cube(cube) => {
-            let index = state.volumes.push(cube);
+            let name = crate::volume::restored_name(&cube, &history);
+            let index = state.volumes.push(cube, name);
             if state.volatile.active_mol.is_none() && state.volatile.active_seq.is_none() {
                 state.volumes.active = Some(index);
             }

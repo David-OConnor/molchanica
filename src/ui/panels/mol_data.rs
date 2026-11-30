@@ -996,6 +996,7 @@ pub(in crate::ui) fn display_mol_data(
         let mut join_clicked = false;
         let mut cancel_join = false;
         let mut make_3d = false;
+        let mut quick_density = false;
         let mut load_all_idents = false;
 
         let loading_idents = state.volatile.thread_receivers.all_idents_avail.is_some();
@@ -1080,6 +1081,14 @@ pub(in crate::ui) fn display_mol_data(
                             pubchem::open_overview(cid);
                         }
                     }
+
+                    quick_density = button!(
+                        ui,
+                        "Quick elec ρ",
+                        COLOR_ACTION,
+                        "Calculate and open total electron density with PBE0/def2-SVP."
+                    )
+                    .clicked();
 
                     if load_all_idents_button(ui, loading_idents) {
                         // Deferred; starting the lookup needs `state` mutably.
@@ -1177,6 +1186,10 @@ pub(in crate::ui) fn display_mol_data(
             && let MolGenericRefMut::Small(m) = mol
         {
             m.idents.push(MolIdent::PubChem(cid));
+        }
+
+        if quick_density {
+            popup::quantum_chem::start_quick_density(state, ui);
         }
 
         if load_all_idents

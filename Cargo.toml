@@ -40,9 +40,8 @@ mol_defs = { version = "0.1.1", features = ["render"] }
 #adme = { path = "../adme", optional = true }
 #synthesis = { path = "../synthesis", optional = true }
 
-# Checking for, downloading, and installing new releases, from the About popup. Without its
-# default `gui` feature, which is the Software Manager application itself.
-software_manager = "0.1.1"
+# Shared updater for the About popup, without the optional `gui` feature.
+software_manager = "0.1.2"
 
 
 # For loading and saving config
@@ -66,8 +65,8 @@ flate2 = "1.1" # Preview and load compressed model outputs while preserving raw 
 
 # We use Parquet for molecule databases, e.g. for screening, and a built-in convenience set.
 # Parquet is the on-disk format; Arrow is its in-memory format.
-parquet = { version = "60.1", features = ["arrow"] }
-arrow = "60.1"
+parquet = { version = "60.2", features = ["arrow"] }
+arrow = "60.2"
 # Parquet reads from anything implementing `ChunkReader`; `Bytes` is how we point one at the
 # database embedded in the binary, rather than a file on disk.
 bytes = "1.12"
@@ -103,7 +102,6 @@ bio_files = { path = "../bio_files" }
 dynamics = { path = "../dynamics" }
 mol_defs = { path = "../mol_defs" }
 ewald = { path = "../ewald" }
-#software_manager = { path = "../../software_manager" }
 
 
 [build-dependencies]

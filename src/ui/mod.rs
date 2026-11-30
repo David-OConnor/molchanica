@@ -999,6 +999,7 @@ pub fn ui_handler(state: &mut State, ui: &mut Ui, scene: &mut Scene) -> EngineUp
         state.to_save.save_flag = true;
     }
 
+    popup::tool_runner::poll_quantum_chem(state, ui.ctx());
     handle_input(state, ui, &mut updates, scene);
 
     let mut redraw = RedrawFlags::default();

@@ -26,7 +26,7 @@ use crate::{
     cam::{VIEW_DIR_FRONT, cam_look_at_outside},
     drawing::{EntityClass, append_translucent_mesh},
     mol_manip::{self, RigidTransform, transform_peptide_mesh},
-    prefs::OpenType,
+    prefs::{OpenHistory, OpenType},
     render::{MESH_BOND, MESH_SPHERE_MEDRES, MESH_VOLUME, MESH_VOLUME_APART, set_flashlight},
     selection::Selection,
     state::{OperatingMode, State},
@@ -218,6 +218,8 @@ fn default_contour(kind: Kind, peak: f32) -> f32 {
 
 struct Volume {
     view: SavedVolume,
+    /// E.g. the molecule it was computed for. Shown instead of the file name.
+    name: Option<String>,
     /// The latest finished surface, drawn until a newer one replaces it.
     mesh: Option<Mesh>,
     /// Settings changed since the current mesh or job started.
@@ -235,12 +237,13 @@ struct Volume {
 }
 
 impl Volume {
-    fn new(view: SavedVolume, id: u64) -> Self {
+    fn new(view: SavedVolume, name: Option<String>, id: u64) -> Self {
         let atoms = atom_entities(&view.grid);
         let contour_peak = contour_peak(&view.grid, view.dataset);
 
         Self {
             view,
+            name,
             mesh: None,
             stale: true,
             job: None,
@@ -250,6 +253,10 @@ impl Volume {
             placement: RigidTransform::default(),
             baked: RigidTransform::default(),
         }
+    }
+
+    fn name(&self) -> String {
+        self.name.clone().unwrap_or_else(|| self.view.name())
     }
 
     fn unbaked(&self) -> RigidTransform {
@@ -338,8 +345,8 @@ pub(crate) struct Volumes {
 }
 
 impl Volumes {
-    pub fn push(&mut self, volume: SavedVolume) -> usize {
-        self.items.push(Volume::new(volume, self.next_id));
+    pub fn push(&mut self, volume: SavedVolume, name: Option<String>) -> usize {
+        self.items.push(Volume::new(volume, name, self.next_id));
         self.next_id += 1;
         self.dirty = true;
 
@@ -397,13 +404,28 @@ impl Volumes {
         })
     }
 
-    pub fn restore(views: Vec<SavedVolume>, active: Option<usize>) -> io::Result<Self> {
+    /// Display names, in order. See [`Volume::name`].
+    pub fn names(&self) -> Vec<Option<String>> {
+        self.items
+            .iter()
+            .map(|volume| volume.name.clone())
+            .collect()
+    }
+
+    /// `names` may be shorter than `views`.
+    pub fn restore(
+        views: Vec<SavedVolume>,
+        names: Vec<Option<String>>,
+        active: Option<usize>,
+    ) -> io::Result<Self> {
         for view in &views {
             view.validate()?;
         }
+
         let mut volumes = Self::default();
+        let mut names = names.into_iter();
         for view in views {
-            volumes.push(view);
+            volumes.push(view, names.next().flatten());
         }
         volumes.active = active.filter(|&i| i < volumes.items.len());
 
@@ -438,9 +460,16 @@ impl Volumes {
     }
 }
 
+/// The name a volume had in its history entry, if not its file name.
+pub(crate) fn restored_name(view: &SavedVolume, history: &OpenHistory) -> Option<String> {
+    history.ident.clone().filter(|name| *name != view.name())
+}
+
+/// `name`: e.g. the molecule it was computed for. Defaults to the name it had when last open.
 pub(crate) fn open(
     state: &mut State,
     path: &Path,
+    name: Option<String>,
     scene: &mut Scene,
     updates: &mut EngineUpdates,
 ) -> io::Result<()> {
@@ -451,29 +480,55 @@ pub(crate) fn open(
         .position(|volume| volume.view.path == path)
     {
         Some(index) => {
-            state.volumes.items[index].view.visible = true;
+            let volume = &mut state.volumes.items[index];
+            volume.view.visible = true;
+            if name.is_some() {
+                volume.name = name;
+            }
             state.volumes.dirty = true;
+
             index
         }
-        None => state.volumes.push(SavedVolume::load(path)?),
+        None => {
+            let view = SavedVolume::load(path)?;
+            let name = name.or_else(|| {
+                let history = state
+                    .to_save
+                    .open_history
+                    .iter()
+                    .find(|h| h.type_ == OpenType::Cube && h.path == path)?;
+
+                restored_name(&view, history)
+            });
+
+            state.volumes.push(view, name)
+        }
     };
-    let name = state.volumes.items[index].view.name();
+
+    let name = state.volumes.items[index].name();
     state.update_history(path, OpenType::Cube, Some(name));
     focus(state, scene, updates, index);
 
     Ok(())
 }
 
+/// Shows a grid sampled here. `saved`: it was written to `path`, so can reopen next session.
 pub(crate) fn show_sampled(
     state: &mut State,
     scene: &mut Scene,
     updates: &mut EngineUpdates,
-    name: PathBuf,
+    path: PathBuf,
     grid: Cube,
+    name: String,
+    saved: bool,
 ) {
-    let i = state
-        .volumes
-        .push(SavedVolume::from_grid(&name, grid, None));
+    let view = SavedVolume::from_grid(&path, grid, None);
+    let i = state.volumes.push(view, Some(name.clone()));
+
+    if saved {
+        state.update_history(&path, OpenType::Cube, Some(name));
+    }
+
     focus(state, scene, updates, i);
 }
 
@@ -551,7 +606,7 @@ pub(crate) fn sidebar(
     let volumes = &mut state.volumes;
     for (i, volume) in volumes.items.iter_mut().enumerate() {
         let active = volumes.active == Some(i);
-        let name = volume.view.name();
+        let name = volume.name();
         let help = format!(
             "{}\n\nMake this volume map the active / selected one. Middle click to close it.",
             volume.view.path.display()

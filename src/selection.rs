@@ -2,35 +2,27 @@
 //! mapping 2D to 3D coordinates, and choosing the right item from what's open and visible.
 
 pub mod expression;
+pub mod pick;
 
 use std::{fmt, fmt::Display, str::FromStr};
 
 use bincode::{Decode, Encode};
 use bio_files::ResidueType;
 use graphics::{ControlScheme, EngineUpdates, Scene};
-use lin_alg::f32::Vec3 as Vec3F32;
 use mol_defs::molecules::{
     Atom, AtomRole, Bond, Chain, MolType, common::MoleculeCommon, peptide::MoleculePeptide,
 };
-use na_seq::{AminoAcid, Element, Element::Hydrogen};
+use na_seq::{AminoAcid, Element::Hydrogen};
 
 use crate::{
-    drawing::MoleculeView,
+    drawing::{MoleculeView, atoms_bonds::BALL_RADIUS_WATER_O},
     mol_editor::sync_md,
     mol_manip,
     mol_manip::{ManipMode, ManipTarget},
+    selection::pick::{PickRay, PickScore},
     state::{OperatingMode, State, StateUi},
     util::{RedrawFlags, orbit_center},
 };
-
-// For hydrogens
-const SELECTION_DIST_THRESH_H: f32 = 0.5; // e.g. ball + stick, or stick.
-const SELECTION_DIST_THRESH_SMALL: f32 = 0.8; // e.g. ball + stick, or stick.
-const SELECTION_DIST_THRESH_BOND: f32 = 0.6; // e.g. ball + stick, or stick.
-// Setting this high rel to `THRESH_SMALL` will cause more accidental selections of nearby atoms that
-// the cursor is closer to the center of, but are behind the desired one.
-// Setting it too low will cause the selector to "miss", even though the cursor is on an atom visual.
-const SELECTION_DIST_THRESH_LARGE: f32 = 1.2; // e.g. VDW views like spheres.
 
 const SEL_NEAR_PAD: f32 = 4.;
 
@@ -155,12 +147,43 @@ impl Selection {
     }
 }
 
-fn selection_dist_thresh(view: MoleculeView, bond_mode: bool) -> f32 {
-    match view {
-        MoleculeView::SpaceFill => SELECTION_DIST_THRESH_LARGE,
-        _ if bond_mode => SELECTION_DIST_THRESH_BOND,
-        _ => SELECTION_DIST_THRESH_SMALL,
+/// Ligands etc. that are part of a peptide are drawn per the small-molecule view.
+fn is_lig_atom(atom: &Atom) -> bool {
+    atom.hetero && atom.role != Some(AtomRole::Water)
+}
+
+/// Pick radius for a peptide atom, per the view it's drawn with.
+fn pep_atom_radius(ui: &StateUi, atom: &Atom) -> Option<f32> {
+    if is_lig_atom(atom) {
+        return pick::atom_radius(ui.mol_view.non_peptide_or_default(), atom);
     }
+
+    if atom.role == Some(AtomRole::Water) {
+        return matches!(
+            ui.mol_view_peptide,
+            MoleculeView::Sticks | MoleculeView::BallAndStick
+        )
+        .then_some(BALL_RADIUS_WATER_O);
+    }
+
+    pick::atom_radius(ui.mol_view_peptide, atom)
+}
+
+/// Pick radius for a peptide bond, per the view it's drawn with.
+fn pep_bond_radius(ui: &StateUi, bond: &Bond, atom_0: &Atom, atom_1: &Atom) -> Option<f32> {
+    let view = if is_lig_atom(atom_0) || is_lig_atom(atom_1) {
+        ui.mol_view.non_peptide_or_default()
+    } else {
+        ui.mol_view_peptide
+    };
+
+    pick::bond_radius(
+        view,
+        bond.bond_type,
+        bond.is_backbone,
+        MolType::Peptide,
+        atom_0.element == Hydrogen || atom_1.element == Hydrogen,
+    )
 }
 
 #[derive(Debug)]
@@ -176,28 +199,27 @@ impl Nearest {
     }
 }
 
-/// From under the cursor; pick the one near the ray, closest to the camera. This function is
-/// run after the ray geometry is calculated, and is responsible for determining which atoms, residues, etc
-/// are available for selection. It takes into account graphical filters, so only visible items
-/// are selected.
+/// From under the cursor; pick the visible item the ray hits first, or failing that, the one it
+/// passes nearest. This function is run after the ray geometry is calculated, and is responsible
+/// for determining which atoms, residues, etc are available for selection. It takes into account
+/// graphical filters, so only visible items are selected.
 ///
-/// Can select atoms from the protein, or ligand. Returns both the selection, and the distance;
-/// we use this if running this for both atoms and bonds, so we can find the closest of the two.
+/// Can select atoms from the protein, or ligand. Returns both the selection, and its score;
+/// we use this if running this for both atoms and bonds, so we can find the best of the two.
 ///
 /// todo: Refactor this to fix DRY among mol types.
 pub fn find_sel_from_cursor_ray(
-    items_pep_along_ray: &[(usize, usize)],
-    items_lig_along_ray: &[(usize, usize)],
-    items_na_along_ray: &[(usize, usize)],
-    items_lipid_along_ray: &[(usize, usize)],
-    items_pocket_along_ray: &[(usize, usize)],
+    items_pep_along_ray: &[(usize, usize, PickScore)],
+    items_lig_along_ray: &[(usize, usize, PickScore)],
+    items_na_along_ray: &[(usize, usize, PickScore)],
+    items_lipid_along_ray: &[(usize, usize, PickScore)],
+    items_pocket_along_ray: &[(usize, usize, PickScore)],
     atoms_pep: &[Vec<Atom>],
     // ress: &[Residue],
     atoms_lig: &[Vec<Atom>],
     atoms_na: &[Vec<Atom>],
     atoms_lipid: &[Vec<Atom>],
     atoms_pocket: &[Vec<Atom>],
-    ray: &(Vec3F32, Vec3F32),
     ui: &StateUi,
     chains: &[Vec<Chain>],
     // These aren't required if not in bond mode.
@@ -208,29 +230,24 @@ pub fn find_sel_from_cursor_ray(
     bonds_pocket: &[Vec<Bond>],
     bond_mode: bool,
     shift_held: bool,
-) -> (Selection, f32, Option<(MolType, usize)>) {
+) -> (Selection, PickScore, Option<(MolType, usize)>) {
     if items_pep_along_ray.is_empty()
         && items_lig_along_ray.is_empty()
         && items_na_along_ray.is_empty()
         && items_lipid_along_ray.is_empty()
         && items_pocket_along_ray.is_empty()
     {
-        return (Selection::None, f32::INFINITY, None);
+        return (Selection::None, PickScore::NONE, None);
     }
-
-    const INIT_DIST: f32 = f32::INFINITY;
-
-    let ray_dir = (ray.1 - ray.0).to_normalized();
-    let mut near_t = INIT_DIST;
 
     let mut nearest = Nearest {
         mol_type: MolType::Peptide,
         mol_i: 0,
         atom_i: 0,
     };
-    let mut near_dist = INIT_DIST;
+    let mut best = PickScore::NONE;
 
-    for (i_mol, i_atom) in items_pep_along_ray {
+    for (i_mol, i_atom, score) in items_pep_along_ray {
         let (Some(atoms_this), Some(bonds_this), Some(chains_this)) = (
             atoms_pep.get(*i_mol),
             bonds_pep.get(*i_mol),
@@ -282,7 +299,7 @@ pub fn find_sel_from_cursor_ray(
 
         // Ligands etc. that are part of a peptide have the sidechain role, but are drawn per the
         // small-molecule view, so stay selectable.
-        let lig_atom = atom.hetero && atom.role != Some(AtomRole::Water);
+        let lig_atom = is_lig_atom(atom);
 
         if !lig_atom
             && (ui.visibility.hide_sidechains
@@ -320,7 +337,7 @@ pub fn find_sel_from_cursor_ray(
             continue;
         }
 
-        let posit: Vec3F32 = if bond_mode {
+        if bond_mode {
             let bond = &bonds_this[*i_atom];
             let atom_0 = &atoms_this[bond.atom_0];
             let atom_1 = &atoms_this[bond.atom_1];
@@ -330,97 +347,52 @@ pub fn find_sel_from_cursor_ray(
             {
                 continue;
             }
-
-            ((atom_0.posit + atom_1.posit) / 2.).into()
-        } else {
-            let atom = &atoms_this[*i_atom];
-
-            if ui.visibility.hide_hydrogen && atom.element == Hydrogen {
-                continue;
-            }
-
-            atom.posit.into()
-        };
-
-        let (dist_to_ray, t) = ray_metrics(ray.0, ray_dir, posit);
-        if t < 0.0 {
-            continue;
         }
 
-        let eps = 1e-4;
-        if dist_to_ray + eps < near_dist || ((dist_to_ray - near_dist).abs() <= eps && t < near_t) {
+        if *score < best {
             nearest = Nearest {
                 mol_type: MolType::Peptide,
                 mol_i: *i_mol,
                 atom_i: *i_atom,
             };
-            near_dist = dist_to_ray;
-            near_t = t;
+            best = *score;
         }
     }
 
     // Second pass for ligands; we skip most of the hidden checks here that apply to protein atoms.
 
-    nearest_in_group(
-        items_lig_along_ray,
-        atoms_lig,
-        bonds_lig,
-        MolType::Ligand,
-        bond_mode,
-        ui.visibility.hide_hydrogen,
-        ray.0,
-        ray_dir,
-        &mut nearest,
-        &mut near_dist,
-        &mut near_t,
-    );
-
-    nearest_in_group(
-        items_na_along_ray,
-        atoms_na,
-        bonds_na,
-        MolType::NucleicAcid,
-        bond_mode,
-        ui.visibility.hide_hydrogen,
-        ray.0,
-        ray_dir,
-        &mut nearest,
-        &mut near_dist,
-        &mut near_t,
-    );
-
-    nearest_in_group(
-        items_lipid_along_ray,
-        atoms_lipid,
-        bonds_lipid,
-        MolType::Lipid,
-        bond_mode,
-        ui.visibility.hide_hydrogen,
-        ray.0,
-        ray_dir,
-        &mut nearest,
-        &mut near_dist,
-        &mut near_t,
-    );
-
-    nearest_in_group(
-        items_pocket_along_ray,
-        atoms_pocket,
-        bonds_pocket,
-        MolType::Pocket,
-        bond_mode,
-        ui.visibility.hide_hydrogen,
-        ray.0,
-        ray_dir,
-        &mut nearest,
-        &mut near_dist,
-        &mut near_t,
-    );
+    for (items, atoms, bonds, mol_type) in [
+        (items_lig_along_ray, atoms_lig, bonds_lig, MolType::Ligand),
+        (items_na_along_ray, atoms_na, bonds_na, MolType::NucleicAcid),
+        (
+            items_lipid_along_ray,
+            atoms_lipid,
+            bonds_lipid,
+            MolType::Lipid,
+        ),
+        (
+            items_pocket_along_ray,
+            atoms_pocket,
+            bonds_pocket,
+            MolType::Pocket,
+        ),
+    ] {
+        nearest_in_group(
+            items,
+            atoms,
+            bonds,
+            mol_type,
+            bond_mode,
+            ui.visibility.hide_hydrogen,
+            &mut nearest,
+            &mut best,
+        );
+    }
 
     // This is equivalent to our empty check above, but catches the case of the atom count being
     // empty due to hidden chains.
-    if near_dist == INIT_DIST {
-        return (Selection::None, f32::INFINITY, None);
+    if best == PickScore::NONE {
+        return (Selection::None, PickScore::NONE, None);
     }
 
     let indices = nearest.indices();
@@ -558,90 +530,88 @@ pub fn find_sel_from_cursor_ray(
         }
     };
 
-    (sel, near_dist, Some((nearest.mol_type, nearest.mol_i)))
+    (sel, best, Some((nearest.mol_type, nearest.mol_i)))
 }
 
-/// Helper
-pub fn points_along_ray_inner(
-    result: &mut Vec<(usize, usize)>,
-    ray: &(Vec3F32, Vec3F32),
-    ray_dir: Vec3F32,
-    dist_thresh: f32,
-    i_mol: usize,
-    i_atom_or_bond: usize,
-    posit: Vec3F32,
-    el: Option<Element>,
-) {
-    // Compute the closest point on the ray to the atom position
-    let to_atom: Vec3F32 = posit - ray.0;
-    let t = to_atom.dot(ray_dir);
-    if t < 0. || t > (ray.1 - ray.0).magnitude() {
-        return;
-    }
-
-    let closest_point = ray.0 + ray_dir * t;
-
-    // Compute the perpendicular distance to the ray
-    let dist_to_ray = (posit - closest_point).magnitude();
-
-    // We render Hydrogens smaller; use a smaller thresh
-    let mut thresh = dist_thresh;
-    if el == Some(Hydrogen) && thresh == SELECTION_DIST_THRESH_SMALL {
-        thresh = SELECTION_DIST_THRESH_H;
-    }
-
-    if dist_to_ray < thresh {
-        result.push((i_mol, i_atom_or_bond));
-    }
-}
-
-/// Used for cursor selection. Returns (atom indices prot, atom indices lig)
+/// Atoms the ray hits or nearly hits, as (mol i, atom i, score). `radius` gives each atom's pick
+/// radius, or None if it isn't drawn.
 fn points_along_ray_atom(
-    ray: (Vec3F32, Vec3F32),
+    ray: &PickRay,
     atoms: &[Vec<Atom>],
-    dist_thresh: f32,
-    // Each tuple is (mol i, atom i in that mol)
-) -> Vec<(usize, usize)> {
+    radius: impl Fn(&Atom) -> Option<f32>,
+) -> Vec<(usize, usize, PickScore)> {
     let mut result = Vec::new();
-
-    let ray_dir = (ray.1 - ray.0).to_normalized();
 
     for (i_mol, atoms_) in atoms.iter().enumerate() {
         for (i, atom) in atoms_.iter().enumerate() {
-            points_along_ray_inner(
-                &mut result,
-                &ray,
-                ray_dir,
-                dist_thresh,
-                i_mol,
-                i,
-                atom.posit.into(),
-                Some(atom.element),
-            );
+            if let Some(score) = radius(atom).and_then(|r| ray.sphere(atom.posit.into(), r)) {
+                result.push((i_mol, i, score));
+            }
         }
     }
 
     result
 }
 
+/// Bonds the ray hits or nearly hits, as (mol i, bond i, score). `radius` gives each bond's pick
+/// radius, or None if it isn't drawn.
+pub fn points_along_ray_bond(
+    ray: &PickRay,
+    bonds: &[Vec<Bond>],
+    // We need atoms to get positions
+    atoms: &[Vec<Atom>],
+    radius: impl Fn(&Bond, &Atom, &Atom) -> Option<f32>,
+) -> Vec<(usize, usize, PickScore)> {
+    let mut result = Vec::new();
+
+    for (i_mol, bonds) in bonds.iter().enumerate() {
+        for (i, bond) in bonds.iter().enumerate() {
+            let a0 = &atoms[i_mol][bond.atom_0];
+            let a1 = &atoms[i_mol][bond.atom_1];
+
+            if let Some(score) =
+                radius(bond, a0, a1).and_then(|r| ray.capsule(a0.posit.into(), a1.posit.into(), r))
+            {
+                result.push((i_mol, i, score));
+            }
+        }
+    }
+
+    result
+}
+
+/// Pick radii for non-peptide molecules.
+fn small_mol_radii(
+    view: MoleculeView,
+    mol_type: MolType,
+) -> (
+    impl Fn(&Atom) -> Option<f32>,
+    impl Fn(&Bond, &Atom, &Atom) -> Option<f32>,
+) {
+    let view = view.non_peptide_or_default();
+
+    let atom = move |a: &Atom| pick::atom_radius(view, a);
+    let bond = move |b: &Bond, a0: &Atom, a1: &Atom| {
+        let to_h = a0.element == Hydrogen || a1.element == Hydrogen;
+        pick::bond_radius(view, b.bond_type, b.is_backbone, mol_type, to_h)
+    };
+
+    (atom, bond)
+}
+
 /// A helper
 fn nearest_in_group(
-    items: &[(usize, usize)],
+    items: &[(usize, usize, PickScore)],
     atoms: &[Vec<Atom>], // All atoms
     bonds: &[Vec<Bond>], // All bonds
     mol_type: MolType,
     bond_mode: bool,
     hide_h: bool,
-    ray_origin: Vec3F32,
-    ray_dir: Vec3F32,
     nearest: &mut Nearest,
-    near_dist: &mut f32,
-    near_t: &mut f32, // tie-break: depth along ray
+    best: &mut PickScore,
 ) {
-    let eps = 1e-4;
-
-    for (i_mol, i_atom_bond) in items.iter() {
-        let posit: Vec3F32 = if bond_mode {
+    for (i_mol, i_atom_bond, score) in items {
+        if bond_mode {
             if *i_mol >= bonds.len() {
                 eprintln!(
                     "Error: bond mode but i_mol {i_mol} >= bonds.len() : {:?}",
@@ -657,67 +627,19 @@ fn nearest_in_group(
             if hide_h && (atom_0.element == Hydrogen || atom_1.element == Hydrogen) {
                 continue;
             }
-
-            ((atom_0.posit + atom_1.posit) / 2.).into()
-        } else {
-            let atom = &atoms[*i_mol][*i_atom_bond];
-            if hide_h && atom.element == Hydrogen {
-                continue;
-            }
-            atom.posit.into()
-        };
-
-        let (dist_to_ray, t) = ray_metrics(ray_origin, ray_dir, posit);
-        if t < 0.0 {
+        } else if hide_h && atoms[*i_mol][*i_atom_bond].element == Hydrogen {
             continue;
         }
 
-        if dist_to_ray + eps < *near_dist
-            || ((dist_to_ray - *near_dist).abs() <= eps && t < *near_t)
-        {
+        if *score < *best {
             *nearest = Nearest {
                 mol_type,
                 mol_i: *i_mol,
                 atom_i: *i_atom_bond,
             };
-            *near_dist = dist_to_ray;
-            *near_t = t;
+            *best = *score;
         }
     }
-}
-
-/// Used for cursor selection. Returns (atom indices prot, atom indices lig)
-pub fn points_along_ray_bond(
-    ray: (Vec3F32, Vec3F32),
-    bonds: &[Vec<Bond>],
-    // We need atoms to get positions
-    atoms: &[Vec<Atom>],
-    dist_thresh: f32,
-) -> Vec<(usize, usize)> {
-    let mut result = Vec::new();
-
-    let ray_dir = (ray.1 - ray.0).to_normalized();
-
-    for (i_mol, bonds) in bonds.iter().enumerate() {
-        for (i, bond) in bonds.iter().enumerate() {
-            let a0 = atoms[i_mol][bond.atom_0].posit;
-            let a1 = atoms[i_mol][bond.atom_1].posit;
-            let posit = (a0 + a1) / 2.0;
-
-            points_along_ray_inner(
-                &mut result,
-                &ray,
-                ray_dir,
-                dist_thresh,
-                i_mol,
-                i,
-                posit.into(),
-                None,
-            );
-        }
-    }
-
-    result
 }
 
 // We're updating the position to use `atom_posits` instead of the internal `Atom` posit field,
@@ -763,6 +685,8 @@ pub(crate) fn handle_selection_attempt(
     {
         selected_ray.0 += diff.to_normalized() * SEL_NEAR_PAD;
     }
+
+    let ray = PickRay::new(scene, selected_ray);
 
     // todo: Lots of DRY here!
 
@@ -810,26 +734,25 @@ pub(crate) fn handle_selection_attempt(
         .map(|mol| mol.common.bonds.clone())
         .collect();
 
-    // If we don't scale the selection distance appropriately, an atom etc
-    // behind the desired one, but closer to the ray, may be selected; likely
-    // this is undesired.
+    // Pick against each item's drawn size, so the front-most item under the cursor wins.
     let (sel_atoms, dist_atoms, atom_mol) = {
-        let dist_thresh_peptide = selection_dist_thresh(state.ui.mol_view_peptide, false);
-        let dist_thresh_mol = selection_dist_thresh(state.ui.mol_view, false);
+        let ui = &state.ui;
+        let radius = |mol_type| small_mol_radii(ui.mol_view, mol_type).0;
 
         let atoms_along_ray_pep =
-            points_along_ray_atom(selected_ray, &pep_atoms, dist_thresh_peptide);
+            points_along_ray_atom(&ray, &pep_atoms, |a| pep_atom_radius(ui, a));
 
-        let atoms_along_ray_lig = points_along_ray_atom(selected_ray, &lig_atoms, dist_thresh_mol);
-        let atoms_along_ray_na = points_along_ray_atom(selected_ray, &na_atoms, dist_thresh_mol);
+        let atoms_along_ray_lig = points_along_ray_atom(&ray, &lig_atoms, radius(MolType::Ligand));
+        let atoms_along_ray_na =
+            points_along_ray_atom(&ray, &na_atoms, radius(MolType::NucleicAcid));
         let atoms_along_ray_lipid =
-            points_along_ray_atom(selected_ray, &lipid_atoms, dist_thresh_mol);
+            points_along_ray_atom(&ray, &lipid_atoms, radius(MolType::Lipid));
         let atoms_along_ray_pocket =
-            points_along_ray_atom(selected_ray, &pocket_atoms, dist_thresh_mol);
+            points_along_ray_atom(&ray, &pocket_atoms, radius(MolType::Pocket));
 
         let atoms_along_ray_pep: Vec<_> = atoms_along_ray_pep
             .into_iter()
-            .filter(|(i, atom_i)| {
+            .filter(|(i, atom_i, _)| {
                 state.get_mol(MolType::Peptide, *i).is_some_and(|m| {
                     m.common().visible()
                         && crate::drawing::representations::default_visible(state, &m)
@@ -838,7 +761,7 @@ pub(crate) fn handle_selection_attempt(
             .collect();
         let atoms_along_ray_lig: Vec<_> = atoms_along_ray_lig
             .into_iter()
-            .filter(|(i, _)| {
+            .filter(|(i, _, _)| {
                 state.get_mol(MolType::Ligand, *i).is_some_and(|m| {
                     m.common().visible()
                         && crate::drawing::representations::default_visible(state, &m)
@@ -847,7 +770,7 @@ pub(crate) fn handle_selection_attempt(
             .collect();
         let atoms_along_ray_na: Vec<_> = atoms_along_ray_na
             .into_iter()
-            .filter(|(i, _)| {
+            .filter(|(i, _, _)| {
                 state.get_mol(MolType::NucleicAcid, *i).is_some_and(|m| {
                     m.common().visible()
                         && crate::drawing::representations::default_visible(state, &m)
@@ -856,7 +779,7 @@ pub(crate) fn handle_selection_attempt(
             .collect();
         let atoms_along_ray_lipid: Vec<_> = atoms_along_ray_lipid
             .into_iter()
-            .filter(|(i, _)| {
+            .filter(|(i, _, _)| {
                 state.get_mol(MolType::Lipid, *i).is_some_and(|m| {
                     m.common().visible()
                         && crate::drawing::representations::default_visible(state, &m)
@@ -865,7 +788,7 @@ pub(crate) fn handle_selection_attempt(
             .collect();
         let atoms_along_ray_pocket: Vec<_> = atoms_along_ray_pocket
             .into_iter()
-            .filter(|(i, _)| {
+            .filter(|(i, _, _)| {
                 state.get_mol(MolType::Pocket, *i).is_some_and(|m| {
                     m.common().visible()
                         && crate::drawing::representations::default_visible(state, &m)
@@ -885,7 +808,6 @@ pub(crate) fn handle_selection_attempt(
             &na_atoms,
             &lipid_atoms,
             &pocket_atoms,
-            &selected_ray,
             &state.ui,
             &pep_chains,
             &pep_bonds,
@@ -899,9 +821,6 @@ pub(crate) fn handle_selection_attempt(
     };
 
     let (sel_bonds, dist_bonds, bond_mol) = {
-        let dist_thresh_peptide = selection_dist_thresh(state.ui.mol_view_peptide, true);
-        let dist_thresh_mol = selection_dist_thresh(state.ui.mol_view, true);
-
         let mut lig_bonds = Vec::new();
         // todo: I don' tlike these clones.
         for mol in &state.ligands {
@@ -922,20 +841,25 @@ pub(crate) fn handle_selection_attempt(
             pocket_bonds.push(mol.common.bonds.clone());
         }
 
+        let ui = &state.ui;
+        let radius = |mol_type| small_mol_radii(ui.mol_view, mol_type).1;
+
         let atoms_along_ray_pep =
-            points_along_ray_bond(selected_ray, &pep_bonds, &pep_atoms, dist_thresh_peptide);
+            points_along_ray_bond(&ray, &pep_bonds, &pep_atoms, |b, a0, a1| {
+                pep_bond_radius(ui, b, a0, a1)
+            });
         let atoms_along_ray_lig =
-            points_along_ray_bond(selected_ray, &lig_bonds, &lig_atoms, dist_thresh_mol);
+            points_along_ray_bond(&ray, &lig_bonds, &lig_atoms, radius(MolType::Ligand));
         let atoms_along_ray_lipid =
-            points_along_ray_bond(selected_ray, &lipid_bonds, &lipid_atoms, dist_thresh_mol);
+            points_along_ray_bond(&ray, &lipid_bonds, &lipid_atoms, radius(MolType::Lipid));
         let atoms_along_ray_na =
-            points_along_ray_bond(selected_ray, &na_bonds, &na_atoms, dist_thresh_mol);
+            points_along_ray_bond(&ray, &na_bonds, &na_atoms, radius(MolType::NucleicAcid));
         let atoms_along_ray_pocket =
-            points_along_ray_bond(selected_ray, &pocket_bonds, &pocket_atoms, dist_thresh_mol);
+            points_along_ray_bond(&ray, &pocket_bonds, &pocket_atoms, radius(MolType::Pocket));
 
         let atoms_along_ray_pep: Vec<_> = atoms_along_ray_pep
             .into_iter()
-            .filter(|(i, bond_i)| {
+            .filter(|(i, bond_i, _)| {
                 let visible = state.get_mol(MolType::Peptide, *i).is_some_and(|m| {
                     m.common().visible()
                         && crate::drawing::representations::default_visible(state, &m)
@@ -952,7 +876,7 @@ pub(crate) fn handle_selection_attempt(
             .collect();
         let atoms_along_ray_lig: Vec<_> = atoms_along_ray_lig
             .into_iter()
-            .filter(|(i, _)| {
+            .filter(|(i, _, _)| {
                 state.get_mol(MolType::Ligand, *i).is_some_and(|m| {
                     m.common().visible()
                         && crate::drawing::representations::default_visible(state, &m)
@@ -961,7 +885,7 @@ pub(crate) fn handle_selection_attempt(
             .collect();
         let atoms_along_ray_na: Vec<_> = atoms_along_ray_na
             .into_iter()
-            .filter(|(i, _)| {
+            .filter(|(i, _, _)| {
                 state.get_mol(MolType::NucleicAcid, *i).is_some_and(|m| {
                     m.common().visible()
                         && crate::drawing::representations::default_visible(state, &m)
@@ -970,7 +894,7 @@ pub(crate) fn handle_selection_attempt(
             .collect();
         let atoms_along_ray_lipid: Vec<_> = atoms_along_ray_lipid
             .into_iter()
-            .filter(|(i, _)| {
+            .filter(|(i, _, _)| {
                 state.get_mol(MolType::Lipid, *i).is_some_and(|m| {
                     m.common().visible()
                         && crate::drawing::representations::default_visible(state, &m)
@@ -979,7 +903,7 @@ pub(crate) fn handle_selection_attempt(
             .collect();
         let atoms_along_ray_pocket: Vec<_> = atoms_along_ray_pocket
             .into_iter()
-            .filter(|(i, _)| {
+            .filter(|(i, _, _)| {
                 state.get_mol(MolType::Pocket, *i).is_some_and(|m| {
                     m.common().visible()
                         && crate::drawing::representations::default_visible(state, &m)
@@ -999,7 +923,6 @@ pub(crate) fn handle_selection_attempt(
             &na_atoms,
             &lipid_atoms,
             &pocket_atoms,
-            &selected_ray,
             &state.ui,
             &pep_chains,
             &pep_bonds,
@@ -1014,8 +937,9 @@ pub(crate) fn handle_selection_attempt(
 
     // A layer can reveal atoms hidden by the default view, or use a different radius.
     let (sel_atoms, dist_atoms, atom_mol) = if let Some((picked, distance, mol)) =
-        crate::drawing::representations::pick(state, selected_ray)
-        && distance < dist_atoms.min(dist_bonds)
+        crate::drawing::representations::pick(state, &ray)
+        && distance < dist_atoms
+        && distance < dist_bonds
     {
         (picked, distance, Some(mol))
     } else {
@@ -1165,6 +1089,9 @@ pub fn handle_selection_attempt_mol_editor(
 
     selected_ray.0 += diff.to_normalized() * SEL_NEAR_PAD;
 
+    let ray = PickRay::new(scene, selected_ray);
+    let (atom_radius, bond_radius) = small_mol_radii(state.ui.mol_view, MolType::Ligand);
+
     let mol = &state.mol_editor.mol;
 
     let atoms: Vec<_> = mol
@@ -1180,9 +1107,8 @@ pub fn handle_selection_attempt_mol_editor(
         .collect();
 
     let (sel_atoms, dist_atoms, _atom_mol) = {
-        let dist_thresh = selection_dist_thresh(state.ui.mol_view, false);
         let atoms_along_ray_lig =
-            points_along_ray_atom(selected_ray, std::slice::from_ref(&atoms), dist_thresh);
+            points_along_ray_atom(&ray, std::slice::from_ref(&atoms), atom_radius);
 
         find_sel_from_cursor_ray(
             &[],
@@ -1196,7 +1122,6 @@ pub fn handle_selection_attempt_mol_editor(
             &[],
             &[],
             &[],
-            &selected_ray,
             &state.ui,
             &Vec::new(),
             &Vec::new(),
@@ -1210,14 +1135,13 @@ pub fn handle_selection_attempt_mol_editor(
     };
 
     let (sel_bonds, dist_bonds, _bond_mol) = {
-        let dist_thresh = selection_dist_thresh(state.ui.mol_view, true);
         let bonds = mol.common.bonds.clone(); // todo: This clone...
 
         let bonds_along_ray_lig = points_along_ray_bond(
-            selected_ray,
+            &ray,
             std::slice::from_ref(&bonds),
             std::slice::from_ref(&atoms),
-            dist_thresh,
+            bond_radius,
         );
 
         find_sel_from_cursor_ray(
@@ -1232,7 +1156,6 @@ pub fn handle_selection_attempt_mol_editor(
             &[],
             &[],
             &[],
-            &selected_ray,
             &state.ui,
             &Vec::new(),
             &Vec::new(),
@@ -1363,15 +1286,6 @@ fn multi_sel_helper(
             _ => unimplemented!(),
         },
     }
-}
-
-// todo: Experimenting
-fn ray_metrics(ray_origin: Vec3F32, ray_dir: Vec3F32, posit: Vec3F32) -> (f32, f32) {
-    let to_p = posit - ray_origin;
-    let t = to_p.dot(ray_dir);
-    let closest = ray_origin + ray_dir * t;
-    let dist_to_ray = (posit - closest).magnitude();
-    (dist_to_ray, t)
 }
 
 /// Choose individual atoms/bonds or whole residues for selection and coloring.
