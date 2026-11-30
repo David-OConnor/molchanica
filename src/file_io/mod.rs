@@ -379,7 +379,10 @@ pub(crate) fn parse_session_history(
         }
         OpenType::Cube => SessionRestorePayload::Cube(crate::volume::SavedVolume::load(path)?),
         OpenType::Wavefunction => {
-            SessionRestorePayload::Wavefunction(crate::wavefunction::Item::load(path)?)
+            let mut item = crate::wavefunction::Item::load(path)?;
+            item.name = crate::wavefunction::restored_name(&item, &history);
+
+            SessionRestorePayload::Wavefunction(item)
         }
         OpenType::Map => SessionRestorePayload::Density(read_density_file(path)?),
         OpenType::Frcmod => {
@@ -526,8 +529,10 @@ impl State {
                 // todo
             }
             "map" | "mtz" => self.open_density_file(path, scene, engine_updates)?,
-            "cube" | "cub" => crate::volume::open(self, path, scene, engine_updates)?,
-            _ if bio_files::molden::is_molden(path) => crate::wavefunction::open(self, path)?,
+            "cube" | "cub" => crate::volume::open(self, path, None, scene, engine_updates)?,
+            _ if bio_files::molden::is_molden(path) => {
+                crate::wavefunction::open(self, path, None, true)?;
+            }
             // todo: lib, .dat etc as required. Using Amber force fields and its format
             // todo to start. We assume it'll be generalizable later.
             "frcmod" | "dat" => self.open_force_field(path)?,

@@ -57,6 +57,9 @@ const AR_SHORTEN_AMT: f32 = 0.4;
 const DBL_BOND_OFFSET: f32 = 0.1;
 // Two of these is the separation.
 const TRIPLE_BOND_OFFSET: f32 = 0.1;
+// Of bond radius; each cylinder of a double or triple bond.
+const DBL_BOND_RADIUS_RATIO: f32 = 0.5;
+const TRIPLE_BOND_RADIUS_RATIO: f32 = 0.4;
 
 // todo: Shinyness broken?
 pub const ATOM_SHININESS: f32 = 0.9;
@@ -70,7 +73,7 @@ pub const MD_WRAPPED_BOND_HIDE_THRESH: f32 = 3.0;
 pub const MD_SOLVENT_ATOM_RADIUS_SCALE: f32 = 0.4; // e.g. for ball and stick.
 pub const MD_SOLVENT_BOND_RADIUS_SCALE: f32 = 0.2;
 
-pub(in crate::drawing) const BALL_RADIUS_WATER_O: f32 = 0.09;
+pub(crate) const BALL_RADIUS_WATER_O: f32 = 0.09;
 pub(in crate::drawing) const BALL_RADIUS_WATER_H: f32 = 0.06;
 pub(in crate::drawing) const WATER_BOND_THICKNESS: f32 = 0.1;
 
@@ -353,6 +356,32 @@ fn bond_offset_direction(axis: Vec3, center: Vec3, neighbor: Vec3) -> Vec3 {
     (reference - axis * axis.dot(reference)).to_normalized()
 }
 
+/// Scales `BOND_RADIUS_BASE` for single and aromatic bonds.
+fn bond_radius_scaler(mol_type: MolType, mol_active: bool, to_hydrogen: bool) -> f32 {
+    let mut result = match mol_type {
+        MolType::Ligand | MolType::NucleicAcid if mol_active => BOND_RADIUS_LIG_RATIO_SEL,
+        MolType::Ligand | MolType::NucleicAcid => BOND_RADIUS_LIG_RATIO,
+        MolType::Lipid if mol_active => BOND_RADIUS_LIG_RATIO_SEL,
+        MolType::Lipid => BOND_RADIUS_LIPID_RATIO,
+        _ => 1.,
+    };
+
+    if to_hydrogen {
+        result *= BOND_RADIUS_RATIO_H;
+    }
+
+    result
+}
+
+/// Radius of a cylinder enclosing a bond's drawn cylinders (excluding the aromatic inner one).
+pub(crate) fn bond_extent_radius(bond_type: BondType, mol_type: MolType, to_hydrogen: bool) -> f32 {
+    match bond_type {
+        BondType::Double => BOND_RADIUS_BASE * DBL_BOND_RADIUS_RATIO + DBL_BOND_OFFSET,
+        BondType::Triple => BOND_RADIUS_BASE * TRIPLE_BOND_RADIUS_RATIO + TRIPLE_BOND_OFFSET,
+        _ => BOND_RADIUS_BASE * bond_radius_scaler(mol_type, false, to_hydrogen),
+    }
+}
+
 pub fn bond_entities(
     posit_0: Vec3,
     posit_1: Vec3,
@@ -384,29 +413,7 @@ pub fn bond_entities(
     let orientation = Quaternion::from_unit_vecs(UP_VEC, diff_unit);
     let dist_half = diff.magnitude() / 2.;
 
-    let mut radius_scaler = 1.;
-
-    match mol_type {
-        MolType::Ligand | MolType::NucleicAcid => {
-            if mol_active {
-                radius_scaler *= BOND_RADIUS_LIG_RATIO_SEL
-            } else {
-                radius_scaler *= BOND_RADIUS_LIG_RATIO;
-            }
-        }
-        MolType::Lipid => {
-            if mol_active {
-                radius_scaler *= BOND_RADIUS_LIG_RATIO_SEL
-            } else {
-                radius_scaler *= BOND_RADIUS_LIPID_RATIO
-            }
-        }
-        _ => (),
-    }
-
-    if to_hydrogen {
-        radius_scaler *= BOND_RADIUS_RATIO_H;
-    }
+    let mut radius_scaler = bond_radius_scaler(mol_type, mol_active, to_hydrogen);
 
     if use_md_compact_solvent_style(draw_md_mols, mol_ident) {
         radius_scaler *= MD_SOLVENT_BOND_RADIUS_SCALE;
@@ -479,7 +486,7 @@ pub fn bond_entities(
                 orientation,
                 dist_half,
                 caps,
-                0.5,
+                DBL_BOND_RADIUS_RATIO,
                 mol_type,
             ));
 
@@ -490,7 +497,7 @@ pub fn bond_entities(
                 orientation,
                 dist_half,
                 caps,
-                0.5,
+                DBL_BOND_RADIUS_RATIO,
                 mol_type,
             ));
         }
@@ -507,7 +514,7 @@ pub fn bond_entities(
                 orientation,
                 dist_half,
                 caps,
-                0.4,
+                TRIPLE_BOND_RADIUS_RATIO,
                 mol_type,
             ));
             result.extend(add_bond(
@@ -517,7 +524,7 @@ pub fn bond_entities(
                 orientation,
                 dist_half,
                 caps,
-                0.4,
+                TRIPLE_BOND_RADIUS_RATIO,
                 mol_type,
             ));
             result.extend(add_bond(
@@ -527,7 +534,7 @@ pub fn bond_entities(
                 orientation,
                 dist_half,
                 caps,
-                0.4,
+                TRIPLE_BOND_RADIUS_RATIO,
                 mol_type,
             ));
         }

@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bio_files::orca::basis_sets::BasisSet;
 use egui::{
     CollapsingHeader, Color32, ComboBox, Grid, Id, RichText, TextBuffer, TextEdit, TextFormat,
     TextStyle, Ui, text::LayoutJob,
@@ -28,15 +29,18 @@ use super::{
     external_tools::{install_btn, tool_links},
     flex_lists::PageLists,
     remote_token_ui,
-    tool_runner::{ToolWindowKind, tool_window},
+    tool_runner::{JobAction, ToolWindowKind, tool_window},
 };
 use crate::{
     external_tools::{
-        self, Tool,
+        self, RunControl, Tool,
         remote::ComputeTarget,
-        tool_form::{FieldOption, FormField},
+        shared_adapter::{self, AdapterResult},
+        tool_form::{FieldOption, FormContract, FormField},
     },
-    orca::{Choice, MolTarget, OrcaJob, overridden, read_xyz_positions, xyz_rows},
+    orca::{
+        Choice, MolTarget, OrcaJob, OrcaParams, OrcaTask, overridden, read_xyz_positions, xyz_rows,
+    },
     state::State,
     ui::{COL_SPACING, COLOR_AMBER, misc::resizable_text_edit},
     util::{RedrawFlags, handle_err, handle_success},
@@ -132,10 +136,10 @@ pub(super) fn window(
     ui.separator();
 
     let sources = orca::GeometrySources {
-        active: active_mol(state).map(|mol| summary(&[mol])),
+        active: active_mol(state).map(|mol| summary(state, &[mol])),
         md: Some(md_mols(state))
             .filter(|mols| !mols.is_empty())
-            .map(|mols| summary(&mols)),
+            .map(|mols| summary(state, &mols)),
     };
     state.ui.tool_windows.quantum_chem().sources = sources;
     tool_window(state, ToolWindowKind::QuantumChemistry, scene, updates, ui);
@@ -197,14 +201,21 @@ fn md_mols(state: &State) -> Vec<MolRef<'_>> {
         .collect()
 }
 
+/// The molecule's name, as shown in the sidebar.
+fn mol_name(state: &State, (mol_type, index, mol): &MolRef) -> String {
+    state
+        .get_mol(*mol_type, *index)
+        .map_or_else(|| mol.ident.clone(), |m| m.name().into_owned())
+}
+
 /// A name for these molecules together, e.g. an input's title.
-fn ensemble_name(mols: &[MolRef]) -> String {
+fn ensemble_name(state: &State, mols: &[MolRef]) -> String {
     if mols.len() > 3 {
         return format!("{} molecules", mols.len());
     }
 
     mols.iter()
-        .map(|(_, _, mol)| mol.ident.as_str())
+        .map(|mol| mol_name(state, mol))
         .collect::<Vec<_>>()
         .join(" + ")
 }
@@ -219,14 +230,9 @@ fn charge_sum(mols: &[MolRef]) -> Option<f32> {
         .filter(|_| atoms().next().is_some())
 }
 
-fn summary(mols: &[MolRef]) -> orca::MolSummary {
-    let name = match mols {
-        [(_, _, mol)] => mol.name.clone().unwrap_or_else(|| mol.ident.clone()),
-        _ => ensemble_name(mols),
-    };
-
+fn summary(state: &State, mols: &[MolRef]) -> orca::MolSummary {
     orca::MolSummary {
-        name,
+        name: ensemble_name(state, mols),
         atom_count: mols.iter().map(|(_, _, mol)| mol.atoms.len()).sum(),
     }
 }
@@ -269,10 +275,87 @@ fn geometry(state: &State, from: GeometryFrom) -> Result<Geometry, &'static str>
             .iter()
             .flat_map(|(_, _, mol)| atom_positions(mol))
             .collect(),
-        name: ensemble_name(&mols),
+        name: ensemble_name(state, &mols),
         target,
         charge_sum: charge_sum(&mols),
     })
+}
+
+pub(in crate::ui) fn start_quick_density(state: &mut State, ui: &Ui) {
+    let Some(tool) = [Tool::Psi4, Tool::Orca]
+        .into_iter()
+        .find(|&tool| external_tools::is_installed(tool))
+    else {
+        handle_err(
+            &mut state.ui,
+            "Install Psi4 or ORCA to create electron density".into(),
+        );
+        return;
+    };
+
+    if state.ui.tool_windows.quantum_chem().busy() {
+        handle_err(
+            &mut state.ui,
+            "A quantum chemistry job is already running.".into(),
+        );
+        return;
+    }
+
+    let geometry = match geometry(state, GeometryFrom::Active) {
+        Ok(geometry) => geometry,
+        Err(error) => {
+            handle_err(&mut state.ui, error.into());
+            return;
+        }
+    };
+
+    let activity = format!("Electron density for {}", geometry.name);
+    let name = Some(geometry.name.clone());
+    let window = state.ui.tool_windows.quantum_chem();
+    window.set_tool(tool);
+    window.start_local_qc(
+        ui,
+        &state.volatile.ongoing_computations,
+        activity,
+        name,
+        JobAction::QuickDensity,
+        move |control| run_quick_density(tool, geometry, control),
+    );
+}
+
+fn run_quick_density(
+    tool: Tool,
+    geometry: Geometry,
+    control: &RunControl,
+) -> io::Result<AdapterResult> {
+    let rows = xyz_rows(&geometry.atoms);
+    if tool == Tool::Orca {
+        let params = OrcaParams {
+            task: OrcaTask::SinglePoint,
+            method: "PBE0".into(),
+            basis: BasisSet::Def2Svp,
+            geometry: rows,
+            ..Default::default()
+        };
+        let job = OrcaJob::from_params(&params, &geometry.name, geometry.target);
+
+        return crate::orca::run(job, control);
+    }
+
+    let mut values = FormContract::load("psi4")
+        .map_err(io::Error::other)?
+        .defaults();
+    // Keep the density in the displayed molecule's coordinate frame.
+    values.insert(
+        "coordinates".into(),
+        format!("{rows}\nno_com\nno_reorient\nsymmetry c1"),
+    );
+    values.insert("method".into(), "PBE0".into());
+    values.insert("basis".into(), "def2-SVP".into());
+    values.insert("save_molden".into(), "true".into());
+    let payload = shared_adapter::payload(tool, &values, "parameters", &HashMap::new())?;
+
+    shared_adapter::run(tool, payload, control)
 }
 
 fn handle_request(state: &mut State, request: QcRequest, redraw: &mut RedrawFlags, ui: &Ui) {
@@ -309,6 +392,10 @@ fn handle_request(state: &mut State, request: QcRequest, redraw: &mut RedrawFlag
             let form = &mut window.orca;
             form.refresh();
 
+            let name = match form.mode {
+                orca::InputMode::Parameters => form.source_name().map(str::to_owned),
+                _ => None,
+            };
             let job = match form.mode {
                 orca::InputMode::Parameters => Ok(OrcaJob::from_params(
                     &form.params,
@@ -322,7 +409,14 @@ fn handle_request(state: &mut State, request: QcRequest, redraw: &mut RedrawFlag
             };
 
             match job {
-                Ok(job) => window.start_orca(ui, computations, job),
+                Ok(job) => window.start_local_qc(
+                    ui,
+                    computations,
+                    job.activity.clone(),
+                    name,
+                    JobAction::Run,
+                    move |control| crate::orca::run(job, control),
+                ),
                 Err(error) => window.set_error(error),
             }
         }

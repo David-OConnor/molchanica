@@ -43,14 +43,14 @@ use crate::{
         tool_form::{FieldGroup, FieldKind, FormContract, FormField, Preset},
     },
     file_io::sequence::{load_sequences, seq_exts_open},
-    orca::OrcaJob,
     state::{ComputationGuard, ComputationType, Computations, State},
     ui::{
         COL_SPACING, COLOR_ACTION, COLOR_AMBER, COLOR_HIGHLIGHT, ROW_SPACING,
         misc::{self, selector_box, selector_option},
         util::open_dir,
     },
-    util::handle_err,
+    util::{handle_err, handle_success},
+    wavefunction,
 };
 
 /// Outputs larger than this are not previewed inline.
@@ -219,6 +219,22 @@ impl ToolWindows {
     }
 }
 
+/// Finish quantum chemistry runs even when the window is closed.
+pub(in crate::ui) fn poll_quantum_chem(state: &mut State, ctx: &egui::Context) {
+    let Some(result) = state.ui.tool_windows.quantum_chem().poll() else {
+        return;
+    };
+
+    match result.and_then(|path| {
+        let name = state.ui.tool_windows.quantum_chem().run_name(&path);
+        wavefunction::open(state, &path, name, false)
+            .map_err(|e| format!("Couldn't load {}: {e}", path.display()))
+    }) {
+        Ok(i) => wavefunction::start_plots(state, &[i], ctx),
+        Err(error) => handle_err(&mut state.ui, error),
+    }
+}
+
 /// Draw one tool window's contents, loading any structure the user picks from its results.
 pub(in crate::ui) fn tool_window(
     state: &mut State,
@@ -265,9 +281,25 @@ pub(in crate::ui) fn tool_window(
         })
         .inner;
 
-    if let Some(path) = load
-        && let Err(error) = state.open_file(&path, scene, updates)
-    {
+    let Some(path) = load else {
+        return;
+    };
+
+    let name = window.run_name(&path);
+    let result = if bio_files::molden::is_molden(&path) {
+        wavefunction::open(state, &path, name, true).map(|i| {
+            let msg = format!("Loaded wavefunction: {}", state.wavefunctions[i].title());
+            handle_success(&mut state.ui, msg);
+        })
+    } else if let Some(name) = name.filter(|_| crate::volume::is_cube(&path)) {
+        let name = format!("{name} {}", cube_label(&path));
+        crate::volume::open(state, &path, Some(name.clone()), scene, updates).map(|()| {
+            handle_success(&mut state.ui, format!("Loaded volume map: {name}"));
+        })
+    } else {
+        state.open_file(&path, scene, updates)
+    };
+    if let Err(error) = result {
         handle_err(&mut state.ui, error.to_string());
     }
 }
@@ -302,6 +334,8 @@ struct Form {
     preset_search: String,
     upload_format: String,
     opened_protein: Option<usize>,
+    /// The molecules the geometry was taken from, for naming results.
+    molecule: Option<String>,
 }
 
 impl Form {
@@ -328,6 +362,7 @@ impl Form {
             preset_search: String::new(),
             upload_format,
             opened_protein: None,
+            molecule: None,
         })
     }
 
@@ -335,6 +370,7 @@ impl Form {
         let working = self.mode.clone();
         self.projection_error = None;
         self.opened_protein = None;
+        self.molecule = None;
         self.values = self.contract.defaults();
         self.values.extend(self.presets[index].form_values());
         self.authoritative_mode = self
@@ -946,8 +982,9 @@ enum JobResult {
 }
 
 #[derive(Clone, Copy)]
-enum JobAction {
+pub(super) enum JobAction {
     Run,
+    QuickDensity,
     Install,
     ProjectInput,
 }
@@ -955,7 +992,7 @@ enum JobAction {
 impl JobAction {
     fn label(self) -> &'static str {
         match self {
-            Self::Run => "Running",
+            Self::Run | Self::QuickDensity => "Running",
             Self::Install => "Installing",
             Self::ProjectInput => "Converting input",
         }
@@ -972,6 +1009,10 @@ pub(crate) struct ToolWindow {
     error: Option<String>,
     message: Option<String>,
     results: Vec<(Tool, AdapterResult)>,
+    /// The molecules the running job is for, for naming its results.
+    job_name: Option<String>,
+    /// Runs' output files, and the molecules the runs were for.
+    run_names: Vec<(Vec<PathBuf>, String)>,
     selected_result: usize,
     selected_file: Option<PathBuf>,
     preview: Option<String>,
@@ -1016,6 +1057,8 @@ impl ToolWindow {
             error: None,
             message: None,
             results: Vec::new(),
+            job_name: None,
+            run_names: Vec::new(),
             selected_result: 0,
             selected_file: None,
             preview: None,
@@ -1063,6 +1106,7 @@ impl ToolWindow {
         let Some(form) = self.forms.get_mut(&self.tool) else {
             return;
         };
+        form.molecule = Some(name.to_owned());
 
         // Psi4 uses the name as an identifier.
         let mut name: String = name
@@ -1085,29 +1129,44 @@ impl ToolWindow {
         self.error = None;
     }
 
-    /// Start an ORCA run, whose result joins this window's results.
-    pub(super) fn start_orca(&mut self, ui: &Ui, computations: &Computations, job: OrcaJob) {
+    /// `name`: the molecules the run is for, for naming its results.
+    pub(super) fn start_local_qc(
+        &mut self,
+        ui: &Ui,
+        computations: &Computations,
+        activity: String,
+        name: Option<String>,
+        action: JobAction,
+        run: impl FnOnce(&RunControl) -> io::Result<AdapterResult> + Send + 'static,
+    ) {
         let computation = computations.start(
             ComputationType::QuantumMechanics,
-            Tool::Orca.spec().name(),
-            Some(job.activity.clone()),
+            self.tool.spec().name(),
+            Some(activity),
         );
         let control = RunControl::default();
 
         self.control = Some(control.clone());
-        self.start_job(ui, JobAction::Run, computation, move || {
-            JobResult::Run(crate::orca::run(job, &control).map_err(|error| error.to_string()))
+        self.start_job(ui, action, computation, move || {
+            JobResult::Run(run(&control).map_err(|error| error.to_string()))
         });
+        self.job_name = name;
     }
 
-    pub(crate) fn poll(&mut self) {
-        let Some(receiver) = &self.receiver else {
-            return;
-        };
+    /// The molecules the run that made this file was for.
+    pub(crate) fn run_name(&self, path: &Path) -> Option<String> {
+        self.run_names
+            .iter()
+            .find(|(files, _)| files.iter().any(|file| file == path))
+            .map(|(_, name)| name.clone())
+    }
 
+    /// Returns the Molden file to open when a quick density run finishes.
+    pub(crate) fn poll(&mut self) -> Option<Result<PathBuf, String>> {
+        let receiver = self.receiver.as_ref()?;
         let result = match receiver.try_recv() {
             Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Empty) => return None,
             Err(mpsc::TryRecvError::Disconnected) => {
                 let message = "The worker stopped without returning a result.";
                 if matches!(self.started, Some((_, JobAction::ProjectInput))) {
@@ -1118,8 +1177,20 @@ impl ToolWindow {
             }
         };
 
+        let density = match (&result, self.started) {
+            (JobResult::Run(run), Some((_, JobAction::QuickDensity))) => {
+                Some(run.as_ref().map_err(Clone::clone).and_then(molden_file))
+            }
+            _ => None,
+        };
+
+        let job_name = self.job_name.take();
         match result {
             JobResult::Run(Ok(result)) => {
+                if let Some(name) = job_name {
+                    self.run_names.push((result.files.clone(), name));
+                }
+
                 let first = primary_file(self.tool, &result);
                 let message = if remote_results_url(&result).is_some() {
                     "Downloaded from athanortools.com. All raw results are retained on disk."
@@ -1149,6 +1220,8 @@ impl ToolWindow {
         self.receiver = None;
         self.control = None;
         self.started = None;
+
+        density
     }
 
     pub(crate) fn for_binding() -> Self {
@@ -1260,6 +1333,7 @@ impl ToolWindow {
 
         self.receiver = Some(receiver);
         self.started = Some((Instant::now(), action));
+        self.job_name = None;
         self.error = None;
         self.message = None;
 
@@ -1286,7 +1360,9 @@ impl ToolWindow {
         let tools = kind.tools();
         let remote = compute.remote();
 
-        self.poll();
+        if kind != ToolWindowKind::QuantumChemistry {
+            self.poll();
+        }
         self.handle_picked_file(ui);
         self.handle_picked_sequence_file(ui);
 
@@ -1523,6 +1599,7 @@ impl ToolWindow {
 
         let tool = self.tool;
         let payload = run.then(|| form.run_payload(tool, proteins));
+        let job_name = form.molecule.clone();
         let export_values = (run
             && matches!(tool, Tool::Psi4 | Tool::PyScf)
             && form.mode == "parameters"
@@ -1616,6 +1693,7 @@ impl ToolWindow {
 
                         JobResult::Run(result.map_err(|error| error.to_string()))
                     });
+                    self.job_name = job_name;
                 }
             }
         }
@@ -2277,6 +2355,18 @@ fn read_output_text(path: &Path, maximum: u64) -> io::Result<String> {
 }
 
 /// An output's path relative to the run's `outputs` folder, when it is under it.
+/// What a quantum chemistry Cube output holds, e.g. "total electron density".
+fn cube_label(path: &Path) -> String {
+    match quantum_chem::output_name(path).or_else(|| quantum_chem::orca::output_name(path)) {
+        Some(label) => label.trim_end_matches(" (Cube)").to_lowercase(),
+        None => path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
 fn output_label(tool: Tool, result: &AdapterResult, path: &Path) -> String {
     if matches!(tool, Tool::Psi4 | Tool::PyScf)
         && let Some(label) = quantum_chem::output_name(path)
@@ -2320,6 +2410,25 @@ fn output_category(path: &Path) -> Option<DataCategory> {
     ]
     .into_iter()
     .find(|kind| kind.suffixes().iter().any(|suffix| name.ends_with(suffix)))
+}
+
+fn molden_file(result: &AdapterResult) -> Result<PathBuf, String> {
+    if let Some(path) = result
+        .files
+        .iter()
+        .find(|p| bio_files::molden::is_molden(p))
+    {
+        return Ok(path.clone());
+    }
+
+    let reason = result.details["orbital_warning"]
+        .as_str()
+        .unwrap_or("No Molden file was produced.");
+
+    Err(format!(
+        "{reason}\nRun files: {}",
+        result.directory.display()
+    ))
 }
 
 fn primary_file(tool: Tool, result: &AdapterResult) -> Option<PathBuf> {
