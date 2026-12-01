@@ -379,7 +379,10 @@ pub fn build_molecule_inputs(
         // todo: Do we need to do anything with the pep atom set here?
         let (dyn_mol, name, pep_set) = if *ff_mol_type == FfMolType::Peptide {
             // Apply the same peptide filtering as the built-in pipeline.
-            let (atoms, pep_set) = filter_peptide_atoms(mol, mols_in, near_lig_thresh);
+            let residues = peptide_residues
+                .get(&mol.ident)
+                .map_or(&[][..], Vec::as_slice);
+            let (atoms, pep_set) = filter_peptide_atoms(mol, residues, mols_in, near_lig_thresh);
             let bonds = create_bonds(&atoms);
             (
                 MolDynamics {

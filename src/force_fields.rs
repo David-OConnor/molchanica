@@ -21,11 +21,11 @@ use dynamics::{
     params::{FfParamSet, gfnff::GfnffSet},
 };
 use egui::{Color32, ComboBox, RichText, Ui};
-use mol_defs::molecules::{MolType, common::MoleculeCommon, nucleic_acid::NucleicAcidType};
+use mol_defs::molecules::{Atom, MolType, common::MoleculeCommon, nucleic_acid::NucleicAcidType};
 
 use crate::{
     external_tools::{Tool, find_executable, is_installed},
-    md::MdBackend,
+    md::{MdBackend, non_amino_acid_sns},
     state::State,
     ui::popup::external_tools::install_btn,
     util::handle_err,
@@ -411,6 +411,17 @@ impl ForceFields {
         let mut atom_serials = Vec::new();
         let mut error = None;
         let mut pending = false;
+
+        // Matches the peptide atoms MD includes.
+        let excluded = if kind == FfMolType::Peptide {
+            non_amino_acid_sns(&residues)
+        } else {
+            Default::default()
+        };
+        let in_md = |a: &Atom| {
+            kind != FfMolType::Peptide || (!a.hetero && !excluded.contains(&a.serial_number))
+        };
+
         if self.family == ForceFieldFamily::Amber {
             // Apply only Amber assignments.
             if recalculate_charges || restoring_amber || imported_foreign_types {
@@ -422,7 +433,7 @@ impl ForceFields {
             if mol
                 .atoms
                 .iter()
-                .filter(|a| kind != FfMolType::Peptide || !a.hetero)
+                .filter(|a| in_md(a))
                 .any(|a| a.force_field_type.is_none() || a.partial_charge.is_none())
             {
                 error = Some(format!(
@@ -437,7 +448,7 @@ impl ForceFields {
                 atoms: mol
                     .atoms
                     .iter()
-                    .filter(|a| kind != FfMolType::Peptide || !a.hetero)
+                    .filter(|a| in_md(a))
                     .map(|a| {
                         let mut atom = a.to_generic();
                         atom.force_field_type = None;

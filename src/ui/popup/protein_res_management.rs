@@ -1,6 +1,6 @@
 use bio_files::ResidueType;
 use egui::{Button, Color32, ComboBox, Grid, RichText, ScrollArea, TextEdit, Ui, vec2};
-use graphics::{EngineUpdates, Scene};
+use graphics::{ControlScheme, EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::{
     MolType, Residue,
@@ -10,20 +10,24 @@ use mol_defs::molecules::{
 
 use crate::{
     button,
+    cam::move_cam_to_sel,
     drawing::{MoleculeView, peptide::draw_peptide, wrappers::draw_all_pockets},
     label,
-    peptide_ligands::{attach_lig, detach_het_res, remove_het_res},
+    peptide_ligands::{attach_lig, detach_het_res, remove_het_res, set_res_hetero},
     render::MESH_POCKET_START,
+    selection::Selection,
     state::{ResMgmtFilter, State},
     ui::{
         COL_SPACING, COLOR_ACTION, COLOR_REMOVE, ROW_SPACING,
         misc::{active_color, selector},
     },
-    util::make_lig_from_res,
+    util::{RedrawFlags, make_lig_from_res, orbit_center},
 };
 
 /// Fits "Unhide", so columns don't shift when a row toggles.
 const HIDE_BTN_WIDTH: f32 = 54.;
+/// Fits "Non-Het".
+const HET_BTN_WIDTH: f32 = 58.;
 
 /// The residue's chain ID, from its first atom.
 fn res_chain_id<'a>(mol: &'a MoleculePeptide, res: &Residue) -> &'a str {
@@ -87,7 +91,7 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
     scene: &mut Scene,
     ui: &mut Ui,
     updates: &mut EngineUpdates,
-    redraw: &mut bool,
+    redraw: &mut RedrawFlags,
 ) {
     let Some(peptide_i) = state.peptide_for_tools_i() else {
         return;
@@ -151,7 +155,9 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
     let mut create_lig_from_res = None;
     let mut pocket_to_add = None;
     let mut res_to_detach = None;
+    let mut res_to_select = None;
     let mut res_to_toggle_hidden = None;
+    let mut res_to_set_hetero = None;
     let mut res_to_remove = None;
     let mut close = false;
 
@@ -184,7 +190,7 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
 
     ScrollArea::vertical().max_height(400.).show(ui, |ui| {
         Grid::new("res_mgmt_grid")
-            .num_columns(8)
+            .num_columns(9)
             .spacing([ROW_SPACING, ROW_SPACING / 2.])
             .striped(true)
             .show(ui, |ui| {
@@ -194,11 +200,34 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
                     let is_ligand = mol.is_ligand_res(res_i);
                     let name = res.res_type.to_string();
                     let hidden = mol.hidden_residues.contains(&res_i);
+                    let hetero = res
+                        .atoms
+                        .iter()
+                        .all(|&i| mol.common.atoms.get(i).is_some_and(|a| a.hetero));
 
-                    label!(ui, name.clone(), Color32::WHITE);
+                    let selected = state.ui.selection == Selection::Residue(res_i);
+                    if ui
+                        .selectable_label(selected, RichText::new(&name).color(Color32::WHITE))
+                        .on_hover_text("Select this residue, and move the camera to it.")
+                        .clicked()
+                    {
+                        res_to_select = Some(res_i);
+                    }
                     ui.label(res.serial_number.to_string());
                     ui.label(format!("chain {}", res_chain_id(mol, res)));
                     ui.label(format!("{} atoms", res.atoms.len()));
+
+                    let het_text = if hetero { "Hetero" } else { "Non-Het" };
+                    if ui
+                        .add(Button::new(het_text).min_size(vec2(HET_BTN_WIDTH, 0.)))
+                        .on_hover_text(
+                            "Toggle whether this residue's atoms are hetero (HETATM in the mmCIF). \
+                            MD and protein force field typing skip hetero atoms.",
+                        )
+                        .clicked()
+                    {
+                        res_to_set_hetero = Some((res_i, !hetero));
+                    }
 
                     if is_ligand
                         && ui
@@ -260,7 +289,8 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
                             COLOR_ACTION,
                             "Remove this residue from the protein, and its mmCIF data, and open it as a \
                             standalone ligand in its current position. You can then move it, and add it \
-                            back to the protein with \"Add to protein\"; this restores the retained atoms' mmCIF records."
+                            back to the protein with \"Add to protein\"; this restores the retained atoms' mmCIF records. \
+                            A DNA or other non-protein polymer chain detaches whole."
                         )
                         .clicked()
                         {
@@ -288,7 +318,7 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
                             "Remove",
                             COLOR_REMOVE,
                             "Remove this residue from the protein, along with the records describing it \
-                            in its mmCIF data."
+                            in its mmCIF data. A DNA or other non-protein polymer chain goes whole."
                         )
                         .clicked()
                         {
@@ -316,7 +346,20 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
         } else {
             state.volatile.flags.ss_mesh_dirty = true;
         }
-        *redraw = true;
+        redraw.peptide = true;
+    }
+
+    if let Some(res_i) = res_to_select {
+        state.volatile.active_mol = Some((MolType::Peptide, peptide_i));
+        state.volatile.active_peptide = Some(peptide_i);
+        state.ui.selection = Selection::Residue(res_i);
+
+        if let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme {
+            state.volatile.orbit_center = state.volatile.active_mol;
+            *center = orbit_center(state);
+        }
+        move_cam_to_sel(state, &mut scene.camera, updates);
+        redraw.set_all();
     }
 
     if let Some(res_i) = res_to_toggle_hidden {
@@ -327,6 +370,10 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
 
         state.volatile.flags.ss_mesh_dirty = true;
         draw_peptide(state, scene, updates);
+    }
+
+    if let Some((res_i, hetero)) = res_to_set_hetero {
+        set_res_hetero(state, peptide_i, res_i, hetero, scene, updates);
     }
 
     if let Some(mut pocket) = pocket_to_add {
