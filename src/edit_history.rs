@@ -2,7 +2,7 @@
 
 use egui::{DragValue, Ui};
 use graphics::{EngineUpdates, Scene};
-use mol_defs::molecules::small::MoleculeSmall;
+use mol_defs::molecules::{MolType, small::MoleculeSmall};
 
 use crate::{
     mol_manip::{self, ManipMode, Pose, TransformValues},
@@ -17,11 +17,11 @@ const HISTORY_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SelectionState {
     selection: Selection,
-    active: Option<(mol_defs::molecules::MolType, usize)>,
+    active: Option<(MolType, usize)>,
     peptide: Option<usize>,
     level: ViewSelLevel,
     operating_mode: OperatingMode,
-    objects: Vec<(String, usize, u32)>,
+    objects: Vec<(MolType, String, usize, u32)>,
 }
 
 impl SelectionState {
@@ -39,7 +39,7 @@ impl SelectionState {
             + self
                 .objects
                 .iter()
-                .map(|(name, _, _)| name.len() + 32)
+                .map(|(_, name, _, _)| name.len() + 32)
                 .sum::<usize>()
     }
 
@@ -51,11 +51,11 @@ impl SelectionState {
             level: state.ui.view_sel_level,
             operating_mode: state.volatile.operating_mode,
             objects: crate::selection::expression::objects(state)
-                .iter()
-                .map(|(_, _, m)| {
+                .into_iter()
+                .map(|(mol_type, _, m)| {
                     let m = m.common();
 
-                    (m.ident.clone(), m.atoms.len(), m.next_atom_sn)
+                    (mol_type, m.ident.clone(), m.atoms.len(), m.next_atom_sn)
                 })
                 .collect(),
         }

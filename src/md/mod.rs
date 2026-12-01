@@ -17,7 +17,8 @@ use std::{
 
 use bincode::{Decode, Encode};
 use bio_files::{
-    AtomGeneric, ResidueGeneric, create_bonds, gromacs::GromacsOutput, md_params::ForceFieldParams,
+    AtomGeneric, ResidueGeneric, ResidueType, create_bonds, gromacs::GromacsOutput,
+    md_params::ForceFieldParams,
 };
 use dynamics::{
     ComputationDevice, FfMolType, ForceFieldFamily, MdConfig, MdOverrides, MdState, MolDynamics,
@@ -297,19 +298,36 @@ pub fn poll_dynamics_run(state: &mut State, scene: &mut Scene, updates: &mut Eng
     }
 }
 
-/// Filter out hetero atoms, and if necessary, atoms not close to a ligand.
+/// Serial numbers of peptide atoms outside amino acid residues, e.g. DNA in a protein-DNA complex.
+/// Protein templates don't type these; MD excludes them, as it does hetero atoms.
+pub fn non_amino_acid_sns(residues: &[ResidueGeneric]) -> HashSet<u32> {
+    residues
+        .iter()
+        .filter(|r| !matches!(r.res_type, ResidueType::AminoAcid(_)))
+        .flat_map(|r| r.atom_sns.iter().copied())
+        .collect()
+}
+
+/// Filter out hetero atoms, atoms outside amino acid residues, and if necessary, atoms not close
+/// to a ligand.
 pub fn filter_peptide_atoms(
     pep: &MoleculeCommon,
+    residues: &[ResidueGeneric],
     mols_non_pep: &[(FfMolType, &MoleculeCommon, usize)],
     near_lig_thresh: Option<f64>,
 ) -> (Vec<AtomGeneric>, HashSet<(usize, usize)>) {
     let mut set = HashSet::new();
+    let excluded = non_amino_acid_sns(residues);
 
     let atoms = pep
         .atoms
         .iter()
         .enumerate()
         .filter_map(|(i, a)| {
+            if excluded.contains(&a.serial_number) {
+                return None;
+            }
+
             let pass = if let Some(thresh) = near_lig_thresh {
                 let mut closest_dist = f64::MAX;
                 for lig in mols_non_pep {
@@ -1369,7 +1387,10 @@ pub(crate) fn setup_mols_dyn_with_residues(
         // If so, we must rebuild bonds, as the indices they refer to will have changed, and some bonds
         // are no longer present.
         let dynamics_mol = if is_peptide {
-            let (mut atoms, pep_set) = filter_peptide_atoms(mol, mols, near_lig_thresh);
+            let residues = peptide_residues
+                .and_then(|m| m.get(&mol.ident))
+                .map_or(&[][..], Vec::as_slice);
+            let (mut atoms, pep_set) = filter_peptide_atoms(mol, residues, mols, near_lig_thresh);
             if gfnff {
                 let positions = mol
                     .atom_posits

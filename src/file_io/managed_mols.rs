@@ -10,10 +10,13 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use bio_files::{MmCif, Mol2, Sdf, SdfFormat, fasta::Fasta};
+use bio_files::{MmCif, Mol2, Sdf, SdfFormat, fasta::Fasta, mol2};
 use chrono::Utc;
 use mol_defs::molecules::{
-    MolGenericRef, MolIdent, MolType, nucleic_acid::MoleculeNucleicAcid, small::MoleculeSmall,
+    MolGenericRef, MolIdent, MolType, POCKET_METADATA_KEY,
+    common::MoleculeCommon,
+    nucleic_acid::{MoleculeNucleicAcid, NucleicAcidType},
+    small::MoleculeSmall,
 };
 use na_seq::Sequence;
 use serde::{Deserialize, Serialize};
@@ -26,11 +29,30 @@ use crate::{
 const MANAGED_MOLS_DIR: &str = "managed_molecules";
 const MANIFEST_FILE: &str = "manifest.json";
 const NUCLEIC_ACID_RESIDUES: &str = "nucleic_acid_residues";
-/// Mol2 metadata marking a nucleic acid; set by `MoleculeNucleicAcid::from_seq`.
+/// Mol2 metadata marking a nucleic acid and its subtype.
 pub(super) const NUCLEIC_ACID_TYPE_KEY: &str = "nucleic_acid_type";
-/// Mol2 metadata marking a lipid, which otherwise loads as a small molecule.
 pub(super) const MOL_TYPE_KEY: &str = "mol_type";
 pub(super) const MOL_TYPE_LIPID: &str = "lipid";
+pub(super) const MOL_TYPE_SMALL: &str = "small";
+
+pub(crate) fn reset_mol2_type_metadata(common: &mut MoleculeCommon, mol_type: MolType) {
+    common.metadata.remove(NUCLEIC_ACID_TYPE_KEY);
+    common.metadata.remove(NUCLEIC_ACID_RESIDUES);
+    common.metadata.remove(POCKET_METADATA_KEY);
+    if matches!(
+        common.metadata.get(MOL_TYPE_KEY).map(String::as_str),
+        Some(MOL_TYPE_LIPID | MOL_TYPE_SMALL)
+    ) {
+        common.metadata.remove(MOL_TYPE_KEY);
+    }
+
+    if mol_type == MolType::Ligand {
+        // An older managed manifest can still mark this file as a lipid or nucleic acid.
+        common
+            .metadata
+            .insert(MOL_TYPE_KEY.to_owned(), MOL_TYPE_SMALL.to_owned());
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 struct NucleicAcidResidues {
@@ -86,6 +108,14 @@ pub(crate) fn created_mol_to_mol2(mol: &MolGenericRef) -> io::Result<Mol2> {
 
     match mol {
         MolGenericRef::NucleicAcid(m) => {
+            mol2.mol_type = mol2::MolType::NucleicAcid;
+            let na_type = match m.na_type {
+                NucleicAcidType::Dna => "dna",
+                NucleicAcidType::Rna => "rna",
+            };
+            mol2.metadata
+                .insert(NUCLEIC_ACID_TYPE_KEY.to_owned(), na_type.to_owned());
+
             let stored = NucleicAcidResidues {
                 residues: m.residues.iter().map(SavedResidue::capture).collect(),
                 second_strand_start: m.common.atoms.iter().position(|a| a.chain == Some(1)),

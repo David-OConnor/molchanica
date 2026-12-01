@@ -209,7 +209,8 @@ fn build_dynamics_docking(
     // We assume hetero atoms are ligands, water etc, and are not part of the protein.
 
     // Filter out hetero atoms.
-    let (pep_atoms, set) = filter_peptide_atoms(&pep.common, &[], None);
+    let residues: Vec<_> = pep.residues.iter().map(|r| r.to_generic()).collect();
+    let (pep_atoms, set) = filter_peptide_atoms(&pep.common, &residues, &[], None);
 
     // todo: Let's try using all peptide atoms, but assigning certain
     // todo AtomsDynamics to be static and bonded only.
