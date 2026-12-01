@@ -2,8 +2,13 @@
 //! an mmCIF file from the RCSB. The protein's atoms and its mmCIF text are kept in sync; see
 //! `mol_defs::molecules::peptide_ligands`.
 
+use std::{collections::HashSet, io};
+
 use graphics::{EngineUpdates, Scene};
-use mol_defs::molecules::{MolType, MoleculeGeneric};
+use mol_defs::{
+    mmcif_edit::CifDoc,
+    molecules::{MolType, MoleculeGeneric},
+};
 
 use crate::{
     drawing::{peptide::draw_peptide, wrappers::draw_all_ligs},
@@ -57,6 +62,17 @@ fn after_peptide_edit(
         state.ui.selection = Selection::Residue(res_i);
     }
 
+    after_peptide_change(state, peptide_i, scene, updates);
+}
+
+/// Follow-up after changing which of a peptide's atoms are part of the protein, without adding or
+/// removing any.
+fn after_peptide_change(
+    state: &mut State,
+    peptide_i: usize,
+    scene: &mut Scene,
+    updates: &mut EngineUpdates,
+) {
     if state.peptide_for_tools_i() == Some(peptide_i) {
         // The solvent-accessible surface may include hetero atoms.
         state.volatile.flags.sas_mesh_created = false;
@@ -95,9 +111,11 @@ pub fn detach_het_res(
         .map(|r| r.res_type.to_string())
         .unwrap_or_default();
     let ident = pep.common.ident.clone();
+    let res_count = pep.residues.len();
 
     match pep.detach_het_residue_with_fragments(res_i, include_disconnected) {
         Ok(lig) => {
+            let name = with_chain(&name, res_count - pep.residues.len());
             after_peptide_edit(state, peptide_i, None, scene, updates);
 
             state.load_mol_to_state_in_place(MoleculeGeneric::Small(lig), scene, updates);
@@ -112,6 +130,79 @@ pub fn detach_het_res(
             );
         }
         Err(e) => handle_err(&mut state.ui, format!("Unable to detach {name}: {e}")),
+    }
+}
+
+/// Mark a residue's atoms hetero or not, and set their mmCIF `group_PDB` to HETATM or ATOM to
+/// match. MD and protein force field typing skip hetero atoms.
+pub fn set_res_hetero(
+    state: &mut State,
+    peptide_i: usize,
+    res_i: usize,
+    hetero: bool,
+    scene: &mut Scene,
+    updates: &mut EngineUpdates,
+) {
+    let Some(pep) = state.peptides.get_mut(peptide_i) else {
+        return;
+    };
+    let Some(res) = pep.residues.get(res_i) else {
+        return;
+    };
+    let name = res.res_type.to_string();
+    let atoms = res.atoms.clone();
+
+    // Edit the mmCIF first, so if that fails, we've changed nothing.
+    if let Some(text) = &pep.source_cif {
+        let sns: HashSet<String> = atoms
+            .iter()
+            .filter_map(|&i| pep.common.atoms.get(i))
+            .map(|a| a.serial_number.to_string())
+            .collect();
+
+        match set_group_pdb(text, &sns, hetero) {
+            Ok(text) => pep.source_cif = Some(text),
+            Err(e) => {
+                handle_err(&mut state.ui, format!("Unable to update {name}: {e}"));
+                return;
+            }
+        }
+    }
+
+    for i in atoms {
+        if let Some(atom) = pep.common.atoms.get_mut(i) {
+            atom.hetero = hetero;
+        }
+    }
+
+    after_peptide_change(state, peptide_i, scene, updates);
+}
+
+/// Set `_atom_site.group_PDB` for atoms with these IDs.
+fn set_group_pdb(text: &str, ids: &HashSet<String>, hetero: bool) -> io::Result<String> {
+    let mut doc = CifDoc::new(text)?;
+    let group = if hetero { "HETATM" } else { "ATOM" };
+
+    if let Some(site) = doc.category_mut("_atom_site")
+        && let (Some(c_id), Some(c_group)) = (site.col("id"), site.col("group_PDB"))
+    {
+        for row in 0..site.len() {
+            if ids.contains(site.rows()[row].get(c_id)) {
+                site.set_col(row, c_group, group);
+            }
+        }
+    }
+
+    Ok(doc.to_text())
+}
+
+/// E.g. "DA, with the rest of its chain (2 residues)". A non-protein polymer chain, e.g. DNA,
+/// detaches and removes whole.
+fn with_chain(name: &str, res_count: usize) -> String {
+    if res_count > 1 {
+        format!("{name}, with the rest of its chain ({res_count} residues)")
+    } else {
+        name.to_owned()
     }
 }
 
@@ -132,9 +223,11 @@ pub fn remove_het_res(
         .map(|r| r.res_type.to_string())
         .unwrap_or_default();
     let ident = pep.common.ident.clone();
+    let res_count = pep.residues.len();
 
     match pep.remove_het_residue(res_i) {
         Ok(_) => {
+            let name = with_chain(&name, res_count - pep.residues.len());
             after_peptide_edit(state, peptide_i, None, scene, updates);
             handle_success(
                 &mut state.ui,

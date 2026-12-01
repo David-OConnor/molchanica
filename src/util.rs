@@ -735,9 +735,9 @@ pub fn close_mol(
 
     if let Some(path) = path {
         for history in &mut state.to_save.open_history {
-            let ot: OpenType = mol_type.into();
-            if ot == history.type_ && history.path == path {
+            if history.path == path && history.last_session {
                 history.last_session = false;
+                state.to_save.save_flag = true;
             }
         }
     }

@@ -51,7 +51,7 @@ use crate::{
     },
     external_tools::{Tool, find_executable},
     file_io::managed_mols::{
-        MOL_TYPE_KEY, MOL_TYPE_LIPID, ManagedMolManifest, NUCLEIC_ACID_TYPE_KEY,
+        MOL_TYPE_KEY, MOL_TYPE_LIPID, MOL_TYPE_SMALL, ManagedMolManifest, NUCLEIC_ACID_TYPE_KEY,
     },
     md::{
         mdposit,
@@ -178,23 +178,21 @@ pub(crate) struct SessionRestoreItem {
     pub payload: SessionRestorePayload,
 }
 
-/// Load a Mol2. A nucleic acid or lipid if it's from a creation panel, either managed or saved by
-/// the user; otherwise a small molecule or pocket.
+/// Load a Mol2, using file metadata and falling back to older managed manifests.
 fn mol_from_mol2(
     mol2: Mol2,
     manifest: Option<&ManagedMolManifest>,
     path: &Path,
 ) -> io::Result<MoleculeGeneric> {
-    // A user-saved file has no manifest; its metadata marks the type.
-    let created_type = manifest.and_then(|m| m.created_mol_type()).or_else(|| {
-        if mol2.metadata.contains_key(NUCLEIC_ACID_TYPE_KEY) {
-            Some(MolType::NucleicAcid)
-        } else if mol2.metadata.get(MOL_TYPE_KEY).map(String::as_str) == Some(MOL_TYPE_LIPID) {
-            Some(MolType::Lipid)
-        } else {
-            None
+    let created_type = if mol2.metadata.contains_key(NUCLEIC_ACID_TYPE_KEY) {
+        Some(MolType::NucleicAcid)
+    } else {
+        match mol2.metadata.get(MOL_TYPE_KEY).map(String::as_str) {
+            Some(MOL_TYPE_LIPID) => Some(MolType::Lipid),
+            Some(MOL_TYPE_SMALL) => None,
+            _ => manifest.and_then(ManagedMolManifest::created_mol_type),
         }
-    });
+    };
 
     if let Some(mol_type) = created_type {
         return created_mol_from_mol2(mol2, mol_type, manifest.map(|m| m.query.as_str()), path);
@@ -210,8 +208,7 @@ fn mol_from_mol2(
     })
 }
 
-/// Load a nucleic acid or lipid from a creation panel's Mol2. `query` is the managed manifest's;
-/// for nucleic acids, the sequence stored in the file supersedes it.
+/// Load a nucleic acid or lipid. The stored sequence supersedes the manifest query.
 fn created_mol_from_mol2(
     mol2: Mol2,
     mol_type: MolType,
@@ -240,7 +237,6 @@ fn created_mol_from_mol2(
 
     Ok(match mol_type {
         MolType::NucleicAcid => {
-            // Set by `MoleculeNucleicAcid::from_seq`.
             let na_type = match common
                 .metadata
                 .get(NUCLEIC_ACID_TYPE_KEY)
@@ -1090,7 +1086,7 @@ impl State {
                 if first_i.is_none() {
                     item.last_session = true;
                     item.timestamp = Utc::now();
-                    // The file may hold a different molecule now, e.g. one rewritten by the editor.
+                    item.type_ = type_;
                     if ident.is_some() {
                         item.ident = ident.clone();
                     }

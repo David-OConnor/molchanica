@@ -256,13 +256,7 @@ pub(in crate::ui) fn load_popups(
 
     if state.ui.popup.lig_pocket_creation {
         let open = show_popup(popup("Residue Management"), ui.ctx(), |ui| {
-            protein_res_management::lig_pocket_from_het_res(
-                state,
-                scene,
-                ui,
-                updates,
-                &mut redraw.peptide,
-            );
+            protein_res_management::lig_pocket_from_het_res(state, scene, ui, updates, redraw);
         });
         state.ui.popup.lig_pocket_creation &= open;
     }

@@ -6,15 +6,19 @@ use graphics::{ControlScheme, EngineUpdates, Scene};
 use mol_defs::molecules::{
     MolGenericRef, MolType,
     common::{MolVisibility, MoleculeCommon},
-    nucleic_acid::NucleicAcidType,
+    lipid::MoleculeLipid,
+    nucleic_acid::{MoleculeNucleicAcid, NucleicAcidType},
+    small::{MoleculeSmall, idents_from_metadata},
 };
 use na_seq::SeqType;
 
 use crate::{
     button,
     cam::move_cam_to_mol_front,
-    label,
+    file_io::managed_mols::reset_mol2_type_metadata,
+    label, mol_manip,
     reflection::frame_map,
+    selection::Selection,
     state::{MolPickerState, MolSort, State},
     ui::{
         COL_SPACING, COLOR_ACTIVE, COLOR_ACTIVE_RADIO, COLOR_INACTIVE, COLOR_REMOVE,
@@ -86,14 +90,20 @@ pub(crate) fn mol_type_color(mol_type: MolType) -> Color32 {
 
 /// An indicator so users can quickly tell what type of molecule (or non-molecule file like
 /// sequence) a row is: A bold, colored letter in a fixed-width slot.
-fn type_indicator(ui: &mut Ui, letter: char, color: Color32, hover_text: &str) {
+fn type_indicator(
+    ui: &mut Ui,
+    letter: char,
+    color: Color32,
+    hover_text: &str,
+    clickable: bool,
+) -> Response {
     let size = vec2(TYPE_INDICATOR_WIDTH, ui.spacing().interact_size.y);
+    let mut label = egui::Label::new(RichText::new(letter).color(color).strong());
+    if clickable {
+        label = label.selectable(false).sense(Sense::click());
+    }
 
-    ui.add_sized(
-        size,
-        egui::Label::new(RichText::new(letter).color(color).strong()),
-    )
-    .on_hover_text(hover_text);
+    ui.add_sized(size, label).on_hover_text(hover_text)
 }
 
 /// The drag-and-drop payload of a molecule row being rearranged.
@@ -117,9 +127,48 @@ fn picker_name(name: &str, help: &str) -> (String, String) {
 struct PickerActions {
     recenter_orbit: bool,
     close: Option<(MolType, usize)>,
+    convert: Option<(MolType, usize, ConversionTarget)>,
     cam_to: Option<(MolType, usize)>,
     #[cfg(feature = "sonification")]
     audio_action: Option<AudioAction>,
+}
+
+#[derive(Clone, Copy)]
+enum ConversionTarget {
+    Small,
+    Lipid,
+    NucleicAcid(NucleicAcidType),
+}
+
+fn conversion_menu(
+    ui: &mut Ui,
+    mol_type: MolType,
+    na_type: Option<NucleicAcidType>,
+) -> Option<ConversionTarget> {
+    if mol_type != MolType::Ligand && ui.button("Convert to Small Molecule").clicked() {
+        return Some(ConversionTarget::Small);
+    }
+    if mol_type != MolType::Lipid && ui.button("Convert to Lipid").clicked() {
+        return Some(ConversionTarget::Lipid);
+    }
+
+    ui.menu_button("Convert to Nucleic Acid", |ui| {
+        for (subtype, label) in [
+            (NucleicAcidType::Dna, "Convert to DNA"),
+            (NucleicAcidType::Rna, "Convert to RNA"),
+        ] {
+            if ui
+                .add_enabled(na_type != Some(subtype), egui::Button::new(label))
+                .clicked()
+            {
+                return Some(ConversionTarget::NucleicAcid(subtype));
+            }
+        }
+
+        None
+    })
+    .inner
+    .flatten()
 }
 
 /// A grip to drag a row by, to rearrange the rows. `payload` identifies the row when dropped.
@@ -202,7 +251,7 @@ pub(crate) fn picker_row<P: Any + Send + Sync>(
     let row = highlighted_box(info.active, COLOR_ROW_OTHER).show(ui, |ui| {
         ui.horizontal(|ui| {
             drag_handle(ui, drag_id, payload, drag_help);
-            type_indicator(ui, info.type_letter, info.type_color, info.type_name);
+            type_indicator(ui, info.type_letter, info.type_color, info.type_name, false);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(COL_SPACING / 2.);
@@ -259,6 +308,8 @@ fn mol_picker_one(
     i_mol: usize,
     actions: &mut PickerActions,
 ) -> Option<Response> {
+    let na_type = (mol_type == MolType::NucleicAcid).then(|| state.nucleic_acids[i_mol].na_type);
+
     // Idents, characterization, and pharmacophore are for small mols only.
     let (mol, idents, mol_char, pharmacophore) = match mol_type {
         MolType::Peptide => (&mut state.peptides[i_mol].common, None, None, None),
@@ -286,8 +337,35 @@ fn mol_picker_one(
 
             // Placed left-to-right, before the right-to-left controls; the name button
             // fills the remaining width, so anything after it overflows onto the handle.
-            let letter = mol_type.to_string().chars().next().unwrap();
-            type_indicator(ui, letter, mol_type_color(mol_type), &mol_type.to_string());
+            let type_name = mol_type.to_string();
+            let letter = type_name.chars().next().unwrap();
+            let can_convert = matches!(
+                mol_type,
+                MolType::Ligand | MolType::Lipid | MolType::NucleicAcid
+            );
+            let mut hover_text = match na_type {
+                Some(na_type) => format!("{type_name} ({na_type})"),
+                None => type_name,
+            };
+            if can_convert {
+                hover_text.push_str(". Right-click to change the molecule type.");
+            }
+
+            let indicator = type_indicator(
+                ui,
+                letter,
+                mol_type_color(mol_type),
+                &hover_text,
+                can_convert,
+            );
+            if can_convert {
+                indicator.context_menu(|ui| {
+                    if let Some(target) = conversion_menu(ui, mol_type, na_type) {
+                        actions.convert = Some((mol_type, i_mol, target));
+                        ui.close();
+                    }
+                });
+            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(COL_SPACING / 2.);
@@ -425,6 +503,127 @@ fn mol_picker_one(
     });
 
     Some(row.response)
+}
+
+fn convert_molecule(
+    state: &mut State,
+    scene: &mut Scene,
+    redraw: &mut RedrawFlags,
+    updates: &mut EngineUpdates,
+    (old_type, old_i, target): (MolType, usize, ConversionTarget),
+) {
+    if let (MolType::NucleicAcid, ConversionTarget::NucleicAcid(na_type)) = (old_type, target) {
+        state.nucleic_acids[old_i].na_type = na_type;
+        #[cfg(feature = "sonification")]
+        if state.volatile.is_playing_audio_for(old_type, old_i) {
+            state.volatile.playing_audio = None;
+        }
+        redraw.na = true;
+
+        return;
+    }
+
+    mol_manip::end_transform(state, scene, false, redraw, updates);
+
+    let (mut common, residues) = match old_type {
+        MolType::Ligand => {
+            let mol = state.ligands.remove(old_i);
+            (mol.common, Vec::new())
+        }
+        MolType::Lipid => {
+            let mol = state.lipids.remove(old_i);
+            (mol.common, mol.residues)
+        }
+        MolType::NucleicAcid => {
+            let mol = state.nucleic_acids.remove(old_i);
+            (mol.common, mol.residues)
+        }
+        _ => return,
+    };
+    common.copy_for_md = None;
+    common.entity_i_range = None;
+
+    let new_id = match target {
+        ConversionTarget::Small => {
+            reset_mol2_type_metadata(&mut common, MolType::Ligand);
+            let idents = idents_from_metadata(&common.ident, &common.metadata);
+            state.ligands.push(MoleculeSmall {
+                common,
+                idents,
+                ..Default::default()
+            });
+            (MolType::Ligand, state.ligands.len() - 1)
+        }
+        ConversionTarget::Lipid => {
+            reset_mol2_type_metadata(&mut common, MolType::Lipid);
+            let mut mol = MoleculeLipid {
+                common,
+                residues,
+                ..Default::default()
+            };
+            mol.populate_db_ids();
+            state.lipids.push(mol);
+            (MolType::Lipid, state.lipids.len() - 1)
+        }
+        ConversionTarget::NucleicAcid(na_type) => {
+            reset_mol2_type_metadata(&mut common, MolType::NucleicAcid);
+            state.nucleic_acids.push(MoleculeNucleicAcid {
+                common,
+                na_type,
+                residues,
+                ..Default::default()
+            });
+            (MolType::NucleicAcid, state.nucleic_acids.len() - 1)
+        }
+    };
+
+    let reindex = |(mol_type, i)| {
+        if mol_type != old_type {
+            (mol_type, i)
+        } else if i == old_i {
+            new_id
+        } else {
+            (mol_type, i - usize::from(i > old_i))
+        }
+    };
+    for id in &mut state.ui.mol_picker.order {
+        *id = reindex(*id);
+    }
+    state.volatile.active_mol = state.volatile.active_mol.map(reindex);
+    state.volatile.orbit_center = state.volatile.orbit_center.map(reindex);
+
+    if old_type == MolType::Ligand {
+        for mol in &mut state.ligands {
+            mol.common.copy_for_md = mol
+                .common
+                .copy_for_md
+                .filter(|&parent| parent != old_i)
+                .map(|parent| reindex((old_type, parent)).1);
+        }
+
+        state.ui.join_ligand = None;
+        let pending = &mut state.volatile.thread_receivers;
+        pending.all_idents_avail = pending.all_idents_avail.take().and_then(|(i, ident, rx)| {
+            (i != old_i).then_some((reindex((old_type, i)).1, ident, rx))
+        });
+        pending.therapeutic_properties_avail = None;
+        pending.amber_geostd_data_avail = None;
+        redraw.pocket = true;
+    }
+
+    #[cfg(feature = "sonification")]
+    state
+        .volatile
+        .update_playing_audio_after_close(old_type, old_i);
+
+    redraw.set_from_sel(&state.ui.selection);
+    state.ui.selection = Selection::None;
+    redraw.set(old_type);
+    redraw.set(new_id.0);
+
+    if let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme {
+        *center = orbit_center(state);
+    }
 }
 
 /// Search, molecule type filters, and sorting, above the molecule rows.
@@ -846,6 +1045,8 @@ pub fn mol_picker(
 
     if let Some((mol_type, i_mol)) = actions.close {
         close_mol(mol_type, i_mol, state, scene, redraw, updates);
+    } else if let Some(conversion) = actions.convert {
+        convert_molecule(state, scene, redraw, updates, conversion);
     }
 
     if actions.recenter_orbit
@@ -875,7 +1076,13 @@ fn density_picker(state: &mut State, scene: &mut Scene, updates: &mut EngineUpda
             highlighted_box(active, COLOR_ROW_OTHER).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(DRAG_HANDLE_WIDTH + ui.spacing().item_spacing.x);
-                    type_indicator(ui, 'D', COLOR_TYPE_DENSITY_MAP, "Electron density map");
+                    type_indicator(
+                        ui,
+                        'D',
+                        COLOR_TYPE_DENSITY_MAP,
+                        "Electron density map",
+                        false,
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(COL_SPACING / 2.);
                         if ui
@@ -971,7 +1178,7 @@ fn seq_picker(state: &mut State, ui: &mut Ui) {
                 // No drag handle here; pad by its width so the indicator lines up with the
                 // molecule rows'.
                 ui.add_space(DRAG_HANDLE_WIDTH + ui.spacing().item_spacing.x);
-                type_indicator(ui, 'S', COLOR_TYPE_SEQ, "Sequence");
+                type_indicator(ui, 'S', COLOR_TYPE_SEQ, "Sequence", false);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(COL_SPACING / 2.);

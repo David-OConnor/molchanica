@@ -118,7 +118,7 @@ fn prepare_input(state: &State) -> io::Result<PreparedInput> {
         false,
         near_lig,
         box_dims,
-        None,
+        Some(&md::peptide_residue_map(state)),
         ForceFieldFamily::Gfnn,
     )
     .map_err(|e| io::Error::other(e.to_string()))?;
