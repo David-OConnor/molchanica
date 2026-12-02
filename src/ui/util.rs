@@ -616,11 +616,14 @@ pub(crate) fn finish_session_restore(
     scene: &mut Scene,
     updates: &mut EngineUpdates,
 ) {
+    // A restored project keeps its own camera and active molecule.
+    let project_restored = state.project.is_some();
+
     // todo: Workaround to allow us to apply params to the ligand once it's loaded. Unfortunate we have
     // todo to double-load prefs.
     {
         // A default active small molecule.
-        if !state.ligands.is_empty() {
+        if !project_restored && !state.ligands.is_empty() {
             state.volatile.active_mol = Some((MolType::Ligand, 0));
         }
     }
@@ -663,7 +666,9 @@ pub(crate) fn finish_session_restore(
 
     reset_orbit_center(state, scene);
 
-    reset_camera(state, scene, updates, VIEW_DIR_FRONT);
+    if !project_restored {
+        reset_camera(state, scene, updates, VIEW_DIR_FRONT);
+    }
 
     draw_peptide(state, scene, updates);
     draw_all_ligs(state, scene, updates);

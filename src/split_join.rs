@@ -126,6 +126,7 @@ fn build_joined(
         atom_1: offset + second.1,
         atom_0_sn: 0,
         atom_1_sn: 0,
+        non_integer_bond_order: None,
         is_backbone: false,
     });
     a.reassign_sns();

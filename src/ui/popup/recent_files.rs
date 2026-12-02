@@ -22,8 +22,11 @@ use crate::{
 /// Vertical gap between rows of the file list.
 const ROW_GAP: f32 = 4.;
 
+const COLOR_TYPE_PROJECT: Color32 = Color32::from_rgb(255, 170, 120);
+
 /// The order in which file-type filter buttons are displayed.
-const TYPES_DISPLAY_ORDER: [OpenType; 14] = [
+const TYPES_DISPLAY_ORDER: [OpenType; 15] = [
+    OpenType::Project,
     OpenType::Peptide,
     OpenType::Ligand,
     OpenType::NucleicAcid,
@@ -67,6 +70,7 @@ fn type_descrip_plural(type_: OpenType) -> &'static str {
         OpenType::ParquetDb => "molecule DBs",
         OpenType::MdMols => "MD mol files",
         OpenType::Sequence => "sequence files",
+        OpenType::Project => "projects",
     }
 }
 
@@ -201,6 +205,7 @@ pub(in crate::ui::popup) fn recent_files_popup(
                 OpenType::Sequence => COLOR_TYPE_SEQ,
                 OpenType::Cube | OpenType::Wavefunction => crate::volume::TYPE_COLOR,
                 OpenType::Map => crate::ui::sidebar::mol_picker::COLOR_TYPE_DENSITY_MAP,
+                OpenType::Project => COLOR_TYPE_PROJECT,
                 _ => Color32::WHITE,
             };
 

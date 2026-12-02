@@ -1126,7 +1126,7 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
             posit_1,
             color_0,
             color_1,
-            bond.bond_type,
+            bond,
             MolType::Peptide,
             &mol.common.ident,
             false,

@@ -71,6 +71,7 @@ struct GeometrySource {
     target: Option<MolTarget>,
     /// Its rows' elements; the geometry is still these molecules' while they match.
     elements: Vec<Option<Element>>,
+    rows: String,
     charge_sum: Option<f32>,
 }
 
@@ -129,6 +130,7 @@ impl OrcaForm {
             name,
             target,
             elements: geometry_elements(&rows),
+            rows: rows.clone(),
             charge_sum,
         });
         self.params.geometry = rows;
@@ -144,8 +146,18 @@ impl OrcaForm {
     }
 
     /// The molecule to apply results to.
-    pub fn target(&self) -> Option<&MolTarget> {
-        self.source().and_then(|source| source.target.as_ref())
+    pub fn target(&self) -> Option<MolTarget> {
+        let source = self.source()?;
+        let mut target = source.target.clone()?;
+        if !source
+            .rows
+            .split_whitespace()
+            .eq(self.params.geometry.split_whitespace())
+        {
+            target.atom_ids.clear();
+        }
+
+        Some(target)
     }
 
     /// The input's title: the molecules the geometry came from.
@@ -683,10 +695,18 @@ fn setup_sections_ui(params: &mut OrcaParams, ui: &mut Ui) {
         },
     );
 
+    let supports_mayer = params.supports_mayer_bond_orders();
+    ui.add_enabled(
+        supports_mayer,
+        egui::Checkbox::new(&mut params.mayer_bond_orders, "Mayer bond orders"),
+    )
+    .on_hover_text("Report Mayer orders for weak bonds too.");
+
     heading("Resources", "", ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label("CPU cores").on_hover_text(
-                "Parallel runs need OpenMPI. Each core uses its own memory allowance.",
+                "Parallel runs need MPI: Microsoft MPI on Windows, Open MPI elsewhere. Each core \
+                 uses its own memory allowance.",
             );
             ui.add(DragValue::new(&mut params.nprocs).range(1..=256));
             ui.add_space(8.);
@@ -885,6 +905,7 @@ pub(in crate::ui::popup) fn output_name(path: &Path) -> Option<&'static str> {
 
     Some(match name {
         "input.out" => "ORCA output",
+        "geometry.xyz" => "Calculation geometry (XYZ)",
         "input.inp" => "ORCA input",
         "input.xyz" => "Final geometry (XYZ)",
         "input_trj.xyz" => "Optimization trajectory (XYZ)",

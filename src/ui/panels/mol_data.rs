@@ -40,7 +40,6 @@ use crate::{
     util,
     util::{
         RedrawFlags, handle_err, handle_success, make_egui_color, make_lig_3d, make_lig_from_res,
-        move_mol_to_res,
     },
 };
 
@@ -155,6 +154,10 @@ fn disp_bond_data(
 ) {
     let atom_0 = &atoms[bond.atom_0];
     let atom_1 = &atoms[bond.atom_1];
+    let order = bond.non_integer_bond_order.map_or_else(
+        || bond.bond_type.to_visual_str(),
+        |order| format!("{order:.2}"),
+    );
 
     ui.label("Bond");
     label!(
@@ -168,7 +171,7 @@ fn disp_bond_data(
         format!(
             "{} {} {}",
             atom_0.element.to_letter(),
-            bond.bond_type.to_visual_str(),
+            order,
             atom_1.element.to_letter()
         ),
         Color32::LIGHT_BLUE
@@ -590,7 +593,6 @@ fn display_peptide_actions(
     let mut res_to_make = None;
     let mut res_to_detach = None;
     let mut res_to_remove = None;
-    let mut move_lig_to_res = None;
     let mut move_lig_to_sel = None;
     let mut move_cam = false;
     if let Some(pep) = state.peptides.get(peptide_i) {
@@ -680,52 +682,10 @@ fn display_peptide_actions(
             state.ui.popup.rama_plot = !state.ui.popup.rama_plot;
         }
 
-        let res_sel_i = match state.ui.selection {
-            Selection::AtomPeptide(sel_i) => pep.common.atoms.get(sel_i).and_then(|a| a.residue),
-            Selection::Residue(sel_i) => {
-                if sel_i >= pep.residues.len() {
-                    handle_err(
-                        &mut state.ui,
-                        "Residue selection is out of bounds.".to_owned(),
-                    );
-                    None
-                } else {
-                    Some(sel_i)
-                }
-            }
-            _ => None,
-        };
-        let res_selected = res_sel_i.and_then(|i| pep.residues.get(i));
-
-        if let Some(mol) = state.active_mol() {
-            for res in &pep.het_residues {
-                // Note: This approach will fail if there are multiple hetero residues of similar len to
-                // this ligand.
-
-                if (res.atoms.len() as i32 - mol.common().atoms.len() as i32) < 3 {
-                    let name = match &res.res_type {
-                        ResidueType::Other(name) => name,
-                        _ => "hetero residue",
-                    };
-                    ui.add_space(COL_SPACING / 2.);
-
-                    // todo: Rework this "Lig to [het res name]" and add back as required. (2026-09-19)
-                    //
-                    // if button!(ui, format!("Lig to {name}"), COLOR_HIGHLIGHT,
-                    //     "Move the ligand to be colocated with this residue. this is intended to \
-                    // be used to synchronize the ligand with a pre-positioned hetero residue in the protein file, e.g. \
-                    // prior to docking. In addition to moving \
-                    // its center, this attempts to align each atom with its equivalent on the residue."
-                    //
-                    //     )
-                    //         .clicked()
-                    //     {
-                    //         // todo: I don't like this clone, but it avoids a dbl-borrow.
-                    //         move_lig_to_res = Some(res.clone());
-                    //     }
-                    break;
-                }
-            }
+        if let Selection::Residue(i) = state.ui.selection
+            && i >= pep.residues.len()
+        {
+            handle_err(&mut state.ui, "Residue selection is out of bounds.".into());
         }
 
         if let Some((mol_type, _)) = state.volatile.active_mol
@@ -830,20 +790,6 @@ fn display_peptide_actions(
         // if let Some(pep) = peptide_i.and_then(|i| state.peptide.get(i)) {
         //     move_cam_to_active_mol(state, scene, pep.center, engine_updates);
         // }
-    }
-
-    if let Some(res) = move_lig_to_res {
-        if let Some((_, i)) = state.volatile.active_mol
-            && i < state.ligands.len()
-        {
-            let pep = &state.peptides[peptide_i];
-            let center = pep.common.centroid();
-            let mol = &mut state.ligands[i];
-            move_mol_to_res(&mut MolGenericRefMut::Small(mol), pep, &res);
-            move_cam_to_active_mol(state, scene, center, updates);
-        }
-
-        *redraw_lig = true;
     }
 
     if let Some(sel_atom) = move_lig_to_sel {
