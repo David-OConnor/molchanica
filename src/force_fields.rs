@@ -336,6 +336,20 @@ impl ForceFields {
         copy
     }
 
+    pub(crate) fn amber_atoms(&self, mol: &MoleculeCommon, kind: MolType, i: usize) -> Vec<bio_files::AtomGeneric> {
+        let mut atoms: Vec<_> = mol.atoms.iter().map(Atom::to_generic).collect();
+        if self.family != ForceFieldFamily::Amber {
+            let source = self.assignments.get(&(kind as u8, i))
+                .and_then(|a| self.amber.get(&(kind as u8, a.topology)));
+            for (j, atom) in atoms.iter_mut().enumerate() {
+                (atom.force_field_type, atom.partial_charge) =
+                    source.and_then(|s| s.get(j)).cloned().unwrap_or_default();
+            }
+        }
+
+        atoms
+    }
+
     /// A single entry point for retyping existing molecules and new arrivals.
     /// Cache keys include topology and annotations, so coordinate-only updates
     /// and MD playback do not cause repeated parameterization.

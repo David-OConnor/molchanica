@@ -214,6 +214,16 @@ fn manip_toolbar(
             }
         }
 
+        if crate::mol_manip::imd_supported(target) {
+            let enabled = state.volatile.mol_manip.imd_enabled;
+            let color = if enabled { COLOR_ACTIVE } else { COLOR_INACTIVE };
+            if button!(ui, "IMD", color, "Move or rotate flexibly against visible molecules using Amber forces.").clicked() {
+                crate::mol_manip::finish_drag(state, redraw);
+                state.volatile.mol_manip.numeric.clear();
+                state.volatile.mol_manip.imd_enabled = !enabled;
+            }
+        }
+
         // The rest are for molecules only.
         let ManipTarget::Mol(active_mol_type, active_mol_i) = target else {
             return;
