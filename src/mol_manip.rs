@@ -2,6 +2,8 @@
 //! This is for both primary mode, and the mol editor. In the latter, it
 //! can move individual atoms, and rotate parts of molecules around bonds.
 
+mod imd;
+
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use graphics::{
@@ -335,8 +337,8 @@ impl Default for TransformValues {
     }
 }
 
-#[derive(Debug)]
 struct TransformSession {
+    imd: Option<Result<imd::Drag, String>>,
     before: Pose,
     values: TransformValues,
     raw_translation: Vec3F64,
@@ -344,8 +346,8 @@ struct TransformSession {
     raw_rotation: QuaternionF64,
 }
 
-#[derive(Debug)]
 pub struct MolManip {
+    pub(crate) imd_enabled: bool,
     pub mode: ManipMode,
     pub pivot: Option<Vec3>,
     pub(crate) gizmo_orientation: Quaternion,
@@ -365,6 +367,7 @@ pub struct MolManip {
 impl Default for MolManip {
     fn default() -> Self {
         Self {
+            imd_enabled: false,
             mode: ManipMode::None,
             pivot: None,
             gizmo_orientation: Quaternion::new_identity(),
@@ -526,6 +529,48 @@ impl Pose {
     }
 }
 
+pub(crate) fn imd_supported(target: ManipTarget) -> bool {
+    matches!(target, ManipTarget::Mol(MolType::Ligand | MolType::NucleicAcid | MolType::Lipid, _))
+}
+
+pub(crate) fn tick_imd(state: &mut State, redraw: &mut RedrawFlags) {
+    if let Some(mut session) = state.volatile.mol_manip.session.take() {
+        if let Some(Ok(drag)) = &session.imd
+            && drag.active(state.ui.left_click_down)
+            && session.before.mode == state.volatile.mol_manip.mode
+            && session.before.operating_mode == state.volatile.operating_mode
+        {
+            advance_imd(state, &mut session, redraw);
+        }
+        state.volatile.mol_manip.session = Some(session);
+    }
+}
+
+fn advance_imd(state: &mut State, session: &mut TransformSession, redraw: &mut RedrawFlags) {
+    let Some(Ok(drag)) = &mut session.imd else { return };
+    let before = &session.before;
+    let Some(mol) = target_mol_mut(state, before.mode, before.operating_mode) else { return };
+    if mol.ident != before.object_key || Pose::topology(mol) != before.topology
+        || mol.atom_posits.len() != before.positions.len() {
+        session.imd = Some(Err("Target changed".into()));
+        return;
+    }
+
+    match drag.advance(&mut mol.atom_posits, before, &session.values) {
+        Ok(()) => {
+            if matches!(before.mode, ManipMode::Rotate(_)) {
+                let q = imd::orientation(before, &mol.atom_posits);
+                state.volatile.mol_manip.gizmo_orientation = (Quaternion::from(q) * before.gizmo_orientation).to_normalized();
+            }
+            redraw.set(before.mode.mol().unwrap().0);
+        }
+        Err(error) => {
+            crate::util::handle_err(&mut state.ui, format!("IMD: {error}"));
+            session.imd = Some(Err(error));
+        }
+    }
+}
+
 fn ensure_session(state: &mut State) -> bool {
     let mode = state.volatile.mol_manip.mode;
     if mode == ManipMode::None {
@@ -542,7 +587,16 @@ fn ensure_session(state: &mut State) -> bool {
     let Some(before) = Pose::capture(state, mode) else {
         return false;
     };
+    let imd = (state.volatile.mol_manip.imd_enabled
+        && before.operating_mode == OperatingMode::Primary
+        && mode.target().is_some_and(imd_supported))
+        .then(|| imd::Drag::new(state, &before));
+    if let Some(Err(error)) = &imd {
+        crate::util::handle_err(&mut state.ui, format!("IMD: {error}"));
+    }
+
     state.volatile.mol_manip.session = Some(TransformSession {
+        imd,
         before,
         values: TransformValues::default(),
         raw_translation: Vec3F64::new_zero(),
@@ -811,7 +865,12 @@ fn preview(
         }
         ManipMode::None => (),
     }
-    if apply_values(state, &session.before, values)
+    if let Some(imd) = &mut session.imd {
+        if let Ok(drag) = imd {
+            drag.received_input();
+            advance_imd(state, &mut session, redraw);
+        }
+    } else if apply_values(state, &session.before, values)
         && let Some((kind, i)) = session.before.mode.mol()
     {
         if kind == MolType::Peptide && state.peptide_for_tools_i() == Some(i) {
@@ -1035,14 +1094,13 @@ pub(crate) fn finish_drag(state: &mut State, redraw: &mut RedrawFlags) {
         && (after.positions != session.before.positions
             || after.placement != session.before.placement)
     {
-        state
-            .volatile
-            .history
-            .push(crate::edit_history::Operation::Transform {
-                before: session.before,
-                after,
-                values: session.values,
-            });
+        use crate::edit_history::Operation;
+        let op = if session.imd.is_some() {
+            Operation::Pose { before: session.before, after, label: "IMD transform" }
+        } else {
+            Operation::Transform { before: session.before, after, values: session.values }
+        };
+        state.volatile.history.push(op);
     }
     state.volatile.mol_manip.pivot = None;
     state.volatile.mol_manip.dragged = None;
@@ -1238,6 +1296,9 @@ pub(crate) fn handle_key(
 
 pub(crate) fn status(state: &State) -> String {
     let manip = &state.volatile.mol_manip;
+    if let Some(Err(error)) = manip.session.as_ref().and_then(|s| s.imd.as_ref()) {
+        return format!("IMD: {error}");
+    }
     let constraint = match manip.constraint {
         Constraint::Free => "Free".to_owned(),
         Constraint::Axis(axis) => axis.label().to_owned(),
@@ -1256,7 +1317,7 @@ pub(crate) fn status(state: &State) -> String {
         match manip.mode {
             ManipMode::Move(_) => {
                 let v = session.values.translation;
-                format!("Δ ({:+.3}, {:+.3}, {:+.3})", v.x, v.y, v.z)
+                format!("Î” ({:+.3}, {:+.3}, {:+.3})", v.x, v.y, v.z)
             }
             _ => format!("{:+.2}", session.values.angle.to_degrees()),
         }
@@ -1264,9 +1325,9 @@ pub(crate) fn status(state: &State) -> String {
         "0".to_owned()
     };
     let unit = if matches!(manip.mode, ManipMode::Move(_)) {
-        "Å"
+        "Ã…"
     } else {
-        "°"
+        "Â°"
     };
 
     format!(
