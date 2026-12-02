@@ -115,6 +115,7 @@ pub fn parse(python: &Path, smiles: &str) -> io::Result<MoleculeCommon> {
                 atom_1_sn: atoms[bond.atom_1].serial_number,
                 atom_0: bond.atom_0,
                 atom_1: bond.atom_1,
+                non_integer_bond_order: None,
                 is_backbone: false,
             })
         })
@@ -146,7 +147,7 @@ pub fn serialize(python: &Path, molecule: &MoleculeCommon) -> io::Result<String>
             Some(SerializedBond {
                 atom_0: bond.atom_0,
                 atom_1: bond.atom_1,
-                bond_type: bond_type_for_rdkit(bond.bond_type),
+                bond_type: bond_type_for_rdkit(bond.discrete_type()),
             })
         })
         .collect();
@@ -206,6 +207,7 @@ fn bond_type_for_rdkit(bond_type: BondType) -> &'static str {
         | BondType::Unknown
         | BondType::Delocalized
         | BondType::PolymericLink
-        | BondType::NotConnected => "single",
+        | BondType::NotConnected
+        | BondType::NonInteger => "single",
     }
 }

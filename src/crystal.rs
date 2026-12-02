@@ -412,6 +412,7 @@ fn add_crystal_bond(
         atom_1_sn: atoms[pair.1].serial_number,
         atom_0: pair.0,
         atom_1: pair.1,
+        non_integer_bond_order: None,
         is_backbone: false,
     });
 }

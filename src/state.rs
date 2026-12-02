@@ -120,6 +120,8 @@ pub struct State {
     /// in it. Like with the built-in HMDB database, load it using the GUI. (No pre-processing required, unlike
     /// HMDB)
     pub chebi_mol_db: Option<ParquetMolDb>,
+    /// The open project: its file and name. Its contents are the rest of `State`.
+    pub project: Option<crate::project::Project>,
 }
 
 impl Default for State {
@@ -162,6 +164,7 @@ impl Default for State {
             // the first window. They are loaded on demand when the database popup is first opened.
             hmdb_mol_db: None,
             chebi_mol_db: None,
+            project: None,
         }
     }
 }
@@ -1017,6 +1020,7 @@ pub struct PopupState {
     pub recent_files_hidden_types: Vec<OpenType>,
     pub metadata: Option<MetadataTarget>,
     pub alignment: bool,
+    pub(crate) move_to: Option<crate::ui::popup::move_to::MoveTo>,
     pub alignment_screening: bool,
     pub pharmacophore_boolean: bool,
     pub pharmacophore_screening: bool,

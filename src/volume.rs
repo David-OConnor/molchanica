@@ -24,11 +24,14 @@ use na_seq::Element;
 
 use crate::{
     cam::{VIEW_DIR_FRONT, cam_look_at_outside},
-    drawing::{EntityClass, append_translucent_mesh},
+    drawing::{EntityClass, append_translucent_mesh, atoms_bonds::BOND_RADIUS_BASE},
     mol_manip::{self, RigidTransform, transform_peptide_mesh},
     prefs::{OpenHistory, OpenType},
     render::{MESH_BOND, MESH_SPHERE_MEDRES, MESH_VOLUME, MESH_VOLUME_APART, set_flashlight},
-    selection::Selection,
+    selection::{
+        Selection,
+        pick::{PickRay, PickScore},
+    },
     state::{OperatingMode, State},
     ui::{
         misc::{active_color, opacity_slider},
@@ -299,6 +302,53 @@ impl Volume {
         self.baked = self.placement;
     }
 
+    /// Where the cursor ray meets the drawn surface, atoms, or bonds.
+    fn pick(&self, ray: &PickRay) -> Option<PickScore> {
+        let t = self.unbaked();
+        let mut best = PickScore::NONE;
+
+        if self.view.show_atoms {
+            for entity in &self.atoms {
+                let center = t.transform_point(entity.position);
+
+                let score = match entity.scale_partial {
+                    // Half-bonds: unit-length cylinders along Y, centered on the entity.
+                    Some(scale) if entity.mesh == MESH_BOND => {
+                        let axis = (t.rotation * entity.orientation).rotate_vec(UP_VEC);
+                        let half = axis * (scale.y * 0.5);
+
+                        ray.capsule(center - half, center + half, BOND_RADIUS_BASE * scale.x)
+                    }
+                    _ => ray.sphere(center, entity.scale),
+                };
+
+                if let Some(score) = score
+                    && score < best
+                {
+                    best = score;
+                }
+            }
+        }
+
+        // The mesh is stored without the unbaked transform; bring the ray to it instead.
+        if let Some(mesh) = &self.mesh
+            && self.view.opacity > 0.
+        {
+            let inv = t.rotation.inverse();
+            let origin = inv.rotate_vec(ray.origin - t.translation);
+            let dir = inv.rotate_vec(ray.dir);
+
+            if let Some(depth) = mesh_hit(mesh, origin, dir, ray.len) {
+                let score = PickScore { miss_px: 0., depth };
+                if score < best {
+                    best = score;
+                }
+            }
+        }
+
+        (best != PickScore::NONE).then_some(best)
+    }
+
     /// Collect a finished surface, and start meshing if settings changed. Returns true when a
     /// new surface is ready. One job runs at a time; the latest settings win.
     fn update_mesh(&mut self, ctx: &Context) -> bool {
@@ -432,6 +482,25 @@ impl Volumes {
         Ok(volumes)
     }
 
+    /// The visible volume nearest the front under the cursor.
+    pub fn pick(&self, ray: &PickRay) -> Option<(usize, PickScore)> {
+        let mut best: Option<(usize, PickScore)> = None;
+
+        for (i, volume) in self.items.iter().enumerate() {
+            if !volume.view.visible {
+                continue;
+            }
+
+            if let Some(score) = volume.pick(ray)
+                && best.is_none_or(|(_, b)| score < b)
+            {
+                best = Some((i, score));
+            }
+        }
+
+        best
+    }
+
     pub fn active_center(&self) -> Option<Vec3> {
         self.active_bounds().map(|(center, _)| center)
     }
@@ -533,7 +602,7 @@ pub(crate) fn show_sampled(
 }
 
 /// Makes a volume the active one, and orbits around it.
-fn select(state: &mut State, scene: &mut Scene, index: usize) {
+pub(crate) fn select(state: &mut State, scene: &mut Scene, index: usize) {
     state.volumes.active = Some(index);
     state.volatile.active_mol = None;
     state.volatile.active_seq = None;
@@ -879,6 +948,48 @@ fn sample(grid: &Cube, p: Vec3) -> f32 {
     }
 
     value
+}
+
+/// Distance along the ray to the nearest triangle it crosses, from either side.
+fn mesh_hit(mesh: &Mesh, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<f32> {
+    let posit = |i: usize| {
+        let [x, y, z] = mesh.vertices[i].position;
+        Vec3::new(x, y, z)
+    };
+
+    let mut nearest = f32::INFINITY;
+
+    // Möller–Trumbore.
+    for tri in mesh.indices.chunks_exact(3) {
+        let a = posit(tri[0]);
+        let (e1, e2) = (posit(tri[1]) - a, posit(tri[2]) - a);
+
+        let p = dir.cross(e2);
+        let det = e1.dot(p);
+        if det.abs() < 1e-12 {
+            continue;
+        }
+
+        let inv_det = 1. / det;
+        let s = origin - a;
+        let u = s.dot(p) * inv_det;
+        if !(0. ..=1.).contains(&u) {
+            continue;
+        }
+
+        let q = s.cross(e1);
+        let v = dir.dot(q) * inv_det;
+        if v < 0. || u + v > 1. {
+            continue;
+        }
+
+        let t = e2.dot(q) * inv_det;
+        if (0. ..=max_dist).contains(&t) && t < nearest {
+            nearest = t;
+        }
+    }
+
+    nearest.is_finite().then_some(nearest)
 }
 
 fn surface(view: &SavedVolume) -> Mesh {

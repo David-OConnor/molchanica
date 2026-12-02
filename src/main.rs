@@ -54,6 +54,7 @@ mod mol_db;
 mod mol_diagrams;
 mod mol_editor;
 mod mol_manip;
+mod mol_placement;
 mod nucleic_acid_creation;
 mod orca;
 mod peptide_creation;

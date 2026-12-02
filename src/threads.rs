@@ -30,6 +30,7 @@ use crate::{
     gromacs::on_gromacs_md_complete,
     mol_db::{ParquetMolDb, load_chebi_mol_db, load_hmdb_mol_db},
     mol_editor,
+    prefs::OpenType,
     render::MESH_PEP_SOLVENT_SURFACE,
     sfc_mesh::apply_mesh_colors,
     split_join::{StructureLookup, on_structure_lookup},
@@ -321,8 +322,14 @@ pub fn start_session_restore(state: &mut State) {
 
     state.volatile.session_restore_started = true;
     let mut histories = state.to_save.open_history.clone();
-    // Load proteins before maps that use their coordinates for clipping.
-    histories.sort_by_key(|history| history.density_peptide.is_some());
+    // A project replaces the workspace, so it goes first. Load proteins before maps that use their
+    // coordinates for clipping.
+    histories.sort_by_key(|history| {
+        (
+            history.type_ != OpenType::Project,
+            history.density_peptide.is_some(),
+        )
+    });
     let referenced = histories
         .iter()
         .map(|history| history.path.clone())
@@ -460,6 +467,12 @@ fn apply_session_restore_item(
         }
         SessionRestorePayload::MdParams => {}
         SessionRestorePayload::Sequences(seqs) => state.sequences.extend(seqs),
+        SessionRestorePayload::Project(project) => {
+            // Applying resets the thread receivers. Keep them; one streams the rest of the session.
+            let receivers = std::mem::take(&mut state.volatile.thread_receivers);
+            crate::project::apply(*project, state, scene, updates, &history.path);
+            state.volatile.thread_receivers = receivers;
+        }
     }
 }
 

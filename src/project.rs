@@ -1,4 +1,5 @@
-//! Portable molecular workspaces.
+//! A set of molecules opened, and state associated them. These represent a multiple-molecule
+//! session which can be saved and restored. Retains all molecule conformations, settings, etc.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -7,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use bincode::{Decode, Encode};
+use bincode::{Decode, Encode, impl_borrow_decode};
 use bio_files::{BackboneSS, BondType, DensityMap, ResidueEnd, ResidueType, SecondaryStructure};
 use dynamics::{SimBox, snapshot::Snapshot};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
@@ -28,17 +29,19 @@ use mol_defs::{
     },
 };
 use na_seq::{
-    AtomTypeInRes, Element, Nucleotide, SeqFeature, SeqRange, SeqTopology, Sequence, SequenceData,
-    Strand,
+    AaIdent, AminoAcid, AtomTypeInRes, Element, Nucleotide, SeqFeature, SeqRange, SeqTopology,
+    Sequence, SequenceData, Strand,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
     inspection::SceneState,
     md::viewer::{ViewerMolSet, ViewerMolecule},
+    prefs::OpenType,
     reflection::{DensityDisplay, DensityGrid, DensityMapView},
     selection::expression,
     state::{CamSnapshot, OperatingMode, State},
+    util::{RedrawFlags, close_mol},
 };
 
 const MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x02";
@@ -48,7 +51,41 @@ const DENSITY_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x04";
 const ORBITAL_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x05";
 /// Adds volume and wavefunction display names.
 const NAMED_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x06";
+/// Adds the project name and sidebar molecule order.
+const META_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x07";
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// The open project: last opened or saved.
+pub struct Project {
+    /// User-set. Empty uses the file name.
+    pub name: String,
+    pub path: PathBuf,
+}
+
+impl Project {
+    pub fn display_name(&self) -> String {
+        if self.name.trim().is_empty() {
+            self.file_stem()
+        } else {
+            self.name.clone()
+        }
+    }
+
+    pub fn file_stem(&self) -> String {
+        self.path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+}
+
+/// Trails the other sections, in `META_MAGIC` files.
+#[derive(Encode, Decode)]
+struct SavedMeta {
+    name: String,
+    /// Sidebar order: (kind byte, index within that kind).
+    mol_order: Vec<(u8, usize)>,
+}
 
 fn invalid(message: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
@@ -105,6 +142,52 @@ struct SavedAtom {
     alternate: Option<String>,
 }
 
+// Keep the old tuple layout for bonds without a fractional order.
+struct SavedBond {
+    a: usize,
+    b: usize,
+    kind: u8,
+    backbone: bool,
+    order: Option<f32>,
+}
+
+impl Encode for SavedBond {
+    fn encode<E: bincode::enc::Encoder>(
+        &self,
+        encoder: &mut E,
+    ) -> Result<(), bincode::error::EncodeError> {
+        (self.a, self.b, self.kind, self.backbone).encode(encoder)?;
+        if self.kind == BondType::NonInteger as u8 {
+            self.order.unwrap_or(1.).encode(encoder)?;
+        }
+
+        Ok(())
+    }
+}
+
+impl<Context> Decode<Context> for SavedBond {
+    fn decode<D: bincode::de::Decoder<Context = Context>>(
+        decoder: &mut D,
+    ) -> Result<Self, bincode::error::DecodeError> {
+        let (a, b, kind, backbone) = Decode::decode(decoder)?;
+        let order = if kind == BondType::NonInteger as u8 {
+            Some(f32::decode(decoder)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            a,
+            b,
+            kind,
+            backbone,
+            order,
+        })
+    }
+}
+
+impl_borrow_decode!(SavedBond);
+
 #[derive(Encode, Decode)]
 struct Common {
     ident: String,
@@ -113,7 +196,7 @@ struct Common {
     filename: String,
     atoms: Vec<SavedAtom>,
     positions: Vec<Vec3>,
-    bonds: Vec<(usize, usize, u8, bool)>,
+    bonds: Vec<SavedBond>,
     metadata: HashMap<String, String>,
     /// See `vis_to_byte`.
     visible: u8,
@@ -159,7 +242,13 @@ impl Common {
             bonds: m
                 .bonds
                 .iter()
-                .map(|b| (b.atom_0, b.atom_1, b.bond_type as u8, b.is_backbone))
+                .map(|b| SavedBond {
+                    a: b.atom_0,
+                    b: b.atom_1,
+                    kind: b.bond_type as u8,
+                    backbone: b.is_backbone,
+                    order: b.non_integer_bond_order,
+                })
                 .collect(),
         }
     }
@@ -226,35 +315,48 @@ impl Common {
         let bonds = self
             .bonds
             .into_iter()
-            .map(|(a, b, kind, backbone)| {
-                let types = [
-                    BondType::Single,
-                    BondType::Double,
-                    BondType::Triple,
-                    BondType::Aromatic,
-                    BondType::Amide,
-                    BondType::Dummy,
-                    BondType::Unknown,
-                    BondType::NotConnected,
-                    BondType::Quadruple,
-                    BondType::Delocalized,
-                    BondType::PolymericLink,
-                ];
-                if a >= atoms.len() || b >= atoms.len() || a == b {
-                    return Err(invalid("Invalid bond endpoint"));
-                }
+            .map(
+                |SavedBond {
+                     a,
+                     b,
+                     kind,
+                     backbone,
+                     order,
+                 }| {
+                    let types = [
+                        BondType::Single,
+                        BondType::Double,
+                        BondType::Triple,
+                        BondType::Aromatic,
+                        BondType::Amide,
+                        BondType::Dummy,
+                        BondType::Unknown,
+                        BondType::NotConnected,
+                        BondType::Quadruple,
+                        BondType::Delocalized,
+                        BondType::PolymericLink,
+                        BondType::NonInteger,
+                    ];
+                    if a >= atoms.len() || b >= atoms.len() || a == b {
+                        return Err(invalid("Invalid bond endpoint"));
+                    }
+                    if order.is_some_and(|value| !value.is_finite()) {
+                        return Err(invalid("Invalid bond order"));
+                    }
 
-                Ok(Bond {
-                    atom_0: a,
-                    atom_1: b,
-                    atom_0_sn: atoms[a].serial_number,
-                    atom_1_sn: atoms[b].serial_number,
-                    bond_type: *types
-                        .get(kind as usize)
-                        .ok_or_else(|| invalid("Invalid bond type"))?,
-                    is_backbone: backbone,
-                })
-            })
+                    Ok(Bond {
+                        atom_0: a,
+                        atom_1: b,
+                        atom_0_sn: atoms[a].serial_number,
+                        atom_1_sn: atoms[b].serial_number,
+                        bond_type: *types
+                            .get(kind as usize)
+                            .ok_or_else(|| invalid("Invalid bond type"))?,
+                        non_integer_bond_order: order,
+                        is_backbone: backbone,
+                    })
+                },
+            )
             .collect::<io::Result<Vec<_>>>()?;
         let mut common = MoleculeCommon::new(self.ident, atoms, bonds, self.metadata, self.path);
         common.name = self.name;
@@ -287,7 +389,8 @@ impl SavedResidue {
             serial: r.serial_number,
             name: match &r.res_type {
                 ResidueType::Water => "HOH".into(),
-                _ => r.res_type.to_string(),
+                ResidueType::AminoAcid(aa) => aa.to_str(AaIdent::ThreeLetters).to_uppercase(),
+                ResidueType::Other(name) => name.clone(),
             },
             atoms: r.atoms.clone(),
             end: r.end as u8,
@@ -312,13 +415,22 @@ impl SavedResidue {
             })
             .collect::<io::Result<_>>()?;
 
+        // Older projects used the display form, e.g. "Lys (K)".
+        let res_type = if kind == MolType::NucleicAcid {
+            ResidueType::Other(self.name)
+        } else if kind == MolType::Peptide
+            && let Some((code, _)) = self.name.split_once(" (")
+            && let Ok(aa) = code.parse::<AminoAcid>()
+            && aa.to_string() == self.name
+        {
+            ResidueType::AminoAcid(aa)
+        } else {
+            ResidueType::from_str(&self.name)
+        };
+
         Ok(Residue {
             serial_number: self.serial,
-            res_type: if kind == MolType::NucleicAcid {
-                ResidueType::Other(self.name)
-            } else {
-                ResidueType::from_str(&self.name)
-            },
+            res_type,
             atoms: self.atoms,
             atom_sns,
             dihedral: None,
@@ -627,14 +739,18 @@ impl Molecule {
                     .map(|p| p.restore(common.atoms.len()))
                     .transpose()?
                     .unwrap_or_default();
-                mols.ligands.push(MoleculeSmall {
+                let mut mol = MoleculeSmall {
                     common,
                     idents: self.small_ids,
                     pharmacophore,
                     ff_params_loaded: self.parameterized.0,
                     frcmod_loaded: self.parameterized.1,
                     ..Default::default()
-                });
+                };
+                // Not saved; derived, as on a standalone open.
+                mol.update_characterization();
+
+                mols.ligands.push(mol);
             }
             MolType::NucleicAcid => {
                 let (na_type, seq, features) = self
@@ -1208,8 +1324,9 @@ impl SavedSequence {
     }
 }
 
+/// The main on-disk section. See `Project` for the open project in memory.
 #[derive(Encode, Decode)]
-struct Project {
+struct SavedProject {
     sequences: Vec<SavedSequence>,
     parameters: Vec<(String, String)>,
     molecules: Vec<Molecule>,
@@ -1221,7 +1338,8 @@ struct Project {
     active: Option<(u8, usize)>,
 }
 
-pub fn save(state: &State, scene: &Scene, path: &Path) -> io::Result<()> {
+/// Saves, and sets this as the open project.
+pub fn save(state: &mut State, scene: &Scene, path: &Path) -> io::Result<()> {
     if state.volatile.operating_mode != OperatingMode::Primary {
         return Err(invalid("Finish molecule editing before saving a project"));
     }
@@ -1232,7 +1350,7 @@ pub fn save(state: &State, scene: &Scene, path: &Path) -> io::Result<()> {
         params.save_dat(&file.0, "Molchanica project parameters")?;
         parameters.push((name.clone(), fs::read_to_string(&file.0)?));
     }
-    let project = Project {
+    let project = SavedProject {
         sequences: state.sequences.iter().map(SavedSequence::capture).collect(),
         parameters,
         molecules: expression::objects(state)
@@ -1257,47 +1375,38 @@ pub fn save(state: &State, scene: &Scene, path: &Path) -> io::Result<()> {
             .map(|item| item.name.clone())
             .collect::<Vec<_>>(),
     );
-    let named = names.0.iter().chain(&names.1).any(Option::is_some);
-
-    let magic = if named || !state.density_maps.items.is_empty() || !state.wavefunctions.is_empty()
-    {
-        let maps = state
-            .density_maps
-            .items
+    let maps = state
+        .density_maps
+        .items
+        .iter()
+        .map(SavedDensityMap::capture)
+        .collect::<io::Result<Vec<_>>>()?;
+    let orbitals: Vec<_> = state
+        .wavefunctions
+        .iter()
+        .map(|item| (&item.path, item.source.as_ref()))
+        .collect();
+    let meta = SavedMeta {
+        name: state
+            .project
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_default(),
+        mol_order: state
+            .ui
+            .mol_picker
+            .order
             .iter()
-            .map(SavedDensityMap::capture)
-            .collect::<io::Result<Vec<_>>>()?;
-        bytes
-            .extend(bincode::encode_to_vec((volumes, state.volumes.active), cfg).map_err(invalid)?);
-        bytes.extend(
-            bincode::encode_to_vec((maps, state.density_maps.active), cfg).map_err(invalid)?,
-        );
-
-        if !named && state.wavefunctions.is_empty() {
-            DENSITY_MAGIC
-        } else {
-            let orbitals: Vec<_> = state
-                .wavefunctions
-                .iter()
-                .map(|item| (&item.path, item.source.as_ref()))
-                .collect();
-            bytes.extend(bincode::encode_to_vec(orbitals, cfg).map_err(invalid)?);
-
-            if named {
-                bytes.extend(bincode::encode_to_vec(names, cfg).map_err(invalid)?);
-                NAMED_MAGIC
-            } else {
-                ORBITAL_MAGIC
-            }
-        }
-    } else if !volumes.is_empty() {
-        bytes
-            .extend(bincode::encode_to_vec((volumes, state.volumes.active), cfg).map_err(invalid)?);
-
-        VOLUME_MAGIC
-    } else {
-        MAGIC
+            .map(|&(k, i)| (kind_byte(k), i))
+            .collect(),
     };
+
+    bytes.extend(bincode::encode_to_vec((volumes, state.volumes.active), cfg).map_err(invalid)?);
+    bytes.extend(bincode::encode_to_vec((maps, state.density_maps.active), cfg).map_err(invalid)?);
+    bytes.extend(bincode::encode_to_vec(orbitals, cfg).map_err(invalid)?);
+    bytes.extend(bincode::encode_to_vec(names, cfg).map_err(invalid)?);
+    bytes.extend(bincode::encode_to_vec(&meta, cfg).map_err(invalid)?);
+
     if bytes.len() as u64 > MAX_BYTES {
         return Err(invalid("Project exceeds 1 GiB"));
     }
@@ -1307,7 +1416,7 @@ pub fn save(state: &State, scene: &Scene, path: &Path) -> io::Result<()> {
             .write(true)
             .create_new(true)
             .open(&temporary)?;
-        file.write_all(magic)?;
+        file.write_all(META_MAGIC)?;
         let mut encoder = GzEncoder::new(file, Compression::default());
         encoder.write_all(&bytes)?;
         encoder.finish()?.sync_all()?;
@@ -1315,11 +1424,33 @@ pub fn save(state: &State, scene: &Scene, path: &Path) -> io::Result<()> {
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
+        return result;
     }
 
-    result
+    state.project = Some(Project {
+        name: meta.name,
+        path: path.to_owned(),
+    });
+    record_history(state, path);
+
+    Ok(())
 }
 
+/// Adds the project to recent files, to reopen at startup. Items it holds or replaced won't also
+/// reopen.
+fn record_history(state: &mut State, path: &Path) {
+    for history in &mut state.to_save.open_history {
+        if history.type_.replaced_by_project() {
+            history.last_session = false;
+        }
+    }
+
+    let name = state.project.as_ref().map(Project::display_name);
+    state.update_history(path, OpenType::Project, name);
+    state.update_save_prefs();
+}
+
+/// Opens a project, replacing the workspace, and sets it as the open project.
 pub fn load(
     state: &mut State,
     scene: &mut Scene,
@@ -1331,6 +1462,32 @@ pub fn load(
             "Wait for active computations before opening a project",
         ));
     }
+
+    apply(read(path)?, state, scene, updates, path);
+    record_history(state, path);
+
+    Ok(())
+}
+
+/// A project read and validated, but not applied. Built off the UI thread at startup.
+pub(crate) struct Loaded {
+    mols: RestoredMols,
+    volumes: crate::volume::Volumes,
+    wavefunctions: Vec<crate::wavefunction::Item>,
+    density_maps: crate::reflection::DensityMaps,
+    sequences: Vec<Sequence>,
+    parameters: HashMap<String, bio_files::md_params::ForceFieldParams>,
+    frames: Vec<std::sync::Arc<Snapshot>>,
+    mol_sets: Vec<ViewerMolSet>,
+    camera: CamSnapshot,
+    appearance: SceneState,
+    scenes: Vec<CamSnapshot>,
+    active: Option<(u8, usize)>,
+    meta: SavedMeta,
+}
+
+/// Reads and validates a project, without touching state.
+pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
     let mut file = fs::File::open(path)?;
     let mut magic = vec![0; MAGIC.len()];
     file.read_exact(&mut magic)?;
@@ -1341,6 +1498,7 @@ pub fn load(
         DENSITY_MAGIC,
         ORBITAL_MAGIC,
         NAMED_MAGIC,
+        META_MAGIC,
     ]
     .contains(&magic.as_slice())
     {
@@ -1353,12 +1511,13 @@ pub fn load(
     if bytes.len() as u64 > MAX_BYTES {
         return Err(invalid("Project exceeds 1 GiB"));
     }
-    let (project, read): (Project, usize) = bincode::decode_from_slice(
+    let (project, read): (SavedProject, usize) = bincode::decode_from_slice(
         &bytes,
         bincode::config::standard().with_limit::<1073741824>(),
     )
     .map_err(invalid)?;
-    let named = magic == NAMED_MAGIC;
+    let has_meta = magic == META_MAGIC;
+    let named = magic == NAMED_MAGIC || has_meta;
     let has_orbitals = magic == ORBITAL_MAGIC || named;
     let has_density = magic == DENSITY_MAGIC || has_orbitals;
 
@@ -1421,7 +1580,19 @@ pub fn load(
     } else {
         Default::default()
     };
-    if offset + name_bytes != bytes.len() {
+    let offset = offset + name_bytes;
+
+    let (meta, meta_bytes): (Option<SavedMeta>, _) = if has_meta {
+        let (meta, consumed) = bincode::decode_from_slice(
+            &bytes[offset..],
+            bincode::config::standard().with_limit::<1073741824>(),
+        )
+        .map_err(invalid)?;
+        (Some(meta), consumed)
+    } else {
+        (None, 0)
+    };
+    if offset + meta_bytes != bytes.len() {
         return Err(invalid("Trailing project data"));
     }
 
@@ -1439,7 +1610,7 @@ pub fn load(
     for molecule in project.molecules {
         molecule.restore(&mut restored)?;
     }
-    for mut view in restored.legacy_density_maps {
+    for mut view in std::mem::take(&mut restored.legacy_density_maps) {
         view.display.surface = !project.appearance.visibility.hide_density_surface;
         view.display.dots = !project.appearance.visibility.hide_density_point_cloud;
         view.display.contour = project.appearance.density_iso;
@@ -1478,6 +1649,55 @@ pub fn load(
     {
         return Err(invalid("Invalid project camera"));
     }
+
+    // Empty for older projects; the sidebar fills in the default order.
+    let meta = meta.unwrap_or(SavedMeta {
+        name: String::new(),
+        mol_order: Vec::new(),
+    });
+
+    Ok(Loaded {
+        mols: restored,
+        volumes,
+        wavefunctions,
+        density_maps,
+        sequences,
+        parameters,
+        frames,
+        mol_sets: sets,
+        camera: project.camera,
+        appearance: project.appearance,
+        scenes: project.scenes,
+        active: project.active,
+        meta,
+    })
+}
+
+/// Replaces the workspace with a read project, and sets it as the open project. Doesn't touch
+/// recent files.
+pub(crate) fn apply(
+    project: Loaded,
+    state: &mut State,
+    scene: &mut Scene,
+    updates: &mut EngineUpdates,
+    path: &Path,
+) {
+    let Loaded {
+        mols: restored,
+        volumes,
+        wavefunctions,
+        density_maps,
+        sequences,
+        parameters,
+        frames,
+        mol_sets: sets,
+        camera,
+        appearance,
+        scenes,
+        active,
+        meta,
+    } = project;
+
     state.peptides = restored.peptides;
     state.ligands = restored.ligands;
     state.nucleic_acids = restored.nucleic_acids;
@@ -1500,6 +1720,15 @@ pub fn load(
         scene.meshes[mesh_start + pocket.mesh_i_rel] = pocket.surface_mesh.clone();
     }
     for (i, ligand) in state.ligands.iter_mut().enumerate() {
+        // Cached PubChem values override some computed ones, as on a standalone open.
+        let cached = ligand
+            .idents
+            .iter()
+            .find_map(|id| state.to_save.pubchem_properties_map.get(id));
+        if let Some(props) = cached {
+            ligand.update_idents_and_char_from_pubchem(props);
+        }
+
         if let Some(pocket) = &mut ligand.pharmacophore.pocket {
             pocket.mesh_i_rel = state.pockets.len() + i;
             scene.meshes[mesh_start + pocket.mesh_i_rel] = pocket.surface_mesh.clone();
@@ -1530,21 +1759,35 @@ pub fn load(
     state.volatile.active_seq = None;
     state.ui.seq_selection.clear();
     state.volatile.aa_seq_display_cache.dirty = true;
-    state.cam_snapshots = project.scenes;
-    state.volatile.active_mol = project.active.and_then(|(k, i)| {
+    state.cam_snapshots = scenes;
+    state.volatile.active_mol = active.and_then(|(k, i)| {
         kind_from(k)
             .ok()
             .and_then(|k| state.get_mol(k, i).map(|_| (k, i)))
     });
     state.volatile.active_peptide = (!state.peptides.is_empty()).then_some(0);
+
+    let mut order = Vec::new();
+    for (k, i) in meta.mol_order {
+        let Ok(k) = kind_from(k) else { continue };
+        if state.get_mol(k, i).is_some() && !order.contains(&(k, i)) {
+            order.push((k, i));
+        }
+    }
+    state.ui.mol_picker.order = order;
+    state.project = Some(Project {
+        name: meta.name,
+        path: path.to_owned(),
+    });
+
     state.ui.cam_snapshot = None;
     state.ui.inspection.pending.clear();
     state.ui.inspection.picking = false;
     scene.entities.clear();
-    scene.camera.position = project.camera.position;
-    scene.camera.orientation = project.camera.orientation;
-    scene.camera.far = project.camera.far;
-    project.appearance.apply(state, scene, updates);
+    scene.camera.position = camera.position;
+    scene.camera.orientation = camera.orientation;
+    scene.camera.far = camera.far;
+    appearance.apply(state, scene, updates);
     state.ui.inspection.colors = state.to_save.inspection.colors.clone();
     state.ui.inspection.charge_palette = state.to_save.inspection.charge_palette;
     state.ui.inspection.solid_colors = state.to_save.inspection.solid_colors.clone();
@@ -1552,6 +1795,67 @@ pub fn load(
     updates.entities = EntityUpdate::All;
     updates.meshes = true;
     updates.lighting = true;
+}
+
+/// Closes the open project, and everything open in the workspace.
+pub fn close(
+    state: &mut State,
+    scene: &mut Scene,
+    redraw: &mut RedrawFlags,
+    updates: &mut EngineUpdates,
+) -> io::Result<()> {
+    if !state.volatile.ongoing_computations.list().is_empty() {
+        return Err(invalid(
+            "Wait for active computations before closing a project",
+        ));
+    }
+    if state.volatile.operating_mode != OperatingMode::Primary {
+        return Err(invalid("Finish molecule editing before closing a project"));
+    }
+
+    // Last first, so earlier indices stay valid.
+    let mols: Vec<_> = expression::objects(state)
+        .iter()
+        .map(|(k, i, _)| (*k, *i))
+        .collect();
+    for (k, i) in mols.into_iter().rev() {
+        close_mol(k, i, state, scene, redraw, updates);
+    }
+    for i in (0..state.trajectories.len()).rev() {
+        crate::md::trajectory::close_traj(state, i, scene, redraw, updates);
+    }
+    for i in (0..state.sequences.len()).rev() {
+        state.close_sequence(i);
+    }
+    for i in (0..state.volumes.names().len()).rev() {
+        crate::volume::close(state, scene, i);
+    }
+    for i in (0..state.wavefunctions.len()).rev() {
+        crate::wavefunction::close(state, i);
+    }
+    for i in (0..state.density_maps.items.len()).rev() {
+        state.close_density(i);
+    }
+
+    state.mol_specific_params.clear();
+    state
+        .volatile
+        .md_local
+        .clear_snaps(&mut scene.entities, redraw);
+    state.volatile.md_local = Default::default();
+
+    // Don't reopen it at startup.
+    if let Some(project) = state.project.take() {
+        for history in &mut state.to_save.open_history {
+            if history.type_ == OpenType::Project && history.path == project.path {
+                history.last_session = false;
+            }
+        }
+        state.to_save.save_flag = true;
+    }
+
+    updates.entities = EntityUpdate::All;
+    updates.meshes = true;
 
     Ok(())
 }

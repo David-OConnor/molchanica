@@ -1503,6 +1503,7 @@ mod tests {
             atom_1_sn: 2,
             atom_0: 0,
             atom_1: 1,
+            non_integer_bond_order: None,
             is_backbone: false,
         }];
 

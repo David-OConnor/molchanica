@@ -706,6 +706,7 @@ fn bond_edit_tools(
     if let Some(bt) = new_bond_type {
         for b in bond_sel_is {
             bonds[*b].bond_type = bt;
+            bonds[*b].non_integer_bond_order = None;
         }
 
         *redraw = true;
@@ -1048,6 +1049,7 @@ fn edit_tools(
                     atom_1_sn,
                     atom_0: selected_idxs[0],
                     atom_1: selected_idxs[1],
+                    non_integer_bond_order: None,
                     is_backbone: false,
                 });
 

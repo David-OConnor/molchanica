@@ -21,10 +21,12 @@ use bio_files::orca::{
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::MolType;
 use na_seq::Element;
+use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::external_tools::{
-    RunControl, Tool, find_executable, process::run_tool_with_io, process_executables_dir,
+    RunControl, Tool, find_executable, paths::find_on_path, process::run_tool_with_io,
+    process_executables_dir,
     run_tool_logged, shared_adapter::AdapterResult,
 };
 
@@ -205,9 +207,9 @@ macro_rules! keyword_enum {
 keyword_enum! {
     /// The calculation ORCA runs.
     OrcaTask {
+        #[default]
         SinglePoint => ("Single-point energy", "", "Energy and properties at this geometry."),
         Gradient => ("Energy and gradient", "EnGrad", "Energy and nuclear gradient at this geometry."),
-        #[default]
         Optimize => ("Optimize geometry", "", "Minimize the energy with respect to atom positions."),
         OptFreq => ("Optimize, then frequencies", "", "Optimize, then compute vibrational frequencies to confirm a minimum, and thermochemistry."),
         TransitionState => ("Transition state search", "OptTS", "Optimize to a first-order saddle point, starting from an exact Hessian, then compute frequencies. Start from a guess near the TS."),
@@ -450,6 +452,7 @@ pub struct OrcaParams {
     pub opt_max_iter: u32,
     pub freq: FreqKind,
     pub charge_scheme: ChargeScheme,
+    pub mayer_bond_orders: bool,
     pub tddft_roots: u32,
     pub tddft_triplets: bool,
     pub md_timestep_fs: f32,
@@ -494,6 +497,7 @@ impl Default for OrcaParams {
             opt_max_iter: 0,
             freq: FreqKind::default(),
             charge_scheme: ChargeScheme::default(),
+            mayer_bond_orders: false,
             tddft_roots: 10,
             tddft_triplets: false,
             md_timestep_fs: 0.5,
@@ -630,6 +634,11 @@ impl OrcaParams {
         method_has_basis(self.method())
     }
 
+    pub fn supports_mayer_bond_orders(&self) -> bool {
+        !is_xtb(self.method())
+            && !matches!(self.task, OrcaTask::ConformerSearch | OrcaTask::Dynamics)
+    }
+
     pub fn plot_error(&self) -> Option<&'static str> {
         if !self.plots.selected() {
             return None;
@@ -714,6 +723,10 @@ impl OrcaParams {
         }
         if self.maxcore_mb > 0 {
             blocks.push(format!("%maxcore {}", self.maxcore_mb));
+        }
+        if self.mayer_bond_orders && self.supports_mayer_bond_orders() {
+            blocks.push("%output\n  Print[P_Mayer] 1\nend".into());
+            blocks.push("%method\n  Mayer_BondOrderThresh 0.0\nend".into());
         }
 
         let optimizes = matches!(
@@ -931,10 +944,11 @@ pub struct MolTarget {
     /// Confirms the molecule at `index` is still the one the run was for.
     pub ident: String,
     pub atom_count: usize,
+    pub atom_ids: Vec<(u32, u8)>,
 }
 
 impl MolTarget {
-    fn to_json(&self) -> Value {
+    pub fn to_json(&self) -> Value {
         let mol_type = match self.mol_type {
             MolType::Peptide => "peptide",
             MolType::Ligand => "ligand",
@@ -949,6 +963,7 @@ impl MolTarget {
             "index": self.index,
             "ident": self.ident,
             "atom_count": self.atom_count,
+            "atom_ids": self.atom_ids,
         })
     }
 
@@ -967,6 +982,7 @@ impl MolTarget {
             index: value["index"].as_u64()? as usize,
             ident: value["ident"].as_str()?.to_owned(),
             atom_count: value["atom_count"].as_u64()? as usize,
+            atom_ids: serde_json::from_value(value["atom_ids"].clone()).unwrap_or_default(),
         })
     }
 }
@@ -1039,10 +1055,76 @@ fn create_results_dir() -> io::Result<PathBuf> {
     Ok(directory)
 }
 
+/// Cores requested by `%pal nprocs N` or a `PALn` keyword.
+fn requested_procs(input: &str) -> u32 {
+    static PAL_BLOCK: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?is)%pal\b.*?\bnprocs\s+(\d+)").unwrap());
+    static PAL_KEYWORD: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?im)^\s*!.*?\bPAL(\d+)\b").unwrap());
+
+    [&*PAL_BLOCK, &*PAL_KEYWORD]
+        .into_iter()
+        .flat_map(|re| re.captures_iter(input))
+        .filter_map(|caps| caps[1].parse().ok())
+        .max()
+        .unwrap_or(1)
+}
+
+/// An ORCA helper program beside the `orca` executable, following a symlink if needed.
+fn orca_program(orca: &Path, stem: &str) -> PathBuf {
+    let name = if cfg!(windows) {
+        format!("{stem}.exe")
+    } else {
+        stem.to_owned()
+    };
+
+    let program = orca.with_file_name(&name);
+    if !program.is_file()
+        && let Ok(real) = orca.canonicalize()
+    {
+        return real.with_file_name(&name);
+    }
+
+    program
+}
+
+/// Parallel ORCA launches `*_mpi` programs through MPI. Without them, ORCA fails at startup with
+/// an obscure error.
+fn check_mpi(orca: &Path, input: &str) -> io::Result<()> {
+    if requested_procs(input) <= 1 {
+        return Ok(());
+    }
+
+    let startup = orca_program(orca, "orca_startup_mpi");
+    if !startup.is_file() {
+        return Err(io::Error::other(format!(
+            "This ORCA build can't run in parallel: {} is missing. Install ORCA's MPI build, or \
+             set CPU cores to 1.",
+            startup.display()
+        )));
+    }
+
+    let (program, install) = if cfg!(windows) {
+        ("mpiexec", "Install Microsoft MPI (`winget install Microsoft.msmpi`)")
+    } else {
+        ("mpirun", "Install Open MPI")
+    };
+    if find_on_path(program).is_some() {
+        return Ok(());
+    }
+
+    Err(io::Error::other(format!(
+        "ORCA needs MPI to use more than one core, but `{program}` isn't on PATH. \
+         {install} and restart Molchanica, or set CPU cores to 1."
+    )))
+}
+
 /// Run ORCA to completion, keeping its files. Blocking; call it from a worker thread.
 pub fn run(job: OrcaJob, control: &RunControl) -> io::Result<AdapterResult> {
     // ORCA needs its full path to run in parallel.
     let executable = find_executable(Tool::Orca)?;
+    check_mpi(&executable, &job.input)?;
+
     let directory = create_results_dir()?;
     let input = directory.join(format!("{BASE}.inp"));
     let output = directory.join(format!("{BASE}.out"));
@@ -1084,18 +1166,7 @@ pub fn run(job: OrcaJob, control: &RunControl) -> io::Result<AdapterResult> {
         && directory.join(format!("{BASE}.gbw")).is_file()
     {
         control.set_note("Exporting orbital coefficients");
-        let name = if cfg!(windows) {
-            "orca_2mkl.exe"
-        } else {
-            "orca_2mkl"
-        };
-        let mut converter = executable.with_file_name(name);
-        if !converter.is_file()
-            && let Ok(real) = executable.canonicalize()
-        {
-            converter = real.with_file_name(name);
-        }
-        let mut command = Command::new(converter);
+        let mut command = Command::new(orca_program(&executable, "orca_2mkl"));
         command.args([BASE, "-molden"]).current_dir(&directory);
         let export = run_tool_logged(
             &mut command,
@@ -1125,11 +1196,6 @@ pub fn run(job: OrcaJob, control: &RunControl) -> io::Result<AdapterResult> {
         }
     }
 
-    let mut files = Vec::new();
-    collect_files(&directory, &mut files)?;
-    files.retain(|path| path.file_name().is_some_and(|name| name != "result.json"));
-    files.sort();
-
     let geometry = job
         .geometry_file
         .map(|name| directory.join(name))
@@ -1140,6 +1206,15 @@ pub fn run(job: OrcaJob, control: &RunControl) -> io::Result<AdapterResult> {
                 .find(|path| path.is_file())
         })
         .filter(|path| path.is_file());
+    let geometry = match (geometry, details.get("mayer_bond_orders")) {
+        (None, Some(_)) => write_output_geometry(&text, &directory)?,
+        (geometry, _) => geometry,
+    };
+
+    let mut files = Vec::new();
+    collect_files(&directory, &mut files)?;
+    files.retain(|path| path.file_name().is_some_and(|name| name != "result.json"));
+    files.sort();
 
     details["tool_slug"] = json!("orca");
     details["input_mode"] = json!(job.mode);
@@ -1185,17 +1260,7 @@ fn export_esp_cube(
         return Err(io::Error::other("Requires ORCA 6.1 or newer."));
     }
 
-    let plot_name = if cfg!(windows) {
-        "orca_plot.exe"
-    } else {
-        "orca_plot"
-    };
-    let mut plot = orca.with_file_name(plot_name);
-    if !plot.is_file()
-        && let Ok(resolved) = orca.canonicalize()
-    {
-        plot = resolved.with_file_name(plot_name);
-    }
+    let plot = orca_program(&orca, "orca_plot");
     if !plot.is_file() {
         return Err(io::Error::other(
             "Could not find orca_plot next to the ORCA executable.",
@@ -1306,12 +1371,72 @@ pub fn parse_output(text: &str) -> Value {
     if !charges.is_empty() {
         details["charges"] = Value::Object(charges);
     }
+    let orders = mayer_bond_orders(text);
+    if !orders.is_empty() {
+        details["mayer_bond_orders"] = json!(orders);
+    }
 
     if let Some(modes) = frequencies(text) {
         details["vibrational_modes"] = Value::Array(modes);
     }
 
     details
+}
+
+fn mayer_bond_orders(text: &str) -> Vec<(usize, usize, f32)> {
+    static ENTRY: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"B\(\s*(\d+)\s*-\s*[A-Za-z]+\s*,\s*(\d+)\s*-\s*[A-Za-z]+\s*\)\s*:\s*(\S+)")
+            .unwrap()
+    });
+    let Some(lines) = last_section(text, "Mayer bond orders larger than") else {
+        return Vec::new();
+    };
+
+    let mut orders = Vec::new();
+    for line in lines
+        .map(str::trim)
+        .skip_while(|line| line.is_empty())
+        .take_while(|line| line.starts_with("B("))
+    {
+        orders.extend(ENTRY.captures_iter(line).filter_map(|row| {
+            let a = row[1].parse().ok()?;
+            let b = row[2].parse().ok()?;
+            let value = row[3].parse::<f32>().ok()?;
+
+            (a != b && value.is_finite()).then_some((a, b, value))
+        }));
+    }
+
+    orders
+}
+
+fn write_output_geometry(text: &str, directory: &Path) -> io::Result<Option<PathBuf>> {
+    let Some(lines) = last_section(text, "CARTESIAN COORDINATES (ANGSTROEM)") else {
+        return Ok(None);
+    };
+    let rows: Vec<_> = lines
+        .map(str::trim)
+        .skip_while(|line| line.is_empty() || line.chars().all(|c| c == '-'))
+        .take_while(|line| {
+            let mut fields = line.split_whitespace();
+            fields
+                .next()
+                .is_some_and(|name| Element::from_letter(name).is_ok())
+                && fields.clone().count() == 3
+                && fields.all(|value| value.parse::<f64>().is_ok_and(f64::is_finite))
+        })
+        .collect();
+    if rows.is_empty() {
+        return Ok(None);
+    }
+
+    let path = directory.join("geometry.xyz");
+    fs::write(
+        &path,
+        format!("{}\nORCA geometry\n{}\n", rows.len(), rows.join("\n")),
+    )?;
+
+    Ok(Some(path))
 }
 
 /// The first number on the last line containing `marker`, after the marker.

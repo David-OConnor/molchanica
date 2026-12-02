@@ -314,7 +314,7 @@ fn force_field_cfg(state: &mut State, ui: &mut Ui) {
     ui.label("Force field:");
     let external_topology = using_gromacs_files(state);
     ui.add_enabled_ui(!external_topology, |ui| {
-        crate::force_fields::selector(state, ui, "md_force_field", external_topology);
+        crate::force_fields::selector(state, ui, "md_force_field", external_topology, true);
     })
     .response
     .on_disabled_hover_text("GROMACS uses the force field in the loaded TOP.");

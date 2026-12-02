@@ -351,7 +351,7 @@ fn venv_bin(root: &Path) -> PathBuf {
     }
 }
 
-fn find_on_path(name: &str) -> Option<PathBuf> {
+pub fn find_on_path(name: &str) -> Option<PathBuf> {
     env::var_os("PATH")
         .and_then(|path| env::split_paths(&path).find_map(|dir| executable_in(&dir, name)))
 }

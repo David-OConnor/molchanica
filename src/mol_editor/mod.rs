@@ -46,6 +46,7 @@ use crate::{
         EntityClass, LABEL_COLOR_ATOM, MESH_BALL_STICK_SPHERE, MESH_SPACEFILL_SPHERE, MoleculeView,
         atoms_bonds::{
             ATOM_SHININESS, BALL_STICK_RADIUS, BALL_STICK_RADIUS_H, atom_color, bond_entities,
+            bond_mesh_type,
         },
         draw_mol_with_pharmacophore_visibility, draw_pocket,
     },
@@ -281,6 +282,7 @@ impl MolEditorState {
             atom_1_sn: 2,
             atom_0: 0,
             atom_1: 1,
+            non_integer_bond_order: None,
             is_backbone: false,
         }];
 
@@ -936,7 +938,7 @@ fn draw_bond(
 
     // For determining how to orient multiple-bonds. Only run for relevant bonds to save
     // computation.
-    let neighbor_posit = match bond.bond_type {
+    let neighbor_posit = match bond_mesh_type(bond) {
         BondType::Aromatic => {
             let mut hydrogen_is = Vec::with_capacity(atoms.len());
             for atom in atoms {
@@ -1024,7 +1026,7 @@ fn draw_bond(
         posit_1,
         color_0,
         color_1,
-        bond.bond_type,
+        bond,
         MolType::Ligand,
         "",
         false,

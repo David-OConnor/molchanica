@@ -1008,12 +1008,12 @@ fn force_synthetic(
     let _f_bonds = {
         let mut bond_count_t = 0.;
         for bond in bonds_t {
-            bond_count_t += bond.bond_type.order();
+            bond_count_t += bond.order();
         }
 
         let mut bond_count_q = 0.;
         for bond in bonds_q {
-            bond_count_q += bond.bond_type.order();
+            bond_count_q += bond.order();
         }
 
         let db = (bond_count_q - bond_count_t).abs();

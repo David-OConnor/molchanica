@@ -75,6 +75,15 @@ pub enum OpenType {
     Sequence,
     Cube,
     Wavefunction,
+    /// A Molchanica project (`.mcproj`).
+    Project,
+}
+
+impl OpenType {
+    /// Types whose open items a project replaces when loaded, and captures when saved.
+    pub fn replaced_by_project(self) -> bool {
+        !matches!(self, Self::Frcmod | Self::MdParams | Self::ParquetDb)
+    }
 }
 
 impl Display for OpenType {
@@ -95,6 +104,7 @@ impl Display for OpenType {
             Self::Sequence => "Seq",
             Self::Cube => "Cube map",
             Self::Wavefunction => "Orbitals",
+            Self::Project => "Project",
         };
         write!(f, "{v}")
     }

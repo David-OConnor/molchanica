@@ -436,11 +436,10 @@ impl ForceFields {
                 .filter(|a| in_md(a))
                 .any(|a| a.force_field_type.is_none() || a.partial_charge.is_none())
             {
-                error = Some(format!(
-                    "{}: Amber atom types or charges are unavailable; \
-                    reload or prepare this molecule",
-                    mol.ident
-                ));
+                error = Some(
+                    "Amber atom types or charges are unavailable; reload or prepare this molecule"
+                        .to_owned(),
+                );
             }
         } else {
             let input = MolDynamics {
@@ -557,7 +556,7 @@ impl ForceFields {
                     }
                     explicit = prepared.explicit_params;
                 }
-                Some(Err(e)) => error = Some(format!("{}: {e}", mol.ident)),
+                Some(Err(e)) => error = Some(e),
                 None => pending = true,
             }
         }
@@ -581,10 +580,6 @@ impl ForceFields {
         );
 
         true
-    }
-
-    pub fn errors(&self) -> impl Iterator<Item = &str> {
-        self.assignments.values().filter_map(|a| a.error.as_deref())
     }
 
     pub fn bond_params(
@@ -700,31 +695,8 @@ impl State {
         ) {
             return Ok(());
         }
-        let molecules = self
-            .peptides
-            .iter()
-            .enumerate()
-            .map(|(i, m)| (MolType::Peptide, i, &m.common))
-            .chain(
-                self.ligands
-                    .iter()
-                    .enumerate()
-                    .map(|(i, m)| (MolType::Ligand, i, &m.common)),
-            )
-            .chain(
-                self.lipids
-                    .iter()
-                    .enumerate()
-                    .map(|(i, m)| (MolType::Lipid, i, &m.common)),
-            )
-            .chain(
-                self.nucleic_acids
-                    .iter()
-                    .enumerate()
-                    .map(|(i, m)| (MolType::NucleicAcid, i, &m.common)),
-            );
 
-        for (kind, i, mol) in molecules {
+        for (kind, i, mol) in self.ff_mols() {
             if mol.selected_for_md.is_none() {
                 continue;
             }
@@ -741,10 +713,41 @@ impl State {
                 ));
             }
             if let Some(error) = &assignment.error {
-                return Err(error.clone());
+                return Err(format!("{}: {error}", mol.ident));
             }
         }
         Ok(())
+    }
+
+    /// Molecules that force fields are assigned to. Indices are per type, as in assignment keys.
+    fn ff_mols(&self) -> impl Iterator<Item = (MolType, usize, &MoleculeCommon)> {
+        let peptides = self.peptides.iter().map(|m| &m.common).enumerate();
+        let ligands = self.ligands.iter().map(|m| &m.common).enumerate();
+        let lipids = self.lipids.iter().map(|m| &m.common).enumerate();
+        let nas = self.nucleic_acids.iter().map(|m| &m.common).enumerate();
+
+        peptides
+            .map(|(i, m)| (MolType::Peptide, i, m))
+            .chain(ligands.map(|(i, m)| (MolType::Ligand, i, m)))
+            .chain(lipids.map(|(i, m)| (MolType::Lipid, i, m)))
+            .chain(nas.map(|(i, m)| (MolType::NucleicAcid, i, m)))
+    }
+
+    /// Failed force field assignments, as (molecule type, molecule, error).
+    pub fn ff_errors(&self, md_only: bool) -> Vec<(MolType, &MoleculeCommon, &str)> {
+        self.ff_mols()
+            .filter(|(_, _, mol)| !md_only || mol.selected_for_md.is_some())
+            .filter_map(|(kind, i, mol)| {
+                let error = self
+                    .force_fields
+                    .assignments
+                    .get(&(kind as u8, i))?
+                    .error
+                    .as_deref()?;
+
+                Some((kind, mol, error))
+            })
+            .collect()
     }
 
     pub fn selected_force_field(&self) -> &FfParamSet {
@@ -919,8 +922,9 @@ fn xtb_available(state: &State) -> bool {
 }
 
 /// Shared by the sidebar and the MD panel, so the two cannot diverge. `compact` shows only the
-/// combobox, as the rest is too wide for the sidebar.
-pub fn selector(state: &mut State, ui: &mut Ui, id: &str, compact: bool) {
+/// combobox, as the rest is too wide for the sidebar. `md_only` limits failures shown to molecules
+/// selected for MD.
+pub fn selector(state: &mut State, ui: &mut Ui, id: &str, compact: bool, md_only: bool) {
     let mut family = state.force_fields.family;
     ComboBox::from_id_salt(id)
         .selected_text(family_name(family))
@@ -964,26 +968,36 @@ pub fn selector(state: &mut State, ui: &mut Ui, id: &str, compact: bool) {
         install_btn(state, Tool::Xtb, ui);
     }
 
-    let errors: Vec<_> = state.force_fields.errors().collect();
+    let errors: Vec<_> = state
+        .ff_errors(md_only)
+        .into_iter()
+        .map(|(kind, mol, error)| (format!("{kind}: {}", mol.ident), error.to_owned()))
+        .collect();
     let has_errors = !errors.is_empty();
-    if !errors.is_empty() {
+    if has_errors {
+        let scope = if md_only {
+            "molecules selected for MD"
+        } else {
+            "open molecules"
+        };
+        let names: Vec<_> = errors.iter().map(|(name, _)| name.as_str()).collect();
+
         ui.menu_button(
             RichText::new(format!("{} unparameterized", errors.len())).color(Color32::YELLOW),
             |ui| {
                 ui.set_max_width(440.);
-                ui.strong("Force field assignment failed");
-                ui.label("This counts all open molecules, including those not selected for MD.");
-                for error in &errors {
+                ui.strong(format!("Force field assignment failed for {scope}:"));
+                for (name, error) in &errors {
                     ui.separator();
-                    ui.add(egui::Label::new(*error).wrap().selectable(true));
+                    ui.label(RichText::new(name).strong().color(Color32::YELLOW));
+                    ui.add(egui::Label::new(error).wrap().selectable(true));
                 }
             },
         )
         .response
         .on_hover_text(format!(
-            "Click for parameterization errors. Both force field selectors show \
-             the same count across all open molecules.\n\n{}",
-            errors.join("\n\n")
+            "Unparameterized {scope}: {}. Click for errors.",
+            names.join(", ")
         ));
         if state.force_fields.family == ForceFieldFamily::Opls
             && ui.small_button("Retry").on_hover_text(

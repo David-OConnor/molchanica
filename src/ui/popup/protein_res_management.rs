@@ -217,11 +217,12 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
                     ui.label(format!("chain {}", res_chain_id(mol, res)));
                     ui.label(format!("{} atoms", res.atoms.len()));
 
-                    let het_text = if hetero { "Hetero" } else { "Non-Het" };
+                    // What clicking sets, as with Hide/Unhide.
+                    let het_text = if hetero { "Non-Het" } else { "Hetero" };
                     if ui
                         .add(Button::new(het_text).min_size(vec2(HET_BTN_WIDTH, 0.)))
                         .on_hover_text(
-                            "Toggle whether this residue's atoms are hetero (HETATM in the mmCIF). \
+                            "Set whether this residue's atoms are hetero (HETATM in the mmCIF). \
                             MD and protein force field typing skip hetero atoms.",
                         )
                         .clicked()

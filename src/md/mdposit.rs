@@ -534,6 +534,7 @@ fn read_download(path: &Path) -> io::Result<(Trajectory, ViewerMolSet)> {
             atom_1_sn: b.atom_1_sn,
             atom_0: index[&b.atom_0_sn],
             atom_1: index[&b.atom_1_sn],
+            non_integer_bond_order: None,
             is_backbone: false,
         })
         .collect();

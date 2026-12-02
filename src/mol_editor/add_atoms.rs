@@ -73,6 +73,7 @@ pub fn add_from_template(
             atom_1_sn: mol.atoms[start_i].serial_number,
             atom_0: r_aligner_is[0],
             atom_1: start_i,
+            non_integer_bond_order: None,
             is_backbone: false,
         });
     }
@@ -88,6 +89,7 @@ pub fn add_from_template(
                 || (bond.atom_0 == anchor_is[1] && bond.atom_1 == anchor_is[0])
             {
                 bond.bond_type = BondType::Aromatic;
+                bond.non_integer_bond_order = None;
             }
         }
     }
