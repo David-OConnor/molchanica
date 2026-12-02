@@ -116,7 +116,7 @@ impl Default for MdEditor {
 }
 
 /// Bounded spring force, in kcal/mol/Å.
-fn pull_force(displacement: Vec3F32, strength: f32) -> Vec3F32 {
+pub(crate) fn pull_force(displacement: Vec3F32, strength: f32) -> Vec3F32 {
     let force = displacement * strength;
     let magnitude = force.magnitude();
     if !magnitude.is_finite() {
