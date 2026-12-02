@@ -27,8 +27,8 @@ use lin_alg::{
 };
 use mol_defs::{
     molecules::{
-        Atom, Bond, Chain, MolGenericRefMut, MolType, MoleculeGeneric, Residue, aa_color,
-        common::MoleculeCommon, peptide::MoleculePeptide, small::MoleculeSmall,
+        Atom, Bond, Chain, MolType, MoleculeGeneric, Residue, aa_color,
+        common::MoleculeCommon, small::MoleculeSmall,
     },
     sfc_mesh::{SOLVENT_RAD, make_sas_mesh},
 };
@@ -1052,50 +1052,6 @@ pub fn make_egui_color(color: Color) -> Color32 {
         (color.1 * 255.) as u8,
         (color.2 * 255.) as u8,
     )
-}
-
-/// Align the ligand to a residue on a molecule. This is generally a hetero copy of the ligand,
-/// as part of the protein's coordinate file. Attempt to match atoms exactly; this requires the ligand's
-/// atom labels to match that in the residue.. If not,
-/// use a flexible conformation, or match partly.
-///
-/// Return a center suitable for docking.
-pub fn move_mol_to_res(
-    mol: &mut MolGenericRefMut,
-    peptide: &MoleculePeptide,
-    res: &Residue,
-) -> Vec3 {
-    // todo: Pick center-of-mass atom, or better yet, match it to the anchor atom.
-    let posit = peptide.common.atom_posits[res.atoms[0]];
-
-    // todo: YOu need to add hydrogens to hetero atoms.
-
-    for lig_i in 0..mol.common().atoms.len() {
-        let lig_type_in_res = { &mol.common().atoms[lig_i].type_in_res };
-        if lig_type_in_res.is_none() {
-            continue;
-        }
-        let mut found = false;
-
-        for i in &res.atoms {
-            let atom_res = &peptide.common.atoms[*i];
-            if atom_res.type_in_res.is_none() {
-                continue;
-            }
-
-            if atom_res.type_in_res == *lig_type_in_res {
-                mol.common_mut().atom_posits[lig_i] = peptide.common.atom_posits[*i];
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            // todo: If it's just a few, automatically position based on geometry to the positioned atoms.
-            eprintln!("Unable to position a ligand atom based on the residue.");
-        }
-    }
-
-    posit
 }
 
 /// A helper used, for example, for orienting double bonds. Finds an arbitrary neighbor to the bond.

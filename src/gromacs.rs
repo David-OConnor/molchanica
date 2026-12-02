@@ -383,6 +383,13 @@ pub fn build_molecule_inputs(
                 .get(&mol.ident)
                 .map_or(&[][..], Vec::as_slice);
             let (atoms, pep_set) = filter_peptide_atoms(mol, residues, mols_in, near_lig_thresh);
+            if atoms.is_empty() {
+                return Err(format!(
+                    "{} has no protein atoms after MD filtering",
+                    mol.ident
+                ));
+            }
+
             let bonds = create_bonds(&atoms);
             (
                 MolDynamics {
@@ -430,9 +437,36 @@ pub fn build_molecule_inputs(
             )
         };
 
-        let dyn_mol = param_set
-            .parameterize(&dyn_mol)
-            .map_err(|e| e.to_string())?;
+        let dyn_mol = param_set.parameterize(&dyn_mol).map_err(|e| {
+            let nucleotide_class = match ff_mol_type {
+                FfMolType::Dna => "DNA",
+                FfMolType::Rna => "RNA",
+                _ => return format!("{} ({ff_mol_type:?}): {e}", mol.ident),
+            };
+
+            let message = format!("{} ({nucleotide_class}): {e}", mol.ident);
+            if let Some(amber) = param_set.amber()
+                && let Some(nucleotide) = amber.parameters(*ff_mol_type)
+                && let Some(gaff) = amber.parameters(FfMolType::SmallOrganic)
+                && dyn_mol.atoms.iter().any(|atom| {
+                    atom.force_field_type.as_ref().is_some_and(|name| {
+                        gaff.mass.contains_key(name)
+                            && !nucleotide.mass.contains_key(name)
+                            && !dyn_mol
+                                .mol_specific_params
+                                .as_ref()
+                                .is_some_and(|params| params.mass.contains_key(name))
+                    })
+                })
+            {
+                return format!(
+                    "{message}. This molecule has GAFF2 types. For a ligand, right-click its type indicator and choose Convert to Small Molecule."
+                );
+            }
+
+            message
+        })?;
+
         let first_name = copy_mol_name(&name, 0, count);
         resolved_mols.push((first_name.clone(), dyn_mol.clone(), 1));
         result.push(molecule_input_from_dyn(first_name, &dyn_mol));

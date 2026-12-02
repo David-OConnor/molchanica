@@ -1,6 +1,7 @@
 //! The quantum chemistry window. Psi4 and PySCF run through the shared tool runner; ORCA through its own
 //! form ([`orca`]) and the same runner's progress, history, and results browser.
 
+pub(super) mod bond_orders;
 pub(super) mod orca;
 
 use std::{
@@ -12,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bio_files::orca::basis_sets::BasisSet;
+use bio_files::{orca::basis_sets::BasisSet, xyz::Xyz};
 use egui::{
     CollapsingHeader, Color32, ComboBox, Grid, Id, RichText, TextBuffer, TextEdit, TextFormat,
     TextStyle, Ui, text::LayoutJob,
@@ -20,7 +21,7 @@ use egui::{
 use egui_file_dialog::{FileDialogConfig, Filter};
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
-use mol_defs::molecules::{MolType, common::MoleculeCommon};
+use mol_defs::molecules::{MolType, MoleculeGeneric, common::MoleculeCommon, small::MoleculeSmall};
 use na_seq::Element;
 use serde_json::Value;
 
@@ -69,6 +70,11 @@ pub(super) enum QcRequest {
     OrcaText,
     OrcaRun,
     Apply(QcApply),
+    ApplyBondOrders {
+        destination: bond_orders::Destination,
+        scheme: &'static str,
+        source: bond_orders::Source,
+    },
 }
 
 /// A result to apply to the molecule a run was made from.
@@ -145,7 +151,7 @@ pub(super) fn window(
     tool_window(state, ToolWindowKind::QuantumChemistry, scene, updates, ui);
 
     if let Some(request) = state.ui.tool_windows.quantum_chem().take_request() {
-        handle_request(state, request, redraw, ui);
+        handle_request(state, request, redraw, scene, updates, ui);
     }
 }
 
@@ -266,6 +272,7 @@ fn geometry(state: &State, from: GeometryFrom) -> Result<Geometry, &'static str>
             index: *index,
             ident: mol.ident.clone(),
             atom_count: mol.atoms.len(),
+            atom_ids: atom_ids(mol).collect(),
         }),
         _ => None,
     };
@@ -358,7 +365,14 @@ fn run_quick_density(
     shared_adapter::run(tool, payload, control)
 }
 
-fn handle_request(state: &mut State, request: QcRequest, redraw: &mut RedrawFlags, ui: &Ui) {
+fn handle_request(
+    state: &mut State,
+    request: QcRequest,
+    redraw: &mut RedrawFlags,
+    scene: &mut Scene,
+    updates: &mut EngineUpdates,
+    ui: &Ui,
+) {
     match request {
         QcRequest::FormGeometry(from) | QcRequest::OrcaGeometry(from) => {
             let geometry = geometry(state, from);
@@ -374,7 +388,7 @@ fn handle_request(state: &mut State, request: QcRequest, redraw: &mut RedrawFlag
 
             let rows = xyz_rows(&geometry.atoms);
             if matches!(request, QcRequest::FormGeometry(_)) {
-                window.set_form_geometry(rows, &geometry.name);
+                window.set_form_geometry(rows, &geometry.name, geometry.target);
             } else {
                 window
                     .orca
@@ -400,7 +414,7 @@ fn handle_request(state: &mut State, request: QcRequest, redraw: &mut RedrawFlag
                 orca::InputMode::Parameters => Ok(OrcaJob::from_params(
                     &form.params,
                     form.title(),
-                    form.target().cloned(),
+                    form.target(),
                 )),
                 orca::InputMode::Text => Ok(OrcaJob::from_text(form.text.clone(), "text")),
                 orca::InputMode::Upload => fs::read_to_string(form.input_file.trim())
@@ -420,6 +434,17 @@ fn handle_request(state: &mut State, request: QcRequest, redraw: &mut RedrawFlag
                 Err(error) => window.set_error(error),
             }
         }
+        QcRequest::ApplyBondOrders {
+            destination,
+            scheme,
+            source,
+        } => match assign_bond_orders(state, destination, source, redraw, scene, updates) {
+            Ok((name, count)) => handle_success(
+                &mut state.ui,
+                format!("Assigned {scheme} orders to {count} bonds in {name}"),
+            ),
+            Err(error) => handle_err(&mut state.ui, error.to_string()),
+        },
         QcRequest::Apply(apply) => apply_result(state, apply, redraw),
     }
 }
@@ -496,6 +521,49 @@ fn apply_result(state: &mut State, apply: QcApply, redraw: &mut RedrawFlags) {
 
     redraw.set(target.mol_type);
     handle_success(&mut state.ui, msg);
+}
+
+fn atom_ids(mol: &MoleculeCommon) -> impl Iterator<Item = (u32, u8)> + '_ {
+    mol.atoms
+        .iter()
+        .map(|atom| (atom.serial_number, atom.element.atomic_number()))
+}
+
+fn assign_bond_orders(
+    state: &mut State,
+    destination: bond_orders::Destination,
+    source: bond_orders::Source,
+    redraw: &mut RedrawFlags,
+    scene: &mut Scene,
+    updates: &mut EngineUpdates,
+) -> io::Result<(String, usize)> {
+    match destination {
+        bond_orders::Destination::Molecule(target) => {
+            let mut mol = state
+                .get_mol_mut(target.mol_type, target.index)
+                .filter(|mol| mol.common().ident == target.ident)
+                .ok_or_else(|| io::Error::other(format!("{} is no longer open", target.ident)))?;
+            if !atom_ids(mol.common()).eq(target.atom_ids) {
+                return Err(io::Error::other(format!(
+                    "The atom list in {} has changed",
+                    target.ident
+                )));
+            }
+
+            let count = source.assign(mol.common_mut())?;
+            redraw.set(target.mol_type);
+
+            Ok((target.ident, count))
+        }
+        bond_orders::Destination::Geometry(path) => {
+            let mut mol = MoleculeSmall::from_xyz(Xyz::load(&path)?, &path)?;
+            let count = source.assign(&mut mol.common)?;
+            let name = mol.common.ident.clone();
+            state.load_mol_to_state(MoleculeGeneric::Small(mol), scene, updates, Some(&path));
+
+            Ok((name, count))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1000,6 +1068,14 @@ pub(super) fn output_name(path: &Path) -> Option<&'static str> {
         ("pyscf", "gradient.csv") => Some("Nuclear gradient (CSV)"),
         ("summary" | "pyscf", "summary.json") => Some("Calculation summary (JSON)"),
         ("summary", "frequencies.csv") => Some("Vibrational modes (CSV)"),
+        ("summary", "mayer-bond-orders.csv") => Some("Mayer bond-order matrix (CSV)"),
+        ("summary", "mayer-bond-orders.xyz") => Some("Mayer calculation geometry (XYZ)"),
+        ("summary", "wiberg-lowdin-bond-orders.csv") => {
+            Some("Wiberg–Löwdin bond-index matrix (CSV)")
+        }
+        ("summary", "wiberg-lowdin-bond-orders.xyz") => {
+            Some("Wiberg–Löwdin calculation geometry (XYZ)")
+        }
         ("psi4", "output.dat") | (_, "psi4.out") => Some("Psi4 output"),
         _ => None,
     }

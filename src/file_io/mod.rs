@@ -74,6 +74,14 @@ pub(crate) mod managed_mols;
 pub mod sequence;
 
 fn complete_small_molecule_hydrogens(mol: &mut MoleculeCommon) {
+    if mol
+        .bonds
+        .iter()
+        .any(|bond| bond.bond_type == bio_files::BondType::NonInteger)
+    {
+        return;
+    }
+
     // Some 2D Molfiles include only stereochemical hydrogens. GAFF2 needs the rest.
     let has_hydrogens = mol.atoms.iter().any(|a| a.element == Element::Hydrogen);
     // A valence deficit on an unmarked heteroatom can indicate charge.
@@ -171,6 +179,7 @@ pub(crate) enum SessionRestorePayload {
     MdParams,
     /// Every sequence in one file.
     Sequences(Vec<Sequence>),
+    Project(Box<crate::project::Loaded>),
 }
 
 pub(crate) struct SessionRestoreItem {
@@ -427,6 +436,7 @@ pub(crate) fn parse_session_history(
         OpenType::Sequence => {
             SessionRestorePayload::Sequences(sequence::load_sequences(path)?.records)
         }
+        OpenType::Project => SessionRestorePayload::Project(Box::new(crate::project::read(path)?)),
     };
 
     Ok(SessionRestoreItem { history, payload })

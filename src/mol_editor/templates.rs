@@ -150,6 +150,7 @@ fn carbonyl_group(
         atom_1_sn: atoms[1].serial_number,
         atom_0: start_i,
         atom_1: start_i + 1,
+        non_integer_bond_order: None,
         is_backbone: false,
     });
 
@@ -159,6 +160,7 @@ fn carbonyl_group(
         atom_1_sn: atoms[2].serial_number,
         atom_0: start_i,
         atom_1: start_i + 2,
+        non_integer_bond_order: None,
         is_backbone: false,
     });
 
@@ -214,6 +216,7 @@ fn amide_group(
         atom_1_sn: atoms[1].serial_number,
         atom_0: start_i,
         atom_1: start_i + 1,
+        non_integer_bond_order: None,
         is_backbone: false,
     });
 
@@ -505,6 +508,7 @@ fn ring(
             atom_1_sn: vertex_sn(k_next),
             atom_0: vertex_global_i(k),
             atom_1: vertex_global_i(k_next),
+            non_integer_bond_order: None,
             is_backbone: false,
         });
     }

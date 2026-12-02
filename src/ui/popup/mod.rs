@@ -5,6 +5,7 @@ pub mod external_tools;
 pub mod ff_params;
 mod flex_lists;
 pub mod mol_db;
+pub(crate) mod move_to;
 pub mod pharmacophore;
 pub mod protein_comparison;
 pub mod protein_design;
@@ -108,6 +109,7 @@ pub(in crate::ui) fn load_popups(
     updates: &mut EngineUpdates,
 ) {
     external_tools::process_finished_jobs(state);
+    move_to::show(state, scene, ui, redraw, updates);
 
     if state.ui.popup.parquet_db
         || state.ui.popup.pharmacophore_screening

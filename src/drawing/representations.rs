@@ -18,7 +18,7 @@ use crate::{
     drawing::{
         ATOM_SHININESS, BALL_STICK_RADIUS, COLOR_SELECTED, EntityClass, MESH_BALL_STICK_SPHERE,
         MESH_SPACEFILL_SPHERE, MoleculeView,
-        atoms_bonds::{bond_entities, bond_extent_radius},
+        atoms_bonds::{bond_entities, bond_extent_radius, bond_mesh_type},
         ribbon_mesh::build_ribbon_mesh,
     },
     render::MESH_POCKET_START,
@@ -165,7 +165,8 @@ pub fn pick(state: &State, ray: &PickRay) -> Option<(Selection, PickScore, (MolT
                     }
                     let to_h = common.atoms[bond.atom_0].element == Element::Hydrogen
                         || common.atoms[bond.atom_1].element == Element::Hydrogen;
-                    let radius = bond_extent_radius(bond.bond_type, selected.mol_type, to_h) * size;
+                    let radius =
+                        bond_extent_radius(bond_mesh_type(bond), selected.mol_type, to_h) * size;
                     consider(
                         ray.capsule(position(bond.atom_0), position(bond.atom_1), radius),
                         Selection::from_bond(selected.mol_type, selected.mol_i, i),
@@ -417,6 +418,9 @@ fn fingerprint(state: &State) -> u64 {
             bond.atom_0.hash(&mut hash);
             bond.atom_1.hash(&mut hash);
             (bond.bond_type as u8).hash(&mut hash);
+            bond.non_integer_bond_order
+                .map(f32::to_bits)
+                .hash(&mut hash);
         }
         match &mol {
             MolGenericRef::Peptide(p) => {
@@ -731,7 +735,7 @@ fn draw_layer(
                 position(b),
                 color(a),
                 color(b),
-                bond.bond_type,
+                bond,
                 selected.mol_type,
                 &common.ident,
                 false,
@@ -743,6 +747,10 @@ fn draw_layer(
             );
             for entity in &mut bonds {
                 style_entity(entity, layer);
+                if entity.overlay_text.is_some() {
+                    entity.opacity = 0.;
+                    continue;
+                }
                 if let Some(scale) = &mut entity.scale_partial {
                     scale.x *= layer.size;
                     scale.z *= layer.size;

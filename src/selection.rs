@@ -179,7 +179,7 @@ fn pep_bond_radius(ui: &StateUi, bond: &Bond, atom_0: &Atom, atom_1: &Atom) -> O
 
     pick::bond_radius(
         view,
-        bond.bond_type,
+        crate::drawing::atoms_bonds::bond_mesh_type(bond),
         bond.is_backbone,
         MolType::Peptide,
         atom_0.element == Hydrogen || atom_1.element == Hydrogen,
@@ -593,7 +593,13 @@ fn small_mol_radii(
     let atom = move |a: &Atom| pick::atom_radius(view, a);
     let bond = move |b: &Bond, a0: &Atom, a1: &Atom| {
         let to_h = a0.element == Hydrogen || a1.element == Hydrogen;
-        pick::bond_radius(view, b.bond_type, b.is_backbone, mol_type, to_h)
+        pick::bond_radius(
+            view,
+            crate::drawing::atoms_bonds::bond_mesh_type(b),
+            b.is_backbone,
+            mol_type,
+            to_h,
+        )
     };
 
     (atom, bond)
@@ -945,6 +951,24 @@ pub(crate) fn handle_selection_attempt(
     } else {
         (sel_atoms, dist_atoms, atom_mol)
     };
+
+    // Volumes yield to molecules hit directly: their surfaces are translucent, and their atoms
+    // often overlap the molecule they were computed from.
+    let mol_score = if dist_atoms < dist_bonds {
+        dist_atoms
+    } else {
+        dist_bonds
+    };
+
+    if mol_score.miss_px > 0.
+        && let Some((volume_i, score)) = state.volumes.pick(&ray)
+        && score < mol_score
+    {
+        crate::volume::select(state, scene, volume_i);
+        redraw.set_all();
+
+        return;
+    }
 
     // Change the active molecule to the one that owns the winning atom or bond.
     let winner_mol = if dist_atoms < dist_bonds {

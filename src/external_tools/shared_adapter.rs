@@ -226,6 +226,18 @@ pub fn run_prepared(
 }
 
 impl AdapterResult {
+    pub fn record_molecule(&mut self, target: Value) -> io::Result<()> {
+        self.details["molecule"] = target.clone();
+        let path = self.directory.join("result.json");
+        let mut envelope: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        envelope["result"]["molecule"] = target;
+        let temporary = self.directory.join("result.json.tmp");
+        fs::write(&temporary, serde_json::to_vec_pretty(&envelope)?)?;
+        fs::rename(&temporary, path)?;
+
+        Ok(())
+    }
+
     pub fn load(directory: PathBuf) -> io::Result<Self> {
         let envelope: Value = serde_json::from_slice(&fs::read(directory.join("result.json"))?)?;
         let details = envelope

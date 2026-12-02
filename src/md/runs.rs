@@ -701,6 +701,7 @@ fn apply_topology_bonds(set: &mut ViewerMolSet, top: &GromacsTopology) {
                     atom_0_sn: mol.atoms.get(a)?.serial_number,
                     atom_1_sn: mol.atoms.get(b)?.serial_number,
                     bond_type: bio_files::BondType::Single,
+                    non_integer_bond_order: None,
                     is_backbone: false,
                 })
             })

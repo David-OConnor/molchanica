@@ -1077,6 +1077,7 @@ pub fn ui_handler(state: &mut State, ui: &mut Ui, scene: &mut Scene) -> EngineUp
                             .clicked() {
                             set_alignment_open(state, !state.ui.popup.alignment);
                         }
+                        popup::move_to::button(state, ui);
                     });
                 });
             });

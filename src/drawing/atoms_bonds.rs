@@ -1,10 +1,10 @@
 use bio_apis::pdbe::SiftsUniprotMapping;
 use bio_files::BondType;
-use graphics::{Entity, UP_VEC};
+use graphics::{Entity, TextOverlay, UP_VEC};
 use lin_alg::f32::{Quaternion, Vec3};
 use mol_defs::{
     mol_components::MolComponents,
-    molecules::{Atom, Chain, MolType, Residue},
+    molecules::{Atom, Bond, Chain, MolType, Residue},
 };
 use na_seq::Element;
 
@@ -382,12 +382,19 @@ pub(crate) fn bond_extent_radius(bond_type: BondType, mol_type: MolType, to_hydr
     }
 }
 
+pub(crate) fn bond_mesh_type(bond: &Bond) -> BondType {
+    match bond.discrete_type() {
+        BondType::Quadruple if bond.bond_type == BondType::NonInteger => BondType::Triple,
+        kind => kind,
+    }
+}
+
 pub fn bond_entities(
     posit_0: Vec3,
     posit_1: Vec3,
     color_0: Color,
     color_1: Color,
-    bond_type: BondType,
+    bond: &Bond,
     mol_type: MolType,
     mol_ident: &str,
     draw_md_mols: bool,
@@ -419,7 +426,7 @@ pub fn bond_entities(
         radius_scaler *= MD_SOLVENT_BOND_RADIUS_SCALE;
     }
 
-    match bond_type {
+    match bond_mesh_type(bond) {
         // Draw a normal mesh, the same as a single, and a second thinner and shorter inner one.
         BondType::Aromatic => {
             // Compute the dihedral angle so we always place the smaller, offset bond on the inside.
@@ -551,6 +558,30 @@ pub fn bond_entities(
                 mol_type,
             ));
         }
+    }
+
+    if bond.bond_type == BondType::NonInteger
+        && let Some(order) = bond
+            .non_integer_bond_order
+            .filter(|order| order.is_finite())
+    {
+        let mut label = Entity::new(
+            MESH_BOND_CAP,
+            center,
+            Quaternion::new_identity(),
+            0.001,
+            (0., 0., 0.),
+            BODY_SHINYNESS,
+        );
+        label.opacity = 0.;
+        label.class = mol_type.entity_type() as u32;
+        label.overlay_text = Some(TextOverlay {
+            text: format!("{order:.2}"),
+            size: 24.,
+            color: (255, 221, 143, 255),
+            ..Default::default()
+        });
+        result.push(label);
     }
 
     result

@@ -43,6 +43,7 @@ use crate::{
         tool_form::{FieldGroup, FieldKind, FormContract, FormField, Preset},
     },
     file_io::sequence::{load_sequences, seq_exts_open},
+    orca::MolTarget,
     state::{ComputationGuard, ComputationType, Computations, State},
     ui::{
         COL_SPACING, COLOR_ACTION, COLOR_AMBER, COLOR_HIGHLIGHT, ROW_SPACING,
@@ -336,6 +337,7 @@ struct Form {
     opened_protein: Option<usize>,
     /// The molecules the geometry was taken from, for naming results.
     molecule: Option<String>,
+    geometry_target: Option<(String, MolTarget)>,
 }
 
 impl Form {
@@ -363,6 +365,7 @@ impl Form {
             upload_format,
             opened_protein: None,
             molecule: None,
+            geometry_target: None,
         })
     }
 
@@ -371,6 +374,7 @@ impl Form {
         self.projection_error = None;
         self.opened_protein = None;
         self.molecule = None;
+        self.geometry_target = None;
         self.values = self.contract.defaults();
         self.values.extend(self.presets[index].form_values());
         self.authoritative_mode = self
@@ -1102,11 +1106,17 @@ impl ToolWindow {
     }
 
     /// Replace the selected form's geometry, e.g. with the active molecule's.
-    pub(super) fn set_form_geometry(&mut self, coordinates: String, name: &str) {
+    pub(super) fn set_form_geometry(
+        &mut self,
+        coordinates: String,
+        name: &str,
+        target: Option<MolTarget>,
+    ) {
         let Some(form) = self.forms.get_mut(&self.tool) else {
             return;
         };
         form.molecule = Some(name.to_owned());
+        form.geometry_target = target.map(|target| (coordinates.clone(), target));
 
         // Psi4 uses the name as an identifier.
         let mut name: String = name
@@ -1600,6 +1610,18 @@ impl ToolWindow {
         let tool = self.tool;
         let payload = run.then(|| form.run_payload(tool, proteins));
         let job_name = form.molecule.clone();
+        let geometry_target = if run && tool == Tool::Psi4 && form.mode == "parameters" {
+            form.geometry_target
+                .as_ref()
+                .filter(|(rows, _)| {
+                    form.values
+                        .get("coordinates")
+                        .is_some_and(|coords| coords.split_whitespace().eq(rows.split_whitespace()))
+                })
+                .map(|(_, target)| target.clone())
+        } else {
+            None
+        };
         let export_values = (run
             && matches!(tool, Tool::Psi4 | Tool::PyScf)
             && form.mode == "parameters"
@@ -1684,11 +1706,19 @@ impl ToolWindow {
                                 payload[key] = json!(input);
                             }
 
-                            if remote {
+                            let mut result = if remote {
                                 remote::run(tool, payload, token, &control)
                             } else {
                                 shared_adapter::run(tool, payload, &control)
+                            }?;
+                            if let Some(target) = geometry_target
+                                && let Err(error) = result.record_molecule(target.to_json())
+                            {
+                                result.details["molecule_warning"] =
+                                    json!(format!("Could not save the source molecule: {error}"));
                             }
+
+                            Ok::<_, io::Error>(result)
                         })();
 
                         JobResult::Run(result.map_err(|error| error.to_string()))
@@ -2028,11 +2058,19 @@ impl ToolWindow {
         }
         if *tool == Tool::Psi4 {
             quantum_chem::summary_ui(&result.details, lists, ui);
+            if let Some(request) = quantum_chem::bond_orders::psi4_ui(result, ui) {
+                self.request = Some(request);
+            }
         }
         if *tool == Tool::Orca
             && let Some(apply) = quantum_chem::orca::summary_ui(&result.details, lists, ui)
         {
             self.request = Some(QcRequest::Apply(apply));
+        }
+        if *tool == Tool::Orca
+            && let Some(request) = quantum_chem::bond_orders::orca_ui(&result.details, ui)
+        {
+            self.request = Some(request);
         }
         if *tool == Tool::Boltz2 {
             let outputs = self

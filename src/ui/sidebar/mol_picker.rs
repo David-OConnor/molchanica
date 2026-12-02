@@ -27,7 +27,7 @@ use crate::{
         popup::pharmacophore,
         sidebar,
     },
-    util::{RedrawFlags, close_mol, orbit_center},
+    util::{RedrawFlags, close_mol, handle_err, handle_success, orbit_center},
 };
 
 /// Molecule types shown in the picker, in their default order.
@@ -626,6 +626,74 @@ fn convert_molecule(
     }
 }
 
+/// The open project's name and file, with save and close buttons. Above the molecule rows.
+fn project_row(
+    state: &mut State,
+    scene: &mut Scene,
+    redraw: &mut RedrawFlags,
+    updates: &mut EngineUpdates,
+    ui: &mut Ui,
+) {
+    let Some(project) = &mut state.project else {
+        return;
+    };
+
+    let mut save = false;
+    let mut close = false;
+
+    egui::Frame::new()
+        .fill(COLOR_ROW_OTHER)
+        .corner_radius(2)
+        .inner_margin(2)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(COL_SPACING / 2.);
+                    close = close_button(ui, "Close this project, and everything open.");
+
+                    save = ui
+                        .button(RichText::new("Save").color(crate::ui::COLOR_ACTION))
+                        .on_hover_text("Save the project to its file.")
+                        .clicked();
+
+                    let hint = project.file_stem();
+                    ui.add(
+                        TextEdit::singleline(&mut project.name)
+                            .hint_text(hint)
+                            .desired_width(ui.available_width()),
+                    )
+                    .on_hover_text("Project name. Saved with the project.");
+                });
+            });
+
+            let file = project
+                .path
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_default();
+
+            ui.add(
+                egui::Label::new(RichText::new(format!("Project · {file}")).color(Color32::GRAY))
+                    .truncate(),
+            )
+            .on_hover_text(project.path.display().to_string());
+        });
+
+    ui.add_space(COL_SPACING / 4.);
+
+    if save {
+        let path = project.path.clone();
+        match crate::project::save(state, scene, &path) {
+            Ok(()) => handle_success(&mut state.ui, format!("Saved project: {}", path.display())),
+            Err(e) => handle_err(&mut state.ui, format!("Error saving project: {e}")),
+        }
+    }
+
+    if close && let Err(e) = crate::project::close(state, scene, redraw, updates) {
+        handle_err(&mut state.ui, format!("Error closing project: {e}"));
+    }
+}
+
 /// Search, molecule type filters, and sorting, above the molecule rows.
 fn mol_picker_toolbar(p: &mut MolPickerState, present: &[MolType], ui: &mut Ui) {
     // Left-to-right, so the sort stays on the search row when there's room, and wraps otherwise.
@@ -931,6 +999,8 @@ pub fn mol_picker(
     redraw: &mut RedrawFlags,
     updates: &mut EngineUpdates,
 ) {
+    project_row(state, scene, redraw, updates, ui);
+
     let mut actions = PickerActions::default();
 
     let counts = [

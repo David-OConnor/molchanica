@@ -1110,7 +1110,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
 
         // For determining how to orient multiple-bonds. Only run for relevant bonds to save
         // computation.
-        let neighbor_posit = match bond.bond_type {
+        let neighbor_posit = match atoms_bonds::bond_mesh_type(bond) {
             BondType::Aromatic => {
                 let mut hydrogen_is = Vec::with_capacity(mol.common().atoms.len());
                 for atom in &mol.common().atoms {
@@ -1267,7 +1267,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
             posit_1,
             color_0,
             color_1,
-            bond.bond_type,
+            bond,
             mol.mol_type(),
             &mol.common().ident,
             draw_md_mols,
@@ -1277,7 +1277,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
             to_hydrogen,
         );
 
-        for ent in &mut entities {
+        for ent in entities.iter_mut().filter(|ent| ent.overlay_text.is_none()) {
             ent.outline = outline;
         }
 
