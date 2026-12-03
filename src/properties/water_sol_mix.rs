@@ -29,8 +29,11 @@ use lin_alg::{
 use mol_defs::molecules::small::MoleculeSmall;
 
 use crate::{
-    gromacs::{make_gromacs_input, molecule_input_from_packed_copies},
-    md::{MdBackend, run_dynamics_blocking},
+    md::{
+        MdBackend,
+        gromacs::{make_gromacs_input, molecule_input_from_packed_copies},
+        run_dynamics_blocking,
+    },
     properties::{AMU_A3_TO_G_CM3, mean, mol_bounding_radius, prepare_mol_for_md},
 };
 

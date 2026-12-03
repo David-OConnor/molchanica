@@ -372,6 +372,8 @@ pub struct ToSave {
     /// Where the protein design tools run.
     pub compute_target: crate::external_tools::remote::ComputeTarget,
     pub quantum_compute_target: crate::external_tools::remote::ComputeTarget,
+    /// The quantum chemistry window's backend. `None` until one is picked.
+    pub quantum_backend: Option<crate::external_tools::Tool>,
     /// For remote runs. Empty runs them anonymously.
     pub athanor_api_token: String,
 }
@@ -406,6 +408,7 @@ impl Default for ToSave {
             synthesis_show_safety: false,
             compute_target: Default::default(),
             quantum_compute_target: Default::default(),
+            quantum_backend: None,
             athanor_api_token: String::new(),
         }
     }
@@ -754,6 +757,10 @@ impl State {
             Ok(mut p) => {
                 p.save_flag = false;
                 self.to_save = p;
+
+                if let Some(tool) = self.to_save.quantum_backend {
+                    self.ui.tool_windows.restore_quantum_backend(tool);
+                }
 
                 // Comparisons don't outlive the session.
                 crate::protein_alignment::clear_comparison_view(self);

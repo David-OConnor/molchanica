@@ -37,8 +37,7 @@ use crate::{
         managed_mols::{self, ManagedMolProvider},
         save_mol_set_as_gro,
     },
-    gromacs,
-    md::viewer,
+    md::{gromacs, viewer},
     mol_db::{CHEBI_DB_NAME, ParquetMolDb},
     mol_editor,
     pocket_render::PocketRender,
@@ -51,6 +50,45 @@ use crate::{
 
 /// For long identifiers, e.g. SMILES.
 const LONG_IDENT_FONT_SIZE: f32 = 10.;
+
+pub(super) fn pin_controls(
+    ui: &mut Ui,
+    selected: &[usize],
+    pinned: &[usize],
+    atoms: &[mol_defs::molecules::Atom],
+) -> Option<(Vec<usize>, bool)> {
+    let all_pinned = !selected.is_empty() && selected.iter().all(|i| pinned.contains(i));
+    let toggle = ui
+        .add_enabled(
+            !selected.is_empty(),
+            Button::new(if all_pinned {
+                "Unpin selected"
+            } else {
+                "Pin selected"
+            }),
+        )
+        .on_hover_text("Hold selected atoms fixed during interactive pulling.")
+        .on_disabled_hover_text("Right-click an atom to pin it.");
+    let clear = ui
+        .add_enabled(
+            !pinned.is_empty(),
+            Button::new(format!("Unpin all ({})", pinned.len())),
+        )
+        .on_hover_ui(|ui| {
+            let serials: Vec<_> = pinned
+                .iter()
+                .filter_map(|&i| atoms.get(i))
+                .map(|a| a.serial_number.to_string())
+                .collect();
+            ui.label(format!("Pinned atoms: {}", serials.join(", ")));
+        });
+
+    if toggle.clicked() {
+        return Some((selected.to_vec(), !all_pinned));
+    }
+
+    clear.clicked().then(|| (pinned.to_vec(), false))
+}
 
 /// A path formatted for display: the home directory abbreviated to "~", and forward slashes on all
 /// platforms, e.g. "~/Desktop/4091.mol2".
@@ -444,7 +482,7 @@ pub fn update_file_dialogs(
     if let Some(path) = &state.volatile.dialogs.save_md.take_picked() {
         let native_xtb = state.to_save.md.backend == crate::md::MdBackend::xTb;
         let result = if native_xtb {
-            crate::xtb::save_input_files(state, path)
+            crate::quantum_chem::xtb::save_input_files(state, path)
         } else {
             gromacs::save_input_files(state, path)
         };

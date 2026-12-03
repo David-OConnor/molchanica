@@ -1,8 +1,10 @@
-//! The quantum chemistry window. Psi4 and PySCF run through the shared tool runner; ORCA through its own
-//! form ([`orca`]) and the same runner's progress, history, and results browser.
+//! The quantum chemistry window. Psi4 and PySCF run through the shared tool runner; ORCA and xTB
+//! through their own forms ([`orca`], [`xtb`]) and the same runner's progress, history, and results
+//! browser.
 
 pub(super) mod bond_orders;
 pub(super) mod orca;
+pub(super) mod xtb;
 
 use std::{
     collections::HashMap,
@@ -21,7 +23,11 @@ use egui::{
 use egui_file_dialog::{FileDialogConfig, Filter};
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
-use mol_defs::molecules::{MolType, MoleculeGeneric, common::MoleculeCommon, small::MoleculeSmall};
+use mol_defs::molecules::{
+    MolType, MoleculeGeneric,
+    common::{MoleculeCommon, PartialChargeType},
+    small::MoleculeSmall,
+};
 use na_seq::Element;
 use serde_json::Value;
 
@@ -39,8 +45,12 @@ use crate::{
         shared_adapter::{self, AdapterResult},
         tool_form::{FieldOption, FormContract, FormField},
     },
-    orca::{
-        Choice, MolTarget, OrcaJob, OrcaParams, OrcaTask, overridden, read_xyz_positions, xyz_rows,
+    quantum_chem::{
+        orca::{
+            Choice, MolTarget, OrcaJob, OrcaParams, OrcaTask, overridden, read_xyz_positions,
+            xyz_rows,
+        },
+        xtb_qc::XtbJob,
     },
     state::State,
     ui::{COL_SPACING, COLOR_AMBER, misc::resizable_text_edit},
@@ -48,7 +58,7 @@ use crate::{
 };
 
 /// The backends this window offers.
-const BACKENDS: [Tool; 3] = [Tool::Psi4, Tool::PyScf, Tool::Orca];
+const BACKENDS: [Tool; 4] = [Tool::Psi4, Tool::PyScf, Tool::Orca, Tool::Xtb];
 
 const NO_MD_MOLS: &str = "No molecules are selected for MD. Select them with MD in the sidebar.";
 
@@ -69,6 +79,9 @@ pub(super) enum QcRequest {
     /// Write the ORCA input text from its parameters.
     OrcaText,
     OrcaRun,
+    /// Put these molecules' atoms in the xTB geometry.
+    XtbGeometry(GeometryFrom),
+    XtbRun,
     Apply(QcApply),
     ApplyBondOrders {
         destination: bond_orders::Destination,
@@ -99,7 +112,8 @@ pub(super) fn window(
 ) {
     let qc = state.ui.tool_windows.quantum_chem();
     let busy = qc.busy();
-    let mut tool = qc.tool();
+    let prev_tool = qc.tool();
+    let mut tool = prev_tool;
 
     ui.horizontal(|ui| {
         ui.label("Backend");
@@ -125,12 +139,18 @@ pub(super) fn window(
         tool_links(tool, ui);
     });
     state.ui.tool_windows.quantum_chem().set_tool(tool);
+    if tool != prev_tool {
+        state.to_save.quantum_backend = Some(tool);
+        state.to_save.save_flag = true;
+    }
 
     if state.to_save.quantum_compute_target == ComputeTarget::Remote {
-        if tool == Tool::Orca {
+        if matches!(tool, Tool::Orca | Tool::Xtb) {
             ui.label(
-                RichText::new("ORCA isn't available remotely. Set Compute to Local to run it.")
-                    .color(COLOR_AMBER),
+                RichText::new(format!(
+                    "{tool} isn't available remotely. Set Compute to Local to run it."
+                ))
+                .color(COLOR_AMBER),
             );
         } else {
             remote_token_ui(ui, &mut state.to_save.athanor_api_token);
@@ -346,7 +366,7 @@ fn run_quick_density(
         };
         let job = OrcaJob::from_params(&params, &geometry.name, geometry.target);
 
-        return crate::orca::run(job, control);
+        return crate::quantum_chem::orca::run(job, control);
     }
 
     let mut values = FormContract::load("psi4")
@@ -374,7 +394,9 @@ fn handle_request(
     ui: &Ui,
 ) {
     match request {
-        QcRequest::FormGeometry(from) | QcRequest::OrcaGeometry(from) => {
+        QcRequest::FormGeometry(from)
+        | QcRequest::OrcaGeometry(from)
+        | QcRequest::XtbGeometry(from) => {
             let geometry = geometry(state, from);
             let window = state.ui.tool_windows.quantum_chem();
 
@@ -387,12 +409,22 @@ fn handle_request(
             };
 
             let rows = xyz_rows(&geometry.atoms);
-            if matches!(request, QcRequest::FormGeometry(_)) {
-                window.set_form_geometry(rows, &geometry.name, geometry.target);
-            } else {
-                window
-                    .orca
-                    .set_geometry(rows, geometry.name, geometry.target, geometry.charge_sum);
+            match request {
+                QcRequest::FormGeometry(_) => {
+                    window.set_form_geometry(rows, &geometry.name, geometry.target)
+                }
+                QcRequest::XtbGeometry(_) => window.xtb.set_geometry(
+                    rows,
+                    geometry.name,
+                    geometry.target,
+                    geometry.charge_sum,
+                ),
+                _ => window.orca.set_geometry(
+                    rows,
+                    geometry.name,
+                    geometry.target,
+                    geometry.charge_sum,
+                ),
             }
         }
         QcRequest::OrcaText => {
@@ -429,9 +461,28 @@ fn handle_request(
                     job.activity.clone(),
                     name,
                     JobAction::Run,
-                    move |control| crate::orca::run(job, control),
+                    move |control| crate::quantum_chem::orca::run(job, control),
                 ),
                 Err(error) => window.set_error(error),
+            }
+        }
+        QcRequest::XtbRun => {
+            let computations = &state.volatile.ongoing_computations;
+            let window = state.ui.tool_windows.quantum_chem();
+            let form = &mut window.xtb;
+            form.refresh();
+
+            let name = form.source_name().map(str::to_owned);
+            match XtbJob::new(&form.params, form.title(), form.target()) {
+                Ok(job) => window.start_local_qc(
+                    ui,
+                    computations,
+                    job.activity.clone(),
+                    name,
+                    JobAction::Run,
+                    move |control| crate::quantum_chem::xtb_qc::run(job, control),
+                ),
+                Err(error) => window.set_error(error.to_string()),
             }
         }
         QcRequest::ApplyBondOrders {
@@ -484,6 +535,7 @@ fn apply_result(state: &mut State, apply: QcApply, redraw: &mut RedrawFlags) {
     };
 
     let count = mol.common().atoms.len();
+    let charges = matches!(apply, QcApply::Charges { .. });
     let msg = match apply {
         QcApply::Geometry { .. } => {
             let posits = posits.unwrap_or_default();
@@ -498,7 +550,7 @@ fn apply_result(state: &mut State, apply: QcApply, redraw: &mut RedrawFlags) {
             }
 
             mol.common_mut().atom_posits = posits;
-            format!("Applied the ORCA geometry to {}", target.ident)
+            format!("Applied the final geometry to {}", target.ident)
         }
         QcApply::Charges { scheme, values, .. } => {
             if values.len() != count {
@@ -512,15 +564,32 @@ fn apply_result(state: &mut State, apply: QcApply, redraw: &mut RedrawFlags) {
                 return;
             }
 
-            for (atom, q) in mol.common_mut().atoms.iter_mut().zip(values) {
+            let common = mol.common_mut();
+            for (atom, q) in common.atoms.iter_mut().zip(values) {
                 atom.partial_charge = Some(q as f32);
             }
+            common.partial_charge_type = Some(charge_type(&scheme));
+
             format!("Assigned {scheme} charges to {}", target.ident)
         }
     };
 
+    if charges {
+        state.keep_charges(target.mol_type, target.index);
+    }
+
     redraw.set(target.mol_type);
     handle_success(&mut state.ui, msg);
+}
+
+/// From a population analysis scheme's name in ORCA results.
+fn charge_type(scheme: &str) -> PartialChargeType {
+    match scheme {
+        "Mulliken" => PartialChargeType::Mulliken,
+        "Löwdin" => PartialChargeType::Lowdin,
+        "GFN2-xTB" => PartialChargeType::Gfn2,
+        _ => PartialChargeType::Other,
+    }
 }
 
 fn atom_ids(mol: &MoleculeCommon) -> impl Iterator<Item = (u32, u8)> + '_ {

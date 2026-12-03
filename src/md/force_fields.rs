@@ -21,7 +21,11 @@ use dynamics::{
     params::{FfParamSet, gfnff::GfnffSet},
 };
 use egui::{Color32, ComboBox, RichText, Ui};
-use mol_defs::molecules::{Atom, MolType, common::MoleculeCommon, nucleic_acid::NucleicAcidType};
+use mol_defs::molecules::{
+    Atom, MolType,
+    common::{MoleculeCommon, PartialChargeType},
+    nucleic_acid::NucleicAcidType,
+};
 
 use crate::{
     external_tools::{Tool, find_executable, is_installed},
@@ -81,6 +85,27 @@ pub fn family_name(family: ForceFieldFamily) -> &'static str {
         ForceFieldFamily::Gfnn => "GFN-FF",
         ForceFieldFamily::Custom => "Custom",
     }
+}
+
+fn charge_type(family: ForceFieldFamily) -> PartialChargeType {
+    match family {
+        ForceFieldFamily::Amber => PartialChargeType::Amber,
+        ForceFieldFamily::Charmm36 => PartialChargeType::Charmm,
+        ForceFieldFamily::Opls | ForceFieldFamily::OplsNucleic => PartialChargeType::Opls,
+        ForceFieldFamily::Gfnn => PartialChargeType::GfnFF,
+        ForceFieldFamily::Custom => PartialChargeType::Other,
+    }
+}
+
+/// `charge_type` if any atom has a charge.
+fn charge_type_if_any(
+    mol: &MoleculeCommon,
+    charge_type: PartialChargeType,
+) -> Option<PartialChargeType> {
+    mol.atoms
+        .iter()
+        .any(|a| a.partial_charge.is_some())
+        .then_some(charge_type)
 }
 
 /// Translate legacy solvent choices to ALPB and apply GFN-FF constraints.
@@ -326,20 +351,30 @@ impl ForceFields {
                 a.force_field_type = name.clone();
                 a.partial_charge = *q;
             }
+            copy.partial_charge_type = charge_type_if_any(&copy, PartialChargeType::Amber);
         } else if self.family != ForceFieldFamily::Amber {
             // Allow the Amber preparer to type a new, uncached copy.
             for a in &mut copy.atoms {
                 a.force_field_type = None;
                 a.partial_charge = None;
             }
+            copy.partial_charge_type = None;
         }
+
         copy
     }
 
-    pub(crate) fn amber_atoms(&self, mol: &MoleculeCommon, kind: MolType, i: usize) -> Vec<bio_files::AtomGeneric> {
+    pub(crate) fn amber_atoms(
+        &self,
+        mol: &MoleculeCommon,
+        kind: MolType,
+        i: usize,
+    ) -> Vec<bio_files::AtomGeneric> {
         let mut atoms: Vec<_> = mol.atoms.iter().map(Atom::to_generic).collect();
         if self.family != ForceFieldFamily::Amber {
-            let source = self.assignments.get(&(kind as u8, i))
+            let source = self
+                .assignments
+                .get(&(kind as u8, i))
                 .and_then(|a| self.amber.get(&(kind as u8, a.topology)));
             for (j, atom) in atoms.iter_mut().enumerate() {
                 (atom.force_field_type, atom.partial_charge) =
@@ -438,12 +473,20 @@ impl ForceFields {
 
         if self.family == ForceFieldFamily::Amber {
             // Apply only Amber assignments.
-            if recalculate_charges || restoring_amber || imported_foreign_types {
+            let applied = recalculate_charges || restoring_amber || imported_foreign_types;
+            if applied {
                 for (a, (name, q)) in mol.atoms.iter_mut().zip(&amber) {
                     a.force_field_type = name.clone();
                     a.partial_charge = *q;
                 }
             }
+
+            // Charges with no recorded type, e.g. from loading, are Amber's. Others, e.g. from
+            // quantum chemistry, stay until re-assigned.
+            if applied || mol.partial_charge_type.is_none() {
+                mol.partial_charge_type = charge_type_if_any(mol, PartialChargeType::Amber);
+            }
+
             if mol
                 .atoms
                 .iter()
@@ -554,6 +597,8 @@ impl ForceFields {
                 a.force_field_type = None;
                 a.partial_charge = None;
             }
+            mol.partial_charge_type = None;
+
             match result {
                 Some(Ok(prepared)) => {
                     atom_serials = prepared.atoms.iter().map(|a| a.serial_number).collect();
@@ -568,6 +613,7 @@ impl ForceFields {
                             a.partial_charge = source.partial_charge;
                         }
                     }
+                    mol.partial_charge_type = charge_type_if_any(mol, charge_type(self.family));
                     explicit = prepared.explicit_params;
                 }
                 Some(Err(e)) => error = Some(e),
@@ -731,6 +777,22 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// Keep a molecule's current charges, e.g. from quantum chemistry, instead of replacing them
+    /// with the force field's on the next refresh.
+    pub fn keep_charges(&mut self, kind: MolType, i: usize) {
+        let Some(hash) = self
+            .ff_mols()
+            .find(|&(k, j, _)| k == kind && j == i)
+            .map(|(_, _, mol)| annotation_hash(mol))
+        else {
+            return;
+        };
+
+        if let Some(assignment) = self.force_fields.assignments.get_mut(&(kind as u8, i)) {
+            assignment.annotations = hash;
+        }
     }
 
     /// Molecules that force fields are assigned to. Indices are per type, as in assignment keys.

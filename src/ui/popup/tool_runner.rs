@@ -31,6 +31,7 @@ use super::{
     quantum_chem::{
         self, GeometryFrom, PythonPreview, QcRequest,
         orca::{GeometrySources, OrcaForm},
+        xtb::XtbForm,
     },
 };
 use crate::{
@@ -43,7 +44,7 @@ use crate::{
         tool_form::{FieldGroup, FieldKind, FormContract, FormField, Preset},
     },
     file_io::sequence::{load_sequences, seq_exts_open},
-    orca::MolTarget,
+    quantum_chem::orca::MolTarget,
     state::{ComputationGuard, ComputationType, Computations, State},
     ui::{
         COL_SPACING, COLOR_ACTION, COLOR_AMBER, COLOR_HIGHLIGHT, ROW_SPACING,
@@ -184,7 +185,7 @@ impl ToolWindowKind {
             ],
             Self::SequenceDesign => &[Tool::ProteinMpnn, Tool::LigandMpnn],
             Self::BackboneDesign => &[Tool::RfDiffusion3],
-            Self::QuantumChemistry => &[Tool::Psi4, Tool::PyScf, Tool::Orca],
+            Self::QuantumChemistry => &[Tool::Psi4, Tool::PyScf, Tool::Orca, Tool::Xtb],
         }
     }
 }
@@ -217,6 +218,11 @@ impl ToolWindows {
 
     pub(super) fn quantum_chem(&mut self) -> &mut ToolWindow {
         &mut self.quantum_chem
+    }
+
+    /// Restore the quantum chemistry backend saved in the prefs.
+    pub(crate) fn restore_quantum_backend(&mut self, tool: Tool) {
+        self.quantum_chem.set_tool(tool);
     }
 }
 
@@ -1035,6 +1041,8 @@ pub(crate) struct ToolWindow {
     footer_height: f32,
     /// The ORCA backend's form, for the quantum chemistry window.
     pub(super) orca: OrcaForm,
+    /// The xTB backend's form, for the quantum chemistry window.
+    pub(super) xtb: XtbForm,
     /// For the quantum chemistry window, which sets it each frame.
     pub(super) sources: GeometrySources,
     /// Work for the quantum chemistry window, which has the rest of the program's state.
@@ -1079,6 +1087,7 @@ impl ToolWindow {
             boltz_outputs: HashMap::new(),
             footer_height: 0.,
             orca: OrcaForm::default(),
+            xtb: XtbForm::default(),
             sources: GeometrySources::default(),
             request: None,
             python_preview: PythonPreview::default(),
@@ -1409,6 +1418,10 @@ impl ToolWindow {
 
         if self.tool == Tool::Orca {
             self.draw_orca(remote, ui);
+            return None;
+        }
+        if self.tool == Tool::Xtb {
+            self.draw_xtb(remote, ui);
             return None;
         }
 
@@ -1761,31 +1774,68 @@ impl ToolWindow {
             self.request = Some(QcRequest::OrcaGeometry(from));
         }
 
+        let not_ready = self.orca.not_ready().map(str::to_owned);
+        if self.local_footer(remote, busy, not_ready, ui) {
+            self.request = Some(QcRequest::OrcaRun);
+        }
+    }
+
+    /// The xTB backend's form and controls.
+    fn draw_xtb(&mut self, remote: bool, ui: &mut Ui) {
+        let busy = self.busy();
+        self.progress_ui(ui);
+
+        ui.add_enabled_ui(!busy, |ui| {
+            let use_geometry =
+                quantum_chem::xtb::form_ui(&mut self.xtb, &self.sources, self.footer_height, ui);
+            if let Some(from) = use_geometry {
+                self.request = Some(QcRequest::XtbGeometry(from));
+            }
+        });
+
+        let not_ready = self.xtb.not_ready();
+        if self.local_footer(remote, busy, not_ready, ui) {
+            self.request = Some(QcRequest::XtbRun);
+        }
+    }
+
+    /// Run and Open saved run, for a backend that only runs locally, e.g. ORCA. `not_ready`: why
+    /// its form can't run, if it can't. Returns whether Run was clicked.
+    fn local_footer(
+        &mut self,
+        remote: bool,
+        busy: bool,
+        not_ready: Option<String>,
+        ui: &mut Ui,
+    ) -> bool {
+        let tool = self.tool;
+
         // See `draw`.
         let mut footer = ui.new_child(UiBuilder::new().max_rect(ui.available_rect_before_wrap()));
-        let installed = external_tools::is_installed(Tool::Orca);
-        let not_ready = self.orca.not_ready();
+        let installed = external_tools::is_installed(tool);
+        let mut run = false;
 
         footer.horizontal(|ui| {
             let blocker = if remote {
-                Some("ORCA isn't available remotely. Set Compute to Local.")
+                Some(format!(
+                    "{tool} isn't available remotely. Set Compute to Local."
+                ))
             } else if !installed {
-                Some("ORCA isn't installed, or isn't on the PATH.")
+                Some(format!("{tool} isn't installed, or isn't on the PATH."))
             } else {
                 not_ready
             };
 
-            let run = ui
+            run = ui
                 .add_enabled(
                     !busy && blocker.is_none(),
                     Button::new(RichText::new("Run").color(COLOR_ACTION)),
                 )
-                .on_hover_text("Run ORCA. Its files are kept, and listed when it finishes.")
-                .on_disabled_hover_text(blocker.unwrap_or("Running…"))
+                .on_hover_text(format!(
+                    "Run {tool}. Its files are kept, and listed when it finishes."
+                ))
+                .on_disabled_hover_text(blocker.as_deref().unwrap_or("Running…"))
                 .clicked();
-            if run {
-                self.request = Some(QcRequest::OrcaRun);
-            }
 
             if remote {
                 ui.label(RichText::new("Local only").small().color(COLOR_AMBER));
@@ -1798,13 +1848,15 @@ impl ToolWindow {
                 .on_hover_text("Choose result.json from a saved run folder.")
                 .clicked()
             {
-                self.file_action = Some(FileAction::LoadRun(Tool::Orca));
+                self.file_action = Some(FileAction::LoadRun(tool));
                 self.dialog.config_mut().default_file_filter = None;
                 self.dialog.pick_file();
             }
         });
 
         self.footer_end(footer, busy, ui);
+
+        run
     }
 
     /// The status, a link to past results, and reserving the footer's space in `ui`.
@@ -2063,7 +2115,8 @@ impl ToolWindow {
             }
         }
         if *tool == Tool::Orca
-            && let Some(apply) = quantum_chem::orca::summary_ui(&result.details, lists, ui)
+            && let Some(apply) =
+                quantum_chem::orca::summary_ui(&result.details, "ORCA calculation", lists, ui)
         {
             self.request = Some(QcRequest::Apply(apply));
         }
@@ -2071,6 +2124,16 @@ impl ToolWindow {
             && let Some(request) = quantum_chem::bond_orders::orca_ui(&result.details, ui)
         {
             self.request = Some(request);
+        }
+        if *tool == Tool::Xtb {
+            if let Some(apply) =
+                quantum_chem::orca::summary_ui(&result.details, "xTB calculation", lists, ui)
+            {
+                self.request = Some(QcRequest::Apply(apply));
+            }
+            if let Some(request) = quantum_chem::bond_orders::xtb_ui(&result.details, ui) {
+                self.request = Some(request);
+            }
         }
         if *tool == Tool::Boltz2 {
             let outputs = self
@@ -2167,7 +2230,7 @@ impl ToolWindow {
                         load = Some(path.clone());
                     }
 
-                    if matches!(tool, Tool::Psi4 | Tool::PyScf | Tool::Orca)
+                    if matches!(tool, Tool::Psi4 | Tool::PyScf | Tool::Orca | Tool::Xtb)
                         && crate::volume::is_cube(path)
                         && ui
                             .button(RichText::new("Open in viewer").color(COLOR_ACTION))
@@ -2395,7 +2458,10 @@ fn read_output_text(path: &Path, maximum: u64) -> io::Result<String> {
 /// An output's path relative to the run's `outputs` folder, when it is under it.
 /// What a quantum chemistry Cube output holds, e.g. "total electron density".
 fn cube_label(path: &Path) -> String {
-    match quantum_chem::output_name(path).or_else(|| quantum_chem::orca::output_name(path)) {
+    let label = quantum_chem::output_name(path)
+        .or_else(|| quantum_chem::orca::output_name(path))
+        .or_else(|| quantum_chem::xtb::output_name(path));
+    match label {
         Some(label) => label.trim_end_matches(" (Cube)").to_lowercase(),
         None => path
             .file_stem()
@@ -2411,8 +2477,13 @@ fn output_label(tool: Tool, result: &AdapterResult, path: &Path) -> String {
     {
         return label.into();
     }
-    if tool == Tool::Orca {
-        return match quantum_chem::orca::output_name(path) {
+    let native_label = match tool {
+        Tool::Orca => Some(quantum_chem::orca::output_name(path)),
+        Tool::Xtb => Some(quantum_chem::xtb::output_name(path)),
+        _ => None,
+    };
+    if let Some(label) = native_label {
+        return match label {
             Some(label) => label.into(),
             None => path.file_name().map_or_else(
                 || path.display().to_string(),
@@ -2472,6 +2543,9 @@ fn molden_file(result: &AdapterResult) -> Result<PathBuf, String> {
 fn primary_file(tool: Tool, result: &AdapterResult) -> Option<PathBuf> {
     if tool == Tool::Orca {
         return quantum_chem::orca::primary_file(&result.details, &result.files);
+    }
+    if tool == Tool::Xtb {
+        return quantum_chem::xtb::primary_file(&result.details, &result.files);
     }
 
     if matches!(tool, Tool::Psi4 | Tool::PyScf)

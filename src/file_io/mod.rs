@@ -886,7 +886,7 @@ impl State {
                     if setup.uses_files() {
                         String::new()
                     } else {
-                        crate::gromacs::generated_mdp(&self.to_save.md)
+                        crate::md::gromacs::generated_mdp(&self.to_save.md)
                     }
                 });
                 fs::write(path, mdp)?;
@@ -1563,7 +1563,7 @@ pub struct FileDialogs {
     pub save_md: FileDialog,
     pub open_md_run: FileDialog,
     pub open_gromacs: FileDialog,
-    pub gromacs_file: Option<crate::gromacs::InputFile>,
+    pub gromacs_file: Option<crate::md::gromacs::InputFile>,
     /// Save an MD mol set as a GRO file.
     pub save_gro: FileDialog,
     /// Index of the mol set queued for GRO export.

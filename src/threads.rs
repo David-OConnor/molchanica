@@ -27,7 +27,7 @@ use mol_defs::{
 
 use crate::{
     file_io::{SessionRestoreItem, SessionRestorePayload, managed_mols, parse_session_history},
-    gromacs::on_gromacs_md_complete,
+    md::gromacs::on_gromacs_md_complete,
     mol_db::{ParquetMolDb, load_chebi_mol_db, load_hmdb_mol_db},
     mol_editor,
     prefs::OpenType,
@@ -84,7 +84,7 @@ pub struct ThreadReceivers {
     // pub ph_screening_outer: Option<Receiver<Vec<PhScreeningScore>>>,
     pub ph_screening: Option<Receiver<Vec<PhScreeningScore>>>,
     pub gromacs_md_avail: Option<Receiver<(GromacsOutput, Duration)>>,
-    pub xtb_md: Option<crate::xtb::XtbRun>,
+    pub xtb_md: Option<crate::quantum_chem::xtb::XtbRun>,
 }
 
 pub struct SessionRestoreReceiver {
@@ -1185,5 +1185,5 @@ pub fn handle_thread_rx(
         _ => (),
     }
 
-    crate::xtb::poll_md(state, scene, updates);
+    crate::quantum_chem::xtb::poll_md(state, scene, updates);
 }

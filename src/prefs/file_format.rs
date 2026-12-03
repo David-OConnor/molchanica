@@ -41,7 +41,7 @@ use mol_defs::{
 use crate::{
     docking::DockingSite,
     drawing::MoleculeView,
-    external_tools::remote::ComputeTarget,
+    external_tools::{Tool, remote::ComputeTarget},
     md::MdBackend,
     prefs::{
         ControlSchemeType, ControlSettings, DEFAULT_FLOOR_GRID_SPACING, DepthMode, Graphics,
@@ -217,6 +217,29 @@ impl PrefsByte for ComputeTarget {
         match v {
             1 => Self::Remote,
             _ => Self::Local,
+        }
+    }
+}
+
+/// The quantum chemistry backend. 0 is unset.
+impl PrefsByte for Option<Tool> {
+    fn to_u8(self) -> u8 {
+        match self {
+            Some(Tool::Psi4) => 1,
+            Some(Tool::PyScf) => 2,
+            Some(Tool::Orca) => 3,
+            Some(Tool::Xtb) => 4,
+            _ => 0,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Some(Tool::Psi4),
+            2 => Some(Tool::PyScf),
+            3 => Some(Tool::Orca),
+            4 => Some(Tool::Xtb),
+            _ => None,
         }
     }
 }
@@ -1531,6 +1554,7 @@ impl ToSave {
             out.extend_from_slice(&far.to_le_bytes());
             out.extend_from_slice(&self.reaction_diagram_scale.to_le_bytes());
             out.push(self.synthesis_show_safety as u8);
+            out.push(self.quantum_backend.to_u8());
             packets.push((PacketType::Misc, out));
         }
 
@@ -1849,6 +1873,11 @@ impl ToSave {
                     // Older files end before the safety toggle; keep the default (off).
                     if payload.len() >= j + 10 {
                         to_save.synthesis_show_safety = payload[j + 9] != 0;
+                    }
+
+                    // Older files end before the quantum chemistry backend; keep it unset.
+                    if payload.len() >= j + 11 {
+                        to_save.quantum_backend = Option::<Tool>::from_u8(payload[j + 10]);
                     }
                 }
             }

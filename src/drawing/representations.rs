@@ -398,6 +398,12 @@ pub fn recolor(state: &mut State, input: &str, color: [f32; 3]) -> Result<usize,
 
 fn fingerprint(state: &State) -> u64 {
     let mut hash = DefaultHasher::new();
+    let mode = state.volatile.mol_manip.mode;
+    if crate::mol_manip::atom_pull_mode(state, mode)
+        && let Some((kind, i)) = mode.mol()
+    {
+        (kind as u8, i, state.ui.selection.selected_atoms(kind, i)).hash(&mut hash);
+    }
     format!("{:?}", state.to_save.named_selections).hash(&mut hash);
     format!("{:?}", state.to_save.representations).hash(&mut hash);
     format!("{:?}", state.to_save.inspection.colors).hash(&mut hash);
@@ -528,6 +534,20 @@ fn draw_layer(
         if !common.visible() {
             continue;
         }
+        let mode = state.volatile.mol_manip.mode;
+        let tint_move = crate::mol_manip::atom_pull_mode(state, mode)
+            && mode.mol() == Some((selected.mol_type, selected.mol_i));
+        let pull_selection = state
+            .ui
+            .selection
+            .selected_atoms(selected.mol_type, selected.mol_i);
+        let tint = |color, index| {
+            if tint_move {
+                super::imd_atom_color(color, pull_selection, index)
+            } else {
+                color
+            }
+        };
         let scalar_colors = crate::inspection::color_for(state, &mol);
         let solid_colors = state.to_save.inspection.solid_colors.get(&object_key(&mol));
         let atom_color = |serial, fallback| {
@@ -695,6 +715,7 @@ fn draw_layer(
                 if layer.color.is_none() {
                     entity.color = atom_color(atom.serial_number, atom.element.color());
                 }
+                entity.color = tint(entity.color, a);
                 entities.push(entity);
             }
         }
@@ -733,8 +754,8 @@ fn draw_layer(
             let mut bonds = bond_entities(
                 position(a),
                 position(b),
-                color(a),
-                color(b),
+                tint(color(a), a),
+                tint(color(b), b),
                 bond,
                 selected.mol_type,
                 &common.ident,
@@ -746,7 +767,11 @@ fn draw_layer(
                     || common.atoms[b].element == Element::Hydrogen,
             );
             for entity in &mut bonds {
+                let color = entity.color;
                 style_entity(entity, layer);
+                if tint_move {
+                    entity.color = color;
+                }
                 if entity.overlay_text.is_some() {
                     entity.opacity = 0.;
                     continue;

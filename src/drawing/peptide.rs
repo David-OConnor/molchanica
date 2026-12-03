@@ -34,9 +34,14 @@ use crate::{
     mol_manip::{ManipMode, ManipTarget, RigidTransform},
     render::{MESH_CUBE, MESH_OTHER_RIBBONS, MESH_PEP_SOLVENT_SURFACE, MESH_SECONDARY_STRUCTURE},
     selection::Selection,
-    state::{DistFilter, OperatingMode, ResColoring, State, StateUi},
+    state::{DistFilter, OperatingMode, ResColoring, State, StateUi, Visibility},
     util::{aromatic_ring_centroid, clear_mol_entity_indices, find_neighbor_posit, orbit_center},
 };
+
+/// Whether a protein's water is drawn, in this view. Independent of the hetero toggle.
+pub fn water_shown(view: MoleculeView, vis: &Visibility) -> bool {
+    !vis.hide_water && matches!(view, MoleculeView::Sticks | MoleculeView::BallAndStick)
+}
 
 /// The dots view of solvent-accessible-surface
 fn draw_dots(
@@ -609,47 +614,47 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
         &ui.selection
     };
 
-    // If sticks view, draw water molecules as balls.
-    if matches!(mol_view, MoleculeView::Sticks | MoleculeView::BallAndStick)
-        && !state.ui.visibility.hide_water
-    {
+    // Draw water oxygens as balls. Hydrogens, if present, are drawn as other atoms are.
+    if water_shown(mol_view, &state.ui.visibility) {
         for (i_atom, atom) in mol.common.atoms.iter().enumerate() {
-            if atom.hetero {
-                // todo: Excessive nesting.
-                if let Some(role) = atom.role
-                    && role == AtomRole::Water
-                {
-                    let color_atom = atoms_bonds::atom_color(
-                        atom,
-                        0,
-                        i_atom,
-                        &mol.residues,
-                        mol.sifts_mapping.as_deref(),
-                        aa_count,
-                        mol.chains.len(),
-                        &mol.common.atoms,
-                        &mol.chains,
-                        sel,
-                        state.ui.view_sel_level,
-                        ResColoring::default(),
-                        None,
-                        MolType::Peptide,
-                        &None,
-                    );
-
-                    let mut entity = Entity::new(
-                        MESH_WATER_SPHERE,
-                        mol.common.atom_posits[i_atom].into(),
-                        Quaternion::new_identity(),
-                        BALL_RADIUS_WATER_O,
-                        color_atom,
-                        ATOM_SHININESS,
-                    );
-
-                    entity.class = EntityClass::Protein as u32;
-                    entities.push(entity);
-                }
+            if atom.role != Some(AtomRole::Water)
+                || atom.element == Element::Hydrogen
+                || filtered_out_by_dist[i_atom]
+                || mol.atom_hidden(i_atom)
+                || chains_invis.iter().any(|c| c.atoms.contains(&i_atom))
+            {
+                continue;
             }
+
+            let color_atom = atoms_bonds::atom_color(
+                atom,
+                0,
+                i_atom,
+                &mol.residues,
+                mol.sifts_mapping.as_deref(),
+                aa_count,
+                mol.chains.len(),
+                &mol.common.atoms,
+                &mol.chains,
+                sel,
+                state.ui.view_sel_level,
+                ResColoring::default(),
+                None,
+                MolType::Peptide,
+                &None,
+            );
+
+            let mut entity = Entity::new(
+                MESH_WATER_SPHERE,
+                mol.common.atom_posits[i_atom].into(),
+                Quaternion::new_identity(),
+                BALL_RADIUS_WATER_O,
+                color_atom,
+                ATOM_SHININESS,
+            );
+
+            entity.class = EntityClass::Protein as u32;
+            entities.push(entity);
         }
     }
 
@@ -694,14 +699,14 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
             {
                 continue;
             }
-            if (state.ui.visibility.hide_water || mol_view == MoleculeView::SpaceFill)
-                && role == AtomRole::Water
-            {
+            if role == AtomRole::Water && !water_shown(mol_view, &state.ui.visibility) {
                 continue;
             }
         }
 
-        if (state.ui.visibility.hide_hetero && atom.hetero)
+        // Water toggles separately from hetero.
+        let water = atom.role == Some(AtomRole::Water);
+        if (state.ui.visibility.hide_hetero && atom.hetero && !water)
             || (state.ui.visibility.hide_protein && !atom.hetero)
         {
             continue;
@@ -719,9 +724,7 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
             },
         };
 
-        if let Some(role) = atom.role
-            && role == AtomRole::Water
-        {
+        if water && atom.element != Element::Hydrogen {
             radius = BALL_RADIUS_WATER_O
         }
 
@@ -863,7 +866,7 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
         let n = mol.common.atoms.len();
         let mut adj = vec![Vec::new(); n];
         for b in &mol.common.bonds {
-            if b.bond_type == BondType::Aromatic {
+            if atoms_bonds::bond_mesh_type(b) == BondType::Aromatic {
                 adj[b.atom_0].push(b.atom_1);
                 adj[b.atom_1].push(b.atom_0);
             }
@@ -927,6 +930,13 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
             continue;
         }
 
+        // O–H bonds, for waters with explicit hydrogens. Drawn only with the water.
+        let water_bond =
+            atom_0.role == Some(AtomRole::Water) || atom_1.role == Some(AtomRole::Water);
+        if water_bond && !water_shown(mol_view, &state.ui.visibility) {
+            continue;
+        }
+
         // Assuming water won't be bonded to the main molecule.
         if !lig_bond
             && (state.ui.visibility.hide_sidechains || mol_view == MoleculeView::Backbone)
@@ -937,7 +947,7 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
             continue;
         }
 
-        if (state.ui.visibility.hide_hetero && atom_0.hetero && atom_1.hetero)
+        if (state.ui.visibility.hide_hetero && atom_0.hetero && atom_1.hetero && !water_bond)
             || (state.ui.visibility.hide_protein && !atom_0.hetero && !atom_1.hetero)
         {
             continue;
@@ -947,7 +957,7 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
         let posit_1: Vec3 = atom_1_posit.into();
 
         // For determining how to orient multiple-bonds.
-        let neighbor_posit = if bond.bond_type == BondType::Aromatic {
+        let neighbor_posit = if atoms_bonds::bond_mesh_type(bond) == BondType::Aromatic {
             let centroid: Vec3 = aromatic_ring_centroid(
                 &aromatic_adj,
                 &mol.common.atom_posits,

@@ -30,8 +30,8 @@ use crate::{
     button,
     external_tools::{Tool, find_executable},
     file_io::ff_params::{self as ff_io, ParamsFileOp, ParamsTarget},
-    force_fields::family_name,
     label,
+    md::force_fields::family_name,
     state::State,
     ui::{
         COL_SPACING, COLOR_ACTION, COLOR_ACTIVE, COLOR_HIGHLIGHT, COLOR_INACTIVE, ROW_SPACING,
@@ -1468,7 +1468,7 @@ pub(in crate::ui) fn ff_param_editor(state: &mut State, ui: &mut Ui) {
     // The same selector as in the sidebar, and MD panel.
     ui.horizontal_wrapped(|ui| {
         ui.label("Force field:");
-        crate::force_fields::selector(state, ui, "ff_params_force_field", false, false);
+        crate::md::force_fields::selector(state, ui, "ff_params_force_field", false, false);
     });
 
     let family = state.force_fields.family;
@@ -1624,7 +1624,7 @@ fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
     );
     ui.label("Explicit water and ions may be loaded as ordinary molecules.");
     ui.horizontal(|ui| {
-        crate::force_fields::gfnff_solvent_selector(state, ui, "gfnff_parameter_solvent");
+        crate::md::force_fields::gfnff_solvent_selector(state, ui, "gfnff_parameter_solvent");
     });
     ui.add_space(ROW_SPACING);
 

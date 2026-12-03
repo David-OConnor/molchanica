@@ -98,7 +98,7 @@ pub(super) fn setup(state: &mut State, ui: &mut Ui) {
         });
 
         CollapsingHeader::new("GFN-FF model and executable").show(ui, |ui| {
-            crate::force_fields::gfnff_solvent_selector(state, ui, "xtb_alpb");
+            crate::md::force_fields::gfnff_solvent_selector(state, ui, "xtb_alpb");
             let Some(set) = state
                 .force_fields
                 .params
@@ -168,7 +168,7 @@ pub(super) fn setup(state: &mut State, ui: &mut Ui) {
 
 pub(super) fn temperature(state: &mut State, ui: &mut Ui) {
     let cfg = &mut state.to_save.md.config;
-    let mut enabled = crate::xtb::thermostat_enabled(&cfg.integrator);
+    let mut enabled = crate::quantum_chem::xtb::thermostat_enabled(&cfg.integrator);
     if ui.checkbox(&mut enabled, "Berendsen (NVT)").changed() {
         cfg.integrator = Integrator::VerletVelocity {
             thermostat: enabled.then_some(TAU_TEMP_DEFAULT),
