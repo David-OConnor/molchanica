@@ -352,6 +352,14 @@ impl MolTypeExt for MolType {
 
 // todo: For ligands that are flexible, highlight the fleixble bonds in a bright color.
 
+fn imd_atom_color(color: Color, selected: &[usize], atom: usize) -> Color {
+    if selected.contains(&atom) {
+        return COLOR_SELECTED;
+    }
+
+    blend_color(color, COLOR_MOL_MOVING, 0.5)
+}
+
 pub fn blend_color(color_0: Color, color_1: Color, portion: f32) -> Color {
     (
         map_linear(portion, (0., 1.), (color_0.0, color_1.0)),
@@ -809,6 +817,14 @@ pub fn draw_mol_with_pharmacophore_visibility(
         false
     };
 
+    let tint_move = ui.imd_enabled
+        && mode == OperatingMode::Primary
+        && !draw_md_mols
+        && manip_mode == ManipMode::Move(ManipTarget::Mol(mol.mol_type(), mol_i))
+        && crate::mol_manip::imd_supported(ManipTarget::Mol(mol.mol_type(), mol_i));
+    let selected_atoms = ui.selection.selected_atoms(mol.mol_type(), mol_i);
+    let tint = |color, atom| imd_atom_color(color, selected_atoms, atom);
+
     let compact_md_solvent_style = use_md_compact_solvent_style(draw_md_mols, &mol.common().ident);
     let object_key = crate::selection::expression::object_key(&mol);
     let scalar_colors = ui
@@ -953,7 +969,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
             match manip_mode {
                 ManipMode::Move(ManipTarget::Mol(mol_type, i)) => match mode {
                     OperatingMode::Primary => {
-                        if mol_type == mol.mol_type() && i == mol_i {
+                        if !tint_move && mol_type == mol.mol_type() && i == mol_i {
                             color = COLOR_MOL_MOVING;
                             manip_active = true;
                         }
@@ -1018,6 +1034,10 @@ pub fn draw_mol_with_pharmacophore_visibility(
                 color = atoms_bonds::COLOR_JOIN_ANCHOR;
             }
 
+            if tint_move {
+                color = tint(color, i_atom);
+            }
+
             let (radius, mesh) = match mol_view {
                 MoleculeView::SpaceFill => (atom.element.vdw_radius(), MESH_SPACEFILL_SPHERE),
                 _ => match atom.element {
@@ -1080,7 +1100,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
         let n = mol.common().atoms.len();
         let mut adj = vec![Vec::new(); n];
         for b in &mol.common().bonds {
-            if b.bond_type == BondType::Aromatic {
+            if atoms_bonds::bond_mesh_type(b) == BondType::Aromatic {
                 adj[b.atom_0].push(b.atom_1);
                 adj[b.atom_1].push(b.atom_0);
             }
@@ -1154,7 +1174,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
         match manip_mode {
             ManipMode::Move(ManipTarget::Mol(mol_type, i)) => match mode {
                 OperatingMode::Primary => {
-                    if mol_type == mol.mol_type() && i == mol_i {
+                    if !tint_move && mol_type == mol.mol_type() && i == mol_i {
                         color_0 = COLOR_MOL_MOVING;
                         color_1 = COLOR_MOL_MOVING;
                         manip_active = true;
@@ -1257,6 +1277,11 @@ pub fn draw_mol_with_pharmacophore_visibility(
             if atoms_bonds::is_join_anchor(ui, mol.mol_type(), mol_i, bond.atom_1) {
                 color_1 = atoms_bonds::COLOR_JOIN_ANCHOR;
             }
+        }
+
+        if tint_move {
+            color_0 = tint(color_0, bond.atom_0);
+            color_1 = tint(color_1, bond.atom_1);
         }
 
         let to_hydrogen =

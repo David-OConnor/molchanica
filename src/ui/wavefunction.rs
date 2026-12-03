@@ -22,6 +22,8 @@ use crate::{
 /// The drag-and-drop payload of a wavefunction row being rearranged.
 struct DraggedWavefunction(usize);
 
+const HARTREE_TO_EV: f64 = 27.211386245988;
+
 fn summary(w: &Wavefunction) -> String {
     format!(
         "{} atoms · {} basis functions · {} orbitals",
@@ -29,6 +31,125 @@ fn summary(w: &Wavefunction) -> String {
         w.labels.len(),
         w.orbitals.len()
     )
+}
+
+/// Integers without decimals; e.g. occupations.
+fn number(x: f64) -> String {
+    if x.fract() == 0. {
+        format!("{x:.0}")
+    } else {
+        format!("{x:.4}")
+    }
+}
+
+/// Indices of the highest occupied and lowest unoccupied orbitals of one spin.
+fn frontier(w: &Wavefunction, beta: bool) -> (Option<usize>, Option<usize>) {
+    let spin = || {
+        w.orbitals
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.beta == beta)
+    };
+    let homo = spin()
+        .filter(|(_, o)| o.occupation >= 0.5)
+        .max_by(|a, b| a.1.energy.total_cmp(&b.1.energy))
+        .map(|(i, _)| i);
+    let lumo = spin()
+        .filter(|(_, o)| o.occupation < 0.5)
+        .min_by(|a, b| a.1.energy.total_cmp(&b.1.energy))
+        .map(|(i, _)| i);
+
+    (homo, lumo)
+}
+
+/// E.g. "HOMO 43 · LUMO 44 · gap 2.87 eV", one-based.
+fn frontier_text(w: &Wavefunction, beta: bool) -> String {
+    let (homo, lumo) = frontier(w, beta);
+    let mut parts = Vec::new();
+    if let Some(h) = homo {
+        parts.push(format!("HOMO {}", h + 1));
+    }
+    if let Some(l) = lumo {
+        parts.push(format!("LUMO {}", l + 1));
+    }
+    if let (Some(h), Some(l)) = (homo, lumo) {
+        let gap = (w.orbitals[l].energy - w.orbitals[h].energy) * HARTREE_TO_EV;
+        parts.push(format!("gap {gap:.3} eV"));
+    }
+
+    parts.join(" · ")
+}
+
+/// E.g. "HOMO−1" or "LUMO+2", assuming energy order within each spin, as exporters write.
+fn frontier_label(w: &Wavefunction, i: usize) -> Option<String> {
+    let (homo, lumo) = frontier(w, w.orbitals[i].beta);
+    let offset = |label: &str, n: usize, sign: char| {
+        if n == 0 {
+            label.to_owned()
+        } else {
+            format!("{label}{sign}{n}")
+        }
+    };
+
+    match (homo, lumo) {
+        (Some(h), _) if i <= h => Some(offset("HOMO", h - i, '−')),
+        (_, Some(l)) if i >= l => Some(offset("LUMO", i - l, '+')),
+        _ => None,
+    }
+}
+
+/// Program, method, basis set, size, and electronic structure.
+fn details(item: &Item, ui: &mut Ui) {
+    let w = &item.data;
+    let origin = &item.origin;
+    let unrestricted = w.orbitals.iter().any(|o| o.beta);
+    let electrons: f64 = w.orbitals.iter().map(|o| o.occupation).sum();
+
+    egui::Grid::new("wavefunction_details")
+        .num_columns(2)
+        .spacing([12., 2.])
+        .show(ui, |ui| {
+            for (label, value) in [
+                ("Program", origin.program.map(str::to_owned)),
+                ("Method", origin.method.clone()),
+                ("Basis set", origin.basis.clone()),
+            ] {
+                ui.label(label);
+                match value {
+                    Some(value) => ui.strong(value),
+                    None => ui.label(RichText::new("Unknown").color(Color32::GRAY)),
+                };
+                ui.end_row();
+            }
+
+            ui.label("Size");
+            ui.label(summary(w));
+            ui.end_row();
+
+            ui.label("Electrons");
+            ui.label(format!(
+                "{} · {}",
+                number((electrons * 1e4).round() / 1e4),
+                if unrestricted {
+                    "unrestricted"
+                } else {
+                    "restricted"
+                }
+            ));
+            ui.end_row();
+
+            if unrestricted {
+                for (label, beta) in [("Frontier α", false), ("Frontier β", true)] {
+                    ui.label(label);
+                    ui.label(frontier_text(w, beta));
+                    ui.end_row();
+                }
+            } else {
+                ui.label("Frontier");
+                ui.label(frontier_text(w, false));
+                ui.end_row();
+            }
+        });
 }
 
 fn save_as(item: &Item, dialogs: &mut FileDialogs) {
@@ -53,23 +174,51 @@ fn save_as(item: &Item, dialogs: &mut FileDialogs) {
 /// Returns true when the user asks for a plot.
 fn controls(item: &mut Item, ui: &mut Ui) -> bool {
     let mut plot = false;
-    let w = &item.data;
-    ui.label(summary(w));
+    details(item, ui);
+    ui.separator();
 
-    let mut number = item.orbital + 1;
-    ui.horizontal(|ui| {
+    let w = &item.data;
+    let unrestricted = w.orbitals.iter().any(|o| o.beta);
+    let mut index = item.orbital + 1;
+    ui.horizontal_wrapped(|ui| {
         ui.label("Orbital");
-        ui.add(DragValue::new(&mut number).range(1..=w.orbitals.len()));
-        item.orbital = number - 1;
+        ui.add(DragValue::new(&mut index).range(1..=w.orbitals.len()));
+        item.orbital = index - 1;
+
         let o = &w.orbitals[item.orbital];
+        let mut tags: Vec<String> = frontier_label(w, item.orbital).into_iter().collect();
+        if unrestricted {
+            tags.push(if o.beta { "β" } else { "α" }.to_owned());
+        }
+        if !tags.is_empty() {
+            ui.strong(tags.join(" · "));
+        }
         ui.label(format!(
-            "{}    E = {:.8} Eh    Occupation = {}",
-            if o.beta { "Beta" } else { "Alpha" },
+            "E = {:.6} Eh ({:.3} eV)    Occupation {}",
             o.energy,
-            o.occupation
+            o.energy * HARTREE_TO_EV,
+            number(o.occupation)
         ));
+
+        // Within the selected orbital's spin.
+        let (homo, lumo) = frontier(w, o.beta);
+        for (label, target) in [("HOMO", homo), ("LUMO", lumo)] {
+            if let Some(target) = target
+                && ui
+                    .button(label)
+                    .on_hover_text(format!("Select orbital {}.", target + 1))
+                    .clicked()
+            {
+                item.orbital = target;
+            }
+        }
     });
-    ui.strong("Atomic basis coefficients");
+
+    ui.strong("MO coefficients by basis function");
+    ui.monospace(format!(
+        "{:>5}  {:>16}    {}",
+        "#", "Coefficient", "Atom · function"
+    ));
 
     // Fill the window, leaving room for the controls below (measured last frame).
     let below_id = ui.id().with("below_coefficients");
@@ -214,6 +363,10 @@ pub(in crate::ui) fn sidebar(state: &mut State, ui: &mut Ui) {
                     Color32::GRAY
                 };
 
+                let origin = item.origin.summary();
+                if !origin.is_empty() {
+                    ui.label(RichText::new(origin).color(color));
+                }
                 ui.label(RichText::new(summary(&item.data)).color(color));
             }
         });

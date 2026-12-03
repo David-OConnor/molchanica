@@ -15,7 +15,7 @@ use mol_defs::molecules::{
 use na_seq::{AminoAcid, Element::Hydrogen};
 
 use crate::{
-    drawing::{MoleculeView, atoms_bonds::BALL_RADIUS_WATER_O},
+    drawing::{MoleculeView, atoms_bonds::BALL_RADIUS_WATER_O, peptide::water_shown},
     mol_editor::sync_md,
     mol_manip,
     mol_manip::{ManipMode, ManipTarget},
@@ -107,6 +107,25 @@ impl Selection {
         }
     }
 
+    pub(crate) fn selected_atoms(&self, kind: MolType, index: usize) -> &[usize] {
+        match (self, kind) {
+            (Self::AtomLig((m, a)), MolType::Ligand)
+            | (Self::AtomNucleicAcid((m, a)), MolType::NucleicAcid)
+            | (Self::AtomLipid((m, a)), MolType::Lipid)
+                if *m == index =>
+            {
+                std::slice::from_ref(a)
+            }
+            (Self::AtomsLig((m, atoms)), MolType::Ligand) if *m == index => atoms,
+            (Self::Atoms(groups), _)
+                if groups.len() == 1 && groups[0].mol_type == kind && groups[0].mol_i == index =>
+            {
+                &groups[0].atoms
+            }
+            _ => &[],
+        }
+    }
+
     pub fn from_bond(mol_type: MolType, mol_i: usize, bond_i: usize) -> Self {
         match mol_type {
             MolType::Peptide => Self::BondPeptide(bond_i),
@@ -159,11 +178,14 @@ fn pep_atom_radius(ui: &StateUi, atom: &Atom) -> Option<f32> {
     }
 
     if atom.role == Some(AtomRole::Water) {
-        return matches!(
-            ui.mol_view_peptide,
-            MoleculeView::Sticks | MoleculeView::BallAndStick
-        )
-        .then_some(BALL_RADIUS_WATER_O);
+        if !water_shown(ui.mol_view_peptide, &ui.visibility) {
+            return None;
+        }
+
+        // Only the oxygen is drawn as a water ball.
+        if atom.element != Hydrogen {
+            return Some(BALL_RADIUS_WATER_O);
+        }
     }
 
     pick::atom_radius(ui.mol_view_peptide, atom)
@@ -171,6 +193,11 @@ fn pep_atom_radius(ui: &StateUi, atom: &Atom) -> Option<f32> {
 
 /// Pick radius for a peptide bond, per the view it's drawn with.
 fn pep_bond_radius(ui: &StateUi, bond: &Bond, atom_0: &Atom, atom_1: &Atom) -> Option<f32> {
+    let water = atom_0.role == Some(AtomRole::Water) || atom_1.role == Some(AtomRole::Water);
+    if water && !water_shown(ui.mol_view_peptide, &ui.visibility) {
+        return None;
+    }
+
     let view = if is_lig_atom(atom_0) || is_lig_atom(atom_1) {
         ui.mol_view.non_peptide_or_default()
     } else {
@@ -314,13 +341,7 @@ pub fn find_sel_from_cursor_ray(
             if !lig_atom && ui.visibility.hide_sidechains && role == AtomRole::Sidechain {
                 continue;
             }
-            if role == AtomRole::Water
-                && (ui.visibility.hide_water
-                    || matches!(
-                        ui.mol_view_peptide,
-                        MoleculeView::SpaceFill | MoleculeView::Backbone
-                    ))
-            {
+            if role == AtomRole::Water && !water_shown(ui.mol_view_peptide, &ui.visibility) {
                 continue;
             }
         }
@@ -329,7 +350,8 @@ pub fn find_sel_from_cursor_ray(
             continue;
         }
 
-        if ui.visibility.hide_hetero && atom.hetero {
+        // Water toggles separately from hetero.
+        if ui.visibility.hide_hetero && atom.hetero && atom.role != Some(AtomRole::Water) {
             continue;
         }
 

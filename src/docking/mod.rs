@@ -18,7 +18,7 @@ use lin_alg::{f32::Vec3 as Vec3F32, f64::Vec3};
 use mol_defs::molecules::{peptide::MoleculePeptide, small::MoleculeSmall};
 
 use crate::{
-    md::{filter_peptide_atoms, run_dynamics_blocking},
+    md::{PeptideMdResidues, filter_peptide_atoms, run_dynamics_blocking},
     state::State,
 };
 
@@ -210,7 +210,8 @@ fn build_dynamics_docking(
 
     // Filter out hetero atoms.
     let residues: Vec<_> = pep.residues.iter().map(|r| r.to_generic()).collect();
-    let (pep_atoms, set) = filter_peptide_atoms(&pep.common, &residues, &[], None);
+    let (pep_atoms, set) =
+        filter_peptide_atoms(&pep.common, &PeptideMdResidues::all(residues), &[], None);
 
     // todo: Let's try using all peptide atoms, but assigning certain
     // todo AtomsDynamics to be static and bonded only.

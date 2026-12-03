@@ -11,8 +11,7 @@ use crate::{
     md::{trajectory::set_viewed, viewer, viewer::ViewerMolecule},
     state::State,
     ui::{
-        COL_SPACING, COLOR_ACTION, COLOR_ACTIVE, COLOR_HIGHLIGHT, COLOR_REMOVE, ROW_SPACING,
-        highlighted_box,
+        COL_SPACING, COLOR_ACTION, COLOR_ACTIVE, COLOR_REMOVE, ROW_SPACING, highlighted_box,
         misc::{selector_box, selector_option, wrap_together},
         num_field,
         panels::md_gromacs::text_width,
@@ -951,7 +950,7 @@ pub(in crate::ui) fn viewer_mol_set(
 
         ui.add_space(COL_SPACING);
         ui.label("Force field:");
-        crate::force_fields::selector(state, ui, "sidebar_force_field", true, true);
+        crate::md::force_fields::selector(state, ui, "sidebar_force_field", true, true);
     });
 
     if empty {

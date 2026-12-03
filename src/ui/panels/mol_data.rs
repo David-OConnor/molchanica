@@ -14,6 +14,7 @@ use lin_alg::f64::Vec3;
 use mol_defs::molecules::{
     Atom, Bond, MolGenericRef, MolGenericRefMut, MolIdent, MolType, PeptideIdent, Residue,
     aa_color,
+    common::PartialChargeType,
     nucleic_acid::NucleicAcidType,
     pocket::{POCKET_DIST_THRESH_DEFAULT, Pocket},
 };
@@ -44,8 +45,10 @@ use crate::{
 };
 
 /// `posit_override` is for example, relative atom positions, such as a positioned ligand.
+/// `q_type` is the molecule's partial charge type.
 fn disp_atom_data(
     atom: &Atom,
+    q_type: Option<PartialChargeType>,
     residues: &[Residue],
     posit_override: Option<Vec3>,
     ui: &mut Ui,
@@ -121,8 +124,10 @@ fn disp_atom_data(
             CHARGE_MAP_MAX,
         ));
 
+        let q_type = q_type.map(|t| format!(" ({t})")).unwrap_or_default();
+
         // todo: In some cases, this is getting rendered over the initial text? EGUI error?
-        label!(ui, format!("{plus}q: {q:.2}"), color);
+        label!(ui, format!("{plus}q: {q:.2}{q_type}"), color);
     }
 }
 
@@ -236,7 +241,15 @@ pub(in crate::ui) fn selected_data_mol_editor(state: &State, selection: &Selecti
                 .copied()
                 .unwrap_or(atom.posit);
 
-            disp_atom_data(atom, &[], Some(posit), ui, false, true);
+            disp_atom_data(
+                atom,
+                mol.common.partial_charge_type,
+                &[],
+                Some(posit),
+                ui,
+                false,
+                true,
+            );
         }
         Selection::AtomsLig((_, atom_is)) => {
             ui.label(format!("{} atoms |", atom_is.len()));
@@ -252,7 +265,15 @@ pub(in crate::ui) fn selected_data_mol_editor(state: &State, selection: &Selecti
                     .copied()
                     .unwrap_or(atom.posit);
 
-                disp_atom_data(atom, &[], Some(posit), ui, false, false);
+                disp_atom_data(
+                    atom,
+                    mol.common.partial_charge_type,
+                    &[],
+                    Some(posit),
+                    ui,
+                    false,
+                    false,
+                );
                 ui.label("|");
             }
         }
@@ -297,7 +318,15 @@ pub(in crate::ui) fn selected_data(state: &State, selection: &Selection, ui: &mu
                 }
 
                 let atom = &mol.common.atoms[*sel_i];
-                disp_atom_data(atom, &mol.residues, None, ui, true, true);
+                disp_atom_data(
+                    atom,
+                    mol.common.partial_charge_type,
+                    &mol.residues,
+                    None,
+                    ui,
+                    true,
+                    true,
+                );
             }
             Selection::AtomsPeptide(atom_is) => {
                 let Some(mol) = state
@@ -315,7 +344,15 @@ pub(in crate::ui) fn selected_data(state: &State, selection: &Selection, ui: &mu
                     };
                     let posit = mol.common.atom_posits[*atom_i];
 
-                    disp_atom_data(atom, &mol.residues, Some(posit), ui, false, false);
+                    disp_atom_data(
+                        atom,
+                        mol.common.partial_charge_type,
+                        &mol.residues,
+                        Some(posit),
+                        ui,
+                        false,
+                        false,
+                    );
 
                     ui.label("|");
                 }
@@ -330,7 +367,15 @@ pub(in crate::ui) fn selected_data(state: &State, selection: &Selection, ui: &mu
                 };
                 let posit = mol.common.atom_posits[*atom_i];
 
-                disp_atom_data(atom, &[], Some(posit), ui, false, true);
+                disp_atom_data(
+                    atom,
+                    mol.common.partial_charge_type,
+                    &[],
+                    Some(posit),
+                    ui,
+                    false,
+                    true,
+                );
             }
             // todo: Update A/R
             Selection::AtomsLig((mol_i, atom_is)) => {
@@ -346,7 +391,15 @@ pub(in crate::ui) fn selected_data(state: &State, selection: &Selection, ui: &mu
                     };
                     let posit = mol.common.atom_posits[*atom_i];
 
-                    disp_atom_data(atom, &[], Some(posit), ui, false, false);
+                    disp_atom_data(
+                        atom,
+                        mol.common.partial_charge_type,
+                        &[],
+                        Some(posit),
+                        ui,
+                        false,
+                        false,
+                    );
                     ui.label("|");
                 }
             }
@@ -361,7 +414,15 @@ pub(in crate::ui) fn selected_data(state: &State, selection: &Selection, ui: &mu
                 };
                 let posit = mol.common.atom_posits[*atom_i];
 
-                disp_atom_data(atom, &mol.residues, Some(posit), ui, true, true);
+                disp_atom_data(
+                    atom,
+                    mol.common.partial_charge_type,
+                    &mol.residues,
+                    Some(posit),
+                    ui,
+                    true,
+                    true,
+                );
             }
             Selection::ResiduesNucleicAcid((mol_i, indices)) => {
                 if let [i] = indices.as_slice() {
@@ -386,7 +447,15 @@ pub(in crate::ui) fn selected_data(state: &State, selection: &Selection, ui: &mu
                 };
                 let posit = mol.common.atom_posits[*atom_i];
 
-                disp_atom_data(atom, &mol.residues, Some(posit), ui, true, true);
+                disp_atom_data(
+                    atom,
+                    mol.common.partial_charge_type,
+                    &mol.residues,
+                    Some(posit),
+                    ui,
+                    true,
+                    true,
+                );
             }
             // todo DRY
             Selection::AtomPocket((mol_i, atom_i)) => {
@@ -399,7 +468,15 @@ pub(in crate::ui) fn selected_data(state: &State, selection: &Selection, ui: &mu
                 };
                 let posit = mol.common.atom_posits[*atom_i];
 
-                disp_atom_data(atom, &[], Some(posit), ui, true, true);
+                disp_atom_data(
+                    atom,
+                    mol.common.partial_charge_type,
+                    &[],
+                    Some(posit),
+                    ui,
+                    true,
+                    true,
+                );
             }
             Selection::Residue(sel_i) => {
                 if let Some(mol) = state

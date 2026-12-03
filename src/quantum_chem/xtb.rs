@@ -364,7 +364,7 @@ pub fn launch_md(state: &mut State) {
     handle_success(&mut state.ui, msg);
 }
 
-pub(super) fn trajectory_snapshots(
+pub(crate) fn trajectory_snapshots(
     frames: impl IntoIterator<Item = XtbFrame>,
 ) -> Vec<Arc<Snapshot>> {
     frames

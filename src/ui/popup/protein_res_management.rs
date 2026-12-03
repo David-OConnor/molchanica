@@ -1,5 +1,9 @@
+use std::collections::HashSet;
+
 use bio_files::ResidueType;
-use egui::{Button, Color32, ComboBox, Grid, RichText, ScrollArea, TextEdit, Ui, vec2};
+use egui::{
+    Button, Color32, ComboBox, Grid, PopupCloseBehavior, RichText, ScrollArea, TextEdit, Ui, vec2,
+};
 use graphics::{ControlScheme, EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::{
@@ -60,6 +64,84 @@ fn res_matches_search(query: &str, res: &Residue, chain: &str) -> bool {
     }
 
     true
+}
+
+/// Whether the Hetero / Amino acid / Both filter lists this residue. Never lists water.
+fn res_in_type_filter(mol: &MoleculePeptide, res_i: usize, filter: ResMgmtFilter) -> bool {
+    let res = &mol.residues[res_i];
+    if res.atoms.is_empty() || res.res_type == ResidueType::Water {
+        return false;
+    }
+
+    match filter {
+        ResMgmtFilter::Hetero => mol.is_ligand_res(res_i),
+        ResMgmtFilter::AminoAcid => !mol.is_ligand_res(res_i),
+        ResMgmtFilter::Both => true,
+    }
+}
+
+/// Lists chains with residues in the type filter; unchecked ones aren't listed in the table.
+fn chain_filter(
+    mol: &MoleculePeptide,
+    filter: ResMgmtFilter,
+    excluded: &mut HashSet<String>,
+    ui: &mut Ui,
+) {
+    let mut chain_ids: Vec<&str> = Vec::new();
+    for (i, res) in mol.residues.iter().enumerate() {
+        let id = res_chain_id(mol, res);
+        if res_in_type_filter(mol, i, filter) && !chain_ids.contains(&id) {
+            chain_ids.push(id);
+        }
+    }
+    chain_ids.sort_unstable();
+
+    let shown: Vec<&str> = chain_ids
+        .iter()
+        .copied()
+        .filter(|id| !excluded.contains(*id))
+        .collect();
+    let text = if shown.len() == chain_ids.len() {
+        "All chains".to_owned()
+    } else if shown.is_empty() {
+        "No chains".to_owned()
+    } else {
+        format!("Chains {}", shown.join(", "))
+    };
+
+    ComboBox::from_id_salt("res_mgmt_chains")
+        .selected_text(text)
+        .height(400.)
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .show_ui(ui, |ui| {
+            if ui.button("All").clicked() {
+                excluded.clear();
+            }
+
+            for &id in &chain_ids {
+                ui.horizontal(|ui| {
+                    let mut listed = !excluded.contains(id);
+                    if ui.checkbox(&mut listed, id).changed() {
+                        if listed {
+                            excluded.remove(id);
+                        } else {
+                            excluded.insert(id.to_owned());
+                        }
+                    }
+
+                    if ui
+                        .small_button("Only")
+                        .on_hover_text("List only this chain.")
+                        .clicked()
+                    {
+                        excluded.extend(chain_ids.iter().map(|c| c.to_string()));
+                        excluded.remove(id);
+                    }
+                });
+            }
+        })
+        .response
+        .on_hover_text("Limit the table to these chains.");
 }
 
 /// A visibility toggle per chain. Returns the index of the chain clicked.
@@ -137,6 +219,14 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
                 .hint_text("Search name, number, chain")
                 .desired_width(200.),
         );
+
+        ui.add_space(COL_SPACING / 2.);
+        chain_filter(
+            mol,
+            state.ui.popup.res_mgmt_filter,
+            &mut state.ui.popup.res_mgmt_chains_excluded,
+            ui,
+        );
     });
     ui.add_space(ROW_SPACING / 2.);
 
@@ -163,23 +253,18 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
 
     let filter = state.ui.popup.res_mgmt_filter;
     let search = state.ui.popup.res_mgmt_search.to_lowercase();
+    let chains_excluded = &state.ui.popup.res_mgmt_chains_excluded;
 
     let mut residues: Vec<_> = mol
         .residues
         .iter()
         .enumerate()
         .filter(|(i, res)| {
-            if res.atoms.is_empty() || res.res_type == ResidueType::Water {
-                return false;
-            }
+            let chain = res_chain_id(mol, res);
 
-            let in_filter = match filter {
-                ResMgmtFilter::Hetero => mol.is_ligand_res(*i),
-                ResMgmtFilter::AminoAcid => !mol.is_ligand_res(*i),
-                ResMgmtFilter::Both => true,
-            };
-
-            in_filter && res_matches_search(&search, res, res_chain_id(mol, res))
+            res_in_type_filter(mol, *i, filter)
+                && !chains_excluded.contains(chain)
+                && res_matches_search(&search, res, chain)
         })
         .map(|(i, _)| i)
         .collect();

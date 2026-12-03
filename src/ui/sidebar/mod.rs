@@ -10,7 +10,7 @@ use mol_defs::molecules::{
 
 use crate::{
     button,
-    cam::{VIEW_DIR_FRONT, move_mol_to_cam, reset_camera},
+    cam::{VIEW_DIR_FRONT, in_front_of_cam, move_mol_to_cam, reset_camera},
     compute_caps,
     file_io::{save_mol, sequence::save_seq_dialog},
     label,
@@ -22,7 +22,7 @@ use crate::{
         viewer,
         viewer::ViewerMolSet,
     },
-    mol_manip::{ManipMode, ManipTarget, active_target, set_manip},
+    mol_manip::{self, ManipMode, ManipTarget, active_target, set_manip},
     pocket_render::PocketRender,
     properties::{crystal, logp, sol_shrinking_box, water_sol, water_sol_mix},
     state::{MetadataTarget, OperatingMode, State},
@@ -192,12 +192,13 @@ fn manip_toolbar(
             }
 
             // ✥ doesn't work in EGUI.
-            if button!(
-                ui,
-                "↔",
-                color_move,
-                "M: move. Drag an axis or plane. X/Y/Z and a number: Å. Shift: fine. Ctrl: snap. Enter: accept. Esc: cancel."
-            ).clicked() {
+            let move_mode = ManipMode::Move(target);
+            let atom_pull = mol_manip::atom_pull_mode(state, move_mode);
+            let can_move = !atom_pull || mol_manip::pull_atom(state, move_mode).is_some();
+            if ui.add_enabled(can_move, egui::Button::new(RichText::new("↔").color(color_move)))
+                .on_hover_text("M: move. Drag an axis or plane. X/Y/Z and a number: Å. Shift: fine. Ctrl: snap. Enter: accept. Esc: cancel.")
+                .on_disabled_hover_text("Right-click an unpinned atom of the active molecule to pull it.")
+                .clicked() {
                 set_manip(state, scene, redraw, &mut false,
                           ManipMode::Move(target), engine_updates);
             }
@@ -214,19 +215,36 @@ fn manip_toolbar(
             }
         }
 
-        if crate::mol_manip::imd_supported(target) {
-            let enabled = state.volatile.mol_manip.imd_enabled;
+        if mol_manip::imd_supported(target) {
+            let enabled = state.ui.imd_enabled;
             let color = if enabled { COLOR_ACTIVE } else { COLOR_INACTIVE };
-            if button!(ui, "IMD", color, "Move or rotate flexibly against visible molecules using Amber forces.").clicked() {
+            if button!(ui, "IMD", color, "Right-click an unpinned atom and press M to pull it. R rotates the molecule. Both use Amber forces.").clicked() {
                 crate::mol_manip::finish_drag(state, redraw);
                 state.volatile.mol_manip.numeric.clear();
-                state.volatile.mol_manip.imd_enabled = !enabled;
+                state.ui.imd_enabled = !enabled;
+                if let ManipTarget::Mol(kind, _) = target { redraw.set(kind); }
+                let mode = state.volatile.mol_manip.mode;
+                if mol_manip::atom_pull_mode(state, mode) && mol_manip::pull_atom(state, mode).is_none() {
+                    mol_manip::end_transform(state, scene, false, redraw, engine_updates);
+                }
             }
         }
 
         // The rest are for molecules only.
-        let ManipTarget::Mol(active_mol_type, active_mol_i) = target else {
-            return;
+        let (active_mol_type, active_mol_i) = match target {
+            ManipTarget::Mol(mol_type, i) => (mol_type, i),
+            ManipTarget::Volume(i) => {
+                if button!(
+                    ui,
+                    "Move to cam",
+                    COLOR_HIGHLIGHT,
+                    "Move the volume map to be a short distance in front of the camera."
+                ).clicked() {
+                    state.volumes.move_to(i, in_front_of_cam(&scene.camera));
+                }
+
+                return;
+            }
         };
 
         let mut pocket_mesh_stale = false;
@@ -359,6 +377,24 @@ fn manip_toolbar(
             pocket.regen_mesh_vol(&mut scene.meshes, engine_updates);
         }
     });
+
+    if state.ui.imd_enabled
+        && let Some(target @ ManipTarget::Mol(kind, i)) = active_target(state)
+        && mol_manip::imd_supported(target)
+    {
+        if let Some(mol) = state.get_mol(kind, i) {
+            let selected = state.ui.selection.selected_atoms(kind, i);
+            let pinned = mol_manip::pinned_atoms(state, (kind, i));
+            let action = ui
+                .horizontal(|ui| {
+                    crate::ui::util::pin_controls(ui, selected, pinned, &mol.common().atoms)
+                })
+                .inner;
+            if let Some((atoms, pin)) = action {
+                mol_manip::set_pins(state, (kind, i), &atoms, pin, redraw);
+            }
+        }
+    }
 }
 
 /// Per-molecule functionality, lookups, popups etc. `mol_type` is `None` for sequences, which

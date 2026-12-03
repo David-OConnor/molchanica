@@ -93,7 +93,7 @@ pub struct State {
     /// Amber templates and GAFF2 data used for structural preparation and
     /// Amber-trained analysis. The selected display/MD family is separate.
     pub ff_param_set: FfParamSet,
-    pub force_fields: crate::force_fields::ForceFields,
+    pub force_fields: crate::md::force_fields::ForceFields,
     pub mol_specific_params: HashMap<String, ForceFieldParams>,
     pub templates: Templates,
     pub mol_editor: MolEditorState,
@@ -677,6 +677,7 @@ impl Default for AaSelection {
 /// Ui text fields and similar.
 #[derive(Default)]
 pub struct StateUi {
+    pub(crate) imd_enabled: bool,
     pub command_files: crate::ui::popup::command_files::CommandFiles,
     /// Last error from centering the slab.
     pub slab_error: String,
@@ -1030,6 +1031,8 @@ pub struct PopupState {
     pub res_mgmt_filter: ResMgmtFilter,
     /// Matches residue name, serial number, or chain.
     pub res_mgmt_search: String,
+    /// Chain IDs the residue management popup doesn't list.
+    pub res_mgmt_chains_excluded: HashSet<String>,
     /// Adding a ligand to a protein. `Some` while that popup is open.
     pub lig_attach: Option<LigAttachUi>,
     pub parquet_db: bool,

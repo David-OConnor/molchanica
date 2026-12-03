@@ -25,8 +25,11 @@ use mol_defs::{
 };
 
 use crate::{
-    gromacs::{make_gromacs_input, molecule_input_from_packed_copies},
-    md::{MdBackend, build_dynamics, run_dynamics_blocking, setup_mols_dyn},
+    md::{
+        MdBackend, build_dynamics,
+        gromacs::{make_gromacs_input, molecule_input_from_packed_copies},
+        run_dynamics_blocking, setup_mols_dyn,
+    },
     properties::{
         AMU_A3_TO_G_CM3, io_error, mean, min_image, mol_bounding_radius, prepare_mol_for_md,
     },

@@ -26,8 +26,7 @@ use serde_json::{Value, json};
 
 use crate::external_tools::{
     RunControl, Tool, find_executable, paths::find_on_path, process::run_tool_with_io,
-    process_executables_dir,
-    run_tool_logged, shared_adapter::AdapterResult,
+    process_executables_dir, run_tool_logged, shared_adapter::AdapterResult,
 };
 
 /// The base name of every run's files: ORCA names its outputs after the input.
@@ -203,6 +202,7 @@ macro_rules! keyword_enum {
         }
     };
 }
+pub(crate) use keyword_enum;
 
 keyword_enum! {
     /// The calculation ORCA runs.
@@ -728,6 +728,11 @@ impl OrcaParams {
             blocks.push("%output\n  Print[P_Mayer] 1\nend".into());
             blocks.push("%method\n  Mayer_BondOrderThresh 0.0\nend".into());
         }
+        // ORCA runs xTB in the bundled xtb program, so the GBW holds no basis for orca_2mkl.
+        // xtb writes `input.molden.input` itself instead.
+        if self.plots.wavefunction && is_xtb(self.method()) {
+            blocks.push("%xtb\n  XTBINPUTSTRING2 \"--molden\"\nend".into());
+        }
 
         let optimizes = matches!(
             self.task,
@@ -1040,15 +1045,15 @@ impl OrcaJob {
     }
 }
 
-/// `<process_executables>/results/orca/<timestamp>-<pid>`, created fresh.
-fn create_results_dir() -> io::Result<PathBuf> {
+/// `<process_executables>/results/<slug>/<timestamp>-<pid>`, created fresh.
+pub(crate) fn create_results_dir(slug: &str) -> io::Result<PathBuf> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let directory = process_executables_dir()?
         .join("results")
-        .join("orca")
+        .join(slug)
         .join(format!("{stamp}-{}", std::process::id()));
 
     fs::create_dir_all(&directory)?;
@@ -1105,7 +1110,10 @@ fn check_mpi(orca: &Path, input: &str) -> io::Result<()> {
     }
 
     let (program, install) = if cfg!(windows) {
-        ("mpiexec", "Install Microsoft MPI (`winget install Microsoft.msmpi`)")
+        (
+            "mpiexec",
+            "Install Microsoft MPI (`winget install Microsoft.msmpi`)",
+        )
     } else {
         ("mpirun", "Install Open MPI")
     };
@@ -1125,7 +1133,7 @@ pub fn run(job: OrcaJob, control: &RunControl) -> io::Result<AdapterResult> {
     let executable = find_executable(Tool::Orca)?;
     check_mpi(&executable, &job.input)?;
 
-    let directory = create_results_dir()?;
+    let directory = create_results_dir("orca")?;
     let input = directory.join(format!("{BASE}.inp"));
     let output = directory.join(format!("{BASE}.out"));
     fs::write(&input, &job.input)?;
@@ -1162,7 +1170,11 @@ pub fn run(job: OrcaJob, control: &RunControl) -> io::Result<AdapterResult> {
     }
 
     let mut details = parse_output(&text);
+    let molden = directory.join(format!("{BASE}.molden.input"));
+    let nonempty = |path: &Path| fs::metadata(path).is_ok_and(|m| m.len() > 0);
+    // Skipped when xtb already wrote it.
     if job.input.lines().any(|line| line.trim() == MOLDEN_REQUEST)
+        && !nonempty(&molden)
         && directory.join(format!("{BASE}.gbw")).is_file()
     {
         control.set_note("Exporting orbital coefficients");
@@ -1178,9 +1190,13 @@ pub fn run(job: OrcaJob, control: &RunControl) -> io::Result<AdapterResult> {
         if control.is_abort_requested() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Run cancelled"));
         }
+        // A failed export can leave an empty file, which would look loadable.
+        if !nonempty(&molden) {
+            let _ = fs::remove_file(&molden);
+        }
         if let Err(error) = export {
             details["orbital_warning"] = json!(format!("Orbital export: {error}"));
-        } else if !directory.join("input.molden.input").is_file() {
+        } else if !molden.is_file() {
             details["orbital_warning"] =
                 json!("ORCA produced no Molden file. See orbital-export.log.");
         }
@@ -1195,6 +1211,9 @@ pub fn run(job: OrcaJob, control: &RunControl) -> io::Result<AdapterResult> {
             details["plot_warning"] = json!(format!("Electrostatic potential cube: {error}"));
         }
     }
+
+    // ORCA writes `input.xyz` on every run; only these tasks move atoms.
+    let moves_atoms = job.geometry_file.is_some();
 
     let geometry = job
         .geometry_file
@@ -1222,6 +1241,7 @@ pub fn run(job: OrcaJob, control: &RunControl) -> io::Result<AdapterResult> {
     details["run_log_dir"] = json!(directory);
     details["output_files"] = json!(files);
     details["final_geometry"] = json!(geometry);
+    details["moves_atoms"] = json!(moves_atoms);
     if let Some(target) = &job.target {
         details["molecule"] = target.to_json();
     }
@@ -1297,7 +1317,7 @@ fn export_esp_cube(
     Ok(())
 }
 
-fn collect_files(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+pub(crate) fn collect_files(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -1440,7 +1460,7 @@ fn write_output_geometry(text: &str, directory: &Path) -> io::Result<Option<Path
 }
 
 /// The first number on the last line containing `marker`, after the marker.
-fn last_number_after(text: &str, marker: &str) -> Option<f64> {
+pub(crate) fn last_number_after(text: &str, marker: &str) -> Option<f64> {
     let line = text.lines().rev().find(|line| line.contains(marker))?;
     let rest = &line[line.find(marker)? + marker.len()..];
 
@@ -1452,7 +1472,7 @@ fn last_number_after(text: &str, marker: &str) -> Option<f64> {
 }
 
 /// The section after the last line containing `header`.
-fn last_section<'a>(text: &'a str, header: &str) -> Option<std::str::Lines<'a>> {
+pub(crate) fn last_section<'a>(text: &'a str, header: &str) -> Option<std::str::Lines<'a>> {
     let start = text.rfind(header)?;
     let mut lines = text[start..].lines();
     lines.next();

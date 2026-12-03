@@ -382,10 +382,23 @@ pub(crate) fn bond_extent_radius(bond_type: BondType, mol_type: MolType, to_hydr
     }
 }
 
+// Non-integer bond order ranges, for drawing. Aromatic spans delocalized bonds, e.g.
+// benzene (Wiberg ~1.43, Mayer ~1.38), carboxylates, and nitro groups.
+const NON_INT_AR_MIN: f32 = 1.3;
+const NON_INT_DOUBLE_MIN: f32 = 1.7;
+const NON_INT_TRIPLE_MIN: f32 = 2.5;
+
+/// The bond type whose mesh we draw. Maps non-integer orders to the nearest drawable type.
 pub(crate) fn bond_mesh_type(bond: &Bond) -> BondType {
-    match bond.discrete_type() {
-        BondType::Quadruple if bond.bond_type == BondType::NonInteger => BondType::Triple,
-        kind => kind,
+    if bond.bond_type != BondType::NonInteger {
+        return bond.bond_type;
+    }
+
+    match bond.order() {
+        o if o >= NON_INT_TRIPLE_MIN => BondType::Triple,
+        o if o >= NON_INT_DOUBLE_MIN => BondType::Double,
+        o if o >= NON_INT_AR_MIN => BondType::Aromatic,
+        _ => BondType::Single,
     }
 }
 
