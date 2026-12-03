@@ -11,7 +11,7 @@ use std::{
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[cfg(feature = "adme")]
@@ -29,8 +29,8 @@ use graphics::{ControlScheme, EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::{
     molecules::{
-        Atom, Bond, MolGenericRef, MolIdent, MolType, MoleculeGeneric,
-        PHARMACOPHORE_POCKET_ATOMS_KEY, POCKET_METADATA_KEY,
+        Atom, Bond, MolGenericRef, MolIdent, MolType, MoleculeGeneric, NAME_KEY, NAME_KEY_MMCIF,
+        NOTES_KEY_MMCIF, NOTES_KEY_SDF, PHARMACOPHORE_POCKET_ATOMS_KEY, POCKET_METADATA_KEY,
         common::{MoleculeCommon, bonds_avail},
         lipid::MoleculeLipid,
         nucleic_acid::{MoleculeNucleicAcid, NucleicAcidType},
@@ -187,6 +187,127 @@ pub(crate) struct SessionRestoreItem {
     pub payload: SessionRestorePayload,
 }
 
+/// How long name and notes edits must pause before they're written to the molecule's file.
+const NAME_NOTES_SAVE_DELAY: Duration = Duration::from_secs(1);
+
+/// A name or notes edit not yet written to its molecule's file.
+pub struct PendingNameNotes {
+    pub mol: (MolType, usize),
+    /// Guards against writing to another molecule's file, if indices shift before the write.
+    pub path: PathBuf,
+    pub changed: Instant,
+}
+
+fn set_sdf_name_notes(text: &str, common: &MoleculeCommon) -> String {
+    let name = common.name.as_deref().unwrap_or_default();
+    let text = bio_files::set_sdf_data_item(text, NAME_KEY, name);
+
+    bio_files::set_sdf_data_item(&text, NOTES_KEY_SDF, &common.notes)
+}
+
+fn set_mol2_name_notes(text: &str, common: &MoleculeCommon) -> String {
+    let name = common.name.as_deref().unwrap_or_default();
+    let text = bio_files::set_mol2_metadata(text, NAME_KEY, name);
+
+    bio_files::set_mol2_comment(&text, &common.notes)
+}
+
+fn set_cif_name_notes(text: &str, common: &MoleculeCommon) -> String {
+    let name = common.name.as_deref().unwrap_or_default();
+    let text = bio_files::set_cif_item(text, NAME_KEY_MMCIF, name);
+
+    bio_files::set_cif_item(&text, NOTES_KEY_MMCIF, &common.notes)
+}
+
+/// Write a molecule's name and notes into its file, leaving the rest of the file as is. Skips
+/// downloaded molecules, and formats without these fields. Returns whether the file changed.
+fn save_name_notes(prefs_dir: &Path, common: &MoleculeCommon) -> io::Result<bool> {
+    let Some(path) = &common.path else {
+        return Ok(false);
+    };
+    if managed_mols::is_managed_path(prefs_dir, path) {
+        return Ok(false);
+    }
+
+    let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
+    let set_name_notes = match extension.to_str().unwrap_or_default() {
+        "sdf" | "mol" => set_sdf_name_notes,
+        "mol2" => set_mol2_name_notes,
+        "cif" => set_cif_name_notes,
+        _ => return Ok(false),
+    };
+
+    let text = fs::read_to_string(path)?;
+    let updated = set_name_notes(&text, common);
+    if updated == text {
+        return Ok(false);
+    }
+
+    managed_mols::write_atomically(path, |temp| fs::write(temp, &updated))?;
+
+    Ok(true)
+}
+
+/// Note a name or notes edit, for `flush_name_notes` to write to the molecule's file. An earlier
+/// edit to another molecule is written now.
+pub(crate) fn queue_name_notes(state: &mut State, mol: (MolType, usize)) {
+    if state
+        .volatile
+        .name_notes_pending
+        .as_ref()
+        .is_some_and(|p| p.mol != mol)
+    {
+        flush_name_notes(state, true);
+    }
+
+    let Some(path) = state
+        .get_mol(mol.0, mol.1)
+        .and_then(|m| m.common().path.clone())
+    else {
+        return;
+    };
+
+    state.volatile.name_notes_pending = Some(PendingNameNotes {
+        mol,
+        path,
+        changed: Instant::now(),
+    });
+}
+
+/// Write a queued name or notes edit once edits pause, or now if `force`. Run each frame, and on
+/// exit.
+pub(crate) fn flush_name_notes(state: &mut State, force: bool) {
+    let Some(pending) = &state.volatile.name_notes_pending else {
+        return;
+    };
+    if !force && pending.changed.elapsed() < NAME_NOTES_SAVE_DELAY {
+        return;
+    }
+
+    let Some(PendingNameNotes { mol, path, .. }) = state.volatile.name_notes_pending.take() else {
+        return;
+    };
+    let Some(mol) = state
+        .get_mol(mol.0, mol.1)
+        .filter(|m| m.common().path.as_ref() == Some(&path))
+    else {
+        return;
+    };
+
+    let filename = path.file_name().unwrap_or_default().to_string_lossy();
+    match save_name_notes(&state.volatile.prefs_dir, mol.common()) {
+        Ok(true) => handle_success(
+            &mut state.ui,
+            format!("Saved the name and notes to {filename}"),
+        ),
+        Ok(false) => (),
+        Err(e) => handle_err(
+            &mut state.ui,
+            format!("Could not save the name and notes to {filename}: {e}"),
+        ),
+    }
+}
+
 /// Load a Mol2, using file metadata and falling back to older managed manifests.
 fn mol_from_mol2(
     mol2: Mol2,
@@ -236,13 +357,15 @@ fn created_mol_from_mol2(
         .map(|b| Bond::from_generic(b, &atoms))
         .collect::<Result<_, _>>()?;
 
-    let common = MoleculeCommon::new(
+    let mut common = MoleculeCommon::new(
         mol2.ident,
         atoms,
         bonds,
         mol2.metadata,
         Some(path.to_owned()),
     );
+    common.take_name(NAME_KEY);
+    common.notes = mol2.comment.unwrap_or_default();
 
     Ok(match mol_type {
         MolType::NucleicAcid => {
@@ -914,7 +1037,7 @@ impl State {
                         "The active peptide has no source CIF data to save",
                     ));
                 };
-                fs::write(path, data)?;
+                fs::write(path, set_cif_name_notes(data, &mol.common))?;
                 OpenType::Peptide
             }
             "sdf" | "mol" => match self.active_mol() {

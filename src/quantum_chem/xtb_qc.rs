@@ -477,6 +477,8 @@ impl XtbJob {
 pub fn run(job: XtbJob, control: &RunControl) -> io::Result<AdapterResult> {
     let executable = find_executable(Tool::Xtb)?;
     let directory = create_results_dir("xtb")?;
+    control.set_directory(&directory);
+
     fs::write(directory.join(GEOMETRY), &job.xyz)?;
     if let Some(xcontrol) = &job.xcontrol {
         fs::write(directory.join(XCONTROL), xcontrol)?;

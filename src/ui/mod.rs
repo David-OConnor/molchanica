@@ -1227,6 +1227,10 @@ pub fn ui_handler(state: &mut State, ui: &mut Ui, scene: &mut Scene) -> EngineUp
     handle_scene_flags(state, scene, &mut updates);
     let query_was_pending = state.volatile.thread_receivers.query.is_some();
     handle_thread_rx(state, scene, &mut redraw, &mut updates);
+    crate::file_io::flush_name_notes(state, false);
+    if state.volatile.name_notes_pending.is_some() {
+        ui.request_repaint_after(Duration::from_millis(250));
+    }
     mdposit::show(state, scene, &mut updates, &mut redraw, ui.ctx());
     if query_was_pending && state.volatile.thread_receivers.query.is_none() {
         ui.request_repaint();

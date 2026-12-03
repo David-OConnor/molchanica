@@ -9,6 +9,7 @@ use egui::{
     Ui,
 };
 use egui_file_dialog::{FileDialogConfig, Filter};
+use lin_alg::f64::Vec3;
 use na_seq::Element;
 use serde_json::Value;
 
@@ -114,6 +115,8 @@ pub(in crate::ui::popup) struct OrcaForm {
     preview_source: Option<OrcaParams>,
     /// The geometry rows' elements, as of the preview.
     elements: Vec<Option<Element>>,
+    /// The geometry rows' positions, as of the preview. For measuring scan coordinates.
+    positions: Option<Vec<Vec3>>,
     geometry_source: Option<GeometrySource>,
 }
 
@@ -124,7 +127,10 @@ impl OrcaForm {
             InputMode::Parameters if self.params.geometry.trim().is_empty() => {
                 Some("Enter a geometry, or use the active molecule.")
             }
-            InputMode::Parameters => self.params.plot_error(),
+            InputMode::Parameters => self
+                .params
+                .irc_error(self.elements.len())
+                .or_else(|| self.params.plot_error()),
             InputMode::Text if self.text.trim().is_empty() => Some("Enter an ORCA input."),
             InputMode::Upload if self.input_file.trim().is_empty() => {
                 Some("Choose an ORCA input file.")
@@ -151,6 +157,29 @@ impl OrcaForm {
         self.params.geometry = rows;
         // The title may change with the geometry unchanged.
         self.preview_source = None;
+    }
+
+    pub fn set_irc_start(&mut self, geometry: &Path, hessian: PathBuf) -> std::io::Result<()> {
+        let xyz = std::fs::read_to_string(geometry)?;
+        let count = xyz
+            .lines()
+            .next()
+            .and_then(|line| line.trim().parse::<usize>().ok());
+        let rows = xyz.lines().skip(2).collect::<Vec<_>>().join("\n");
+        if count.is_none_or(|count| {
+            count == 0 || geometry_positions(&rows).is_none_or(|rows| rows.len() != count)
+        }) {
+            return Err(std::io::Error::other(
+                "The transition-state XYZ is invalid.",
+            ));
+        }
+
+        self.set_geometry(rows, "Transition state".into(), None, None);
+        self.params.irc_hessian = Some(hessian);
+        self.params.task = OrcaTask::Irc;
+        self.mode = InputMode::Parameters;
+
+        Ok(())
     }
 
     /// Where the geometry came from, while its elements still match.
@@ -183,6 +212,7 @@ impl OrcaForm {
         }
 
         self.elements = geometry_elements(&self.params.geometry);
+        self.positions = geometry_positions(&self.params.geometry);
         let text = self
             .params
             .make_input_abridged(self.title(), PREVIEW_MAX_ATOMS);
@@ -199,6 +229,7 @@ const PREVIEW_MAX_ATOMS: usize = 300;
 #[derive(Default)]
 pub(in crate::ui::popup) struct FormEvent {
     pub pick_file: bool,
+    pub pick_hessian: bool,
     /// Write the input text from the parameters.
     pub make_text: bool,
     /// Replace the geometry with these molecules'.
@@ -260,7 +291,9 @@ pub(in crate::ui::popup) fn form_ui(
                 .max_height(height)
                 .auto_shrink([true, false])
                 .show(ui, |ui| {
-                    if let Some(from) = parameters_ui(form, sources, two_columns, ui) {
+                    if let Some(from) =
+                        parameters_ui(form, sources, two_columns, &mut event.pick_hessian, ui)
+                    {
                         event.use_geometry = Some(from);
                     }
                 });
@@ -363,9 +396,10 @@ macro_rules! keyword_combo {
 pub(super) use keyword_combo;
 
 use crate::quantum_chem::orca::{
-    AuxBasis, BASIS_CATEGORIES, ChargeScheme, DftGrid, Dispersion, FreqKind, METHODS, MdThermostat,
-    MolTarget, OPT_THRESHOLDS, OrcaParams, OrcaTask, Reference, RiApprox, SOLVENTS, ScfAid,
-    ScfConv, Solvation, electron_count, geometry_elements,
+    AuxBasis, BASIS_CATEGORIES, ChargeScheme, DftGrid, Dispersion, FreqKind, IrcDirection,
+    MAX_SCAN_COORDS, METHODS, MdThermostat, MolTarget, OPT_THRESHOLDS, OrcaParams, OrcaTask,
+    Reference, RiApprox, SOLVENTS, ScanCoord, ScanKind, ScfAid, ScfConv, Solvation, electron_count,
+    geometry_elements, geometry_positions, round_to,
 };
 
 const DOCS: &str = "https://www.faccts.de/docs/orca/6.1/manual/contents";
@@ -382,12 +416,30 @@ pub(super) struct GeometryInfo {
     pub source: Option<(String, Option<f32>)>,
 }
 
+/// The geometry's atoms, for naming and measuring scan coordinates.
+struct Atoms<'a> {
+    elements: &'a [Option<Element>],
+    positions: Option<&'a [Vec3]>,
+}
+
+impl Atoms<'_> {
+    /// E.g. `O0`, as ORCA numbers atoms.
+    fn name(&self, index: u32) -> String {
+        match self.elements.get(index as usize) {
+            Some(Some(element)) => format!("{}{index}", element.to_letter()),
+            Some(None) => format!("#{index}"),
+            None => format!("{index}?"),
+        }
+    }
+}
+
 /// Every section, in two columns where there's room: what's computed on the left, and how on the
 /// right. Returns which molecules to take the geometry from, if a button for it was clicked.
 fn parameters_ui(
     form: &mut OrcaForm,
     sources: &GeometrySources,
     two_columns: bool,
+    pick_hessian: &mut bool,
     ui: &mut Ui,
 ) -> Option<GeometryFrom> {
     let geometry = GeometryInfo {
@@ -403,6 +455,10 @@ fn parameters_ui(
         .copied()
         .collect::<Option<Vec<_>>>()
         .and_then(electron_count);
+    let atoms = Atoms {
+        elements: &form.elements,
+        positions: form.positions.as_deref(),
+    };
     let params = &mut form.params;
 
     let use_geometry = if two_columns {
@@ -410,18 +466,20 @@ fn parameters_ui(
         // areas to the column.
         ui.columns_const(|[left, right]| {
             let clicked = left
-                .vertical(|ui| system_sections_ui(params, sources, &geometry, ui))
+                .vertical(|ui| {
+                    system_sections_ui(params, sources, &geometry, &atoms, pick_hessian, ui)
+                })
                 .inner;
             right.vertical(|ui| setup_sections_ui(params, ui));
             clicked
         })
     } else {
-        let clicked = system_sections_ui(params, sources, &geometry, ui);
+        let clicked = system_sections_ui(params, sources, &geometry, &atoms, pick_hessian, ui);
         setup_sections_ui(params, ui);
         clicked
     };
 
-    for warning in params.warnings(electrons) {
+    for warning in params.warnings(atoms.elements.len(), electrons) {
         ui.colored_label(COLOR_AMBER, warning);
     }
     if let Some(error) = params.plot_error() {
@@ -437,6 +495,8 @@ fn system_sections_ui(
     params: &mut OrcaParams,
     sources: &GeometrySources,
     geometry: &GeometryInfo,
+    atoms: &Atoms,
+    pick_hessian: &mut bool,
     ui: &mut Ui,
 ) -> Option<GeometryFrom> {
     let mut use_geometry = None;
@@ -468,7 +528,7 @@ fn system_sections_ui(
                 OrcaTask,
                 params.task.help()
             );
-            task_options_ui(params, ui);
+            task_options_ui(params, atoms, pick_hessian, ui);
 
             ui.horizontal(|ui| {
                 ui.label("Method").on_hover_text(
@@ -748,12 +808,22 @@ fn setup_sections_ui(params: &mut OrcaParams, ui: &mut Ui) {
         },
     );
 
-    let supports_mayer = params.supports_mayer_bond_orders();
-    ui.add_enabled(
-        supports_mayer,
-        egui::Checkbox::new(&mut params.mayer_bond_orders, "Mayer bond orders"),
-    )
-    .on_hover_text("Report Mayer orders for weak bonds too.");
+    ui.add_enabled_ui(params.supports_mayer_bond_orders(), |ui| {
+        ui.horizontal(|ui| {
+            let help = "Mayer bond orders below this aren't reported. ORCA's default is 0.1; \
+                lower it to follow bonds forming or breaking, e.g. in a scan.";
+            ui.label("Mayer bond-order threshold")
+                .on_hover_text(help)
+                .on_disabled_hover_text("Not reported by xTB, conformer searches, or MD.");
+            ui.add(
+                DragValue::new(&mut params.mayer_thresh)
+                    .range(0.0..=1.0)
+                    .speed(0.001)
+                    .max_decimals(4),
+            )
+            .on_hover_text(help);
+        });
+    });
 
     heading("orca", "Resources", "", ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -841,11 +911,8 @@ fn setup_sections_ui(params: &mut OrcaParams, ui: &mut Ui) {
 }
 
 /// Options that only apply to some tasks.
-fn task_options_ui(params: &mut OrcaParams, ui: &mut Ui) {
-    let optimizes = matches!(
-        params.task,
-        OrcaTask::Optimize | OrcaTask::OptFreq | OrcaTask::TransitionState
-    );
+fn task_options_ui(params: &mut OrcaParams, atoms: &Atoms, pick_hessian: &mut bool, ui: &mut Ui) {
+    let optimizes = params.task.optimizes();
     let freq = matches!(
         params.task,
         OrcaTask::OptFreq | OrcaTask::TransitionState | OrcaTask::Frequencies
@@ -854,30 +921,26 @@ fn task_options_ui(params: &mut OrcaParams, ui: &mut Ui) {
     ui.indent("orca_task_options", |ui| {
         if optimizes {
             ui.horizontal(|ui| {
-                if params.task != OrcaTask::TransitionState {
-                    ui.label("Convergence");
-                    ComboBox::from_id_salt("orca_opt_thresh")
-                        .selected_text(params.opt_thresh.to_string())
-                        .show_ui(ui, |ui| {
-                            for thresh in OPT_THRESHOLDS {
-                                ui.selectable_value(
-                                    &mut params.opt_thresh,
-                                    thresh,
-                                    thresh.to_string(),
-                                );
-                            }
-                        })
-                        .response
-                        .on_hover_text("Optimization convergence criteria. Tight for frequencies.");
-                    ui.add_space(8.);
-                }
+                ui.label("Convergence");
+                ComboBox::from_id_salt("orca_opt_thresh")
+                    .selected_text(params.opt_thresh.to_string())
+                    .show_ui(ui, |ui| {
+                        for thresh in OPT_THRESHOLDS {
+                            ui.selectable_value(&mut params.opt_thresh, thresh, thresh.to_string());
+                        }
+                    })
+                    .response
+                    .on_hover_text("Optimization convergence criteria. Tight for frequencies.");
+                ui.add_space(8.);
                 ui.label("Max steps")
                     .on_hover_text("Maximum optimization cycles. 0 for ORCA's default.");
                 ui.add(DragValue::new(&mut params.opt_max_iter).range(0..=10_000));
             });
         }
 
-        if freq {
+        if freq && params.numeric_frequencies_required() {
+            ui.label("Frequencies: numeric (xTB)");
+        } else if freq {
             keyword_combo!(
                 ui,
                 "Frequencies",
@@ -889,6 +952,8 @@ fn task_options_ui(params: &mut OrcaParams, ui: &mut Ui) {
         }
 
         match params.task {
+            OrcaTask::Scan => scan_ui(params, atoms, ui),
+            OrcaTask::Irc => irc_ui(params, atoms, pick_hessian, ui),
             OrcaTask::Charges => {
                 keyword_combo!(
                     ui,
@@ -934,6 +999,179 @@ fn task_options_ui(params: &mut OrcaParams, ui: &mut Ui) {
     });
 }
 
+fn irc_ui(params: &mut OrcaParams, atoms: &Atoms, pick_hessian: &mut bool, ui: &mut Ui) {
+    keyword_combo!(
+        ui,
+        "Direction",
+        "orca_irc_direction",
+        &mut params.irc_direction,
+        IrcDirection,
+        params.irc_direction.help()
+    );
+    ui.horizontal(|ui| {
+        ui.label("Max IRC steps per direction")
+            .on_hover_text("0 uses ORCA's default.");
+        ui.add(DragValue::new(&mut params.irc_max_iter).range(0..=10_000));
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Initial Hessian");
+        if ui.button("Choose Hessian…").clicked() {
+            *pick_hessian = true;
+        }
+        if let Some(path) = &params.irc_hessian {
+            if let Some(name) = path.file_name() {
+                ui.label(name.to_string_lossy())
+                    .on_hover_text(path.display().to_string());
+            }
+            if ui.small_button("Clear").clicked() {
+                params.irc_hessian = None;
+            }
+        } else {
+            ui.label("Calculate");
+        }
+    });
+
+    let max_index = atoms.elements.len().saturating_sub(1) as u32;
+    let mut remove = None;
+    for (i, [a, b]) in params.irc_bonds.iter_mut().enumerate() {
+        ui.push_id(("orca_irc_bond", i), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Monitor bond")
+                    .on_hover_text("Atom indices start at 0.");
+                ui.add(DragValue::new(a).range(0..=max_index));
+                ui.add(DragValue::new(b).range(0..=max_index));
+                ui.small(format!("{}–{}", atoms.name(*a), atoms.name(*b)));
+                if ui
+                    .small_button("✕")
+                    .on_hover_text("Remove this bond.")
+                    .clicked()
+                {
+                    remove = Some(i);
+                }
+            });
+        });
+    }
+    if let Some(i) = remove {
+        params.irc_bonds.remove(i);
+    }
+    if ui
+        .add_enabled(
+            max_index > 0 && params.irc_bonds.len() < 3,
+            Button::new("Add monitored bond"),
+        )
+        .clicked()
+    {
+        params.irc_bonds.push([0, 1]);
+    }
+}
+
+/// The coordinates a relaxed surface scan steps.
+fn scan_ui(params: &mut OrcaParams, atoms: &Atoms, ui: &mut Ui) {
+    let max_index = atoms.elements.len().saturating_sub(1) as u32;
+    let mut remove = None;
+
+    for (i, coord) in params.scan.iter_mut().enumerate() {
+        ui.push_id(("orca_scan", i), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let prev = coord.kind;
+                ComboBox::from_id_salt("kind")
+                    .selected_text(coord.kind.label())
+                    .width(80.)
+                    .show_ui(ui, |ui| {
+                        for kind in ScanKind::ALL {
+                            ui.selectable_value(&mut coord.kind, *kind, kind.label())
+                                .on_hover_text(kind.help());
+                        }
+                    });
+                if coord.kind != prev {
+                    coord.reset_range(atoms.positions);
+                }
+
+                ui.label("Atoms")
+                    .on_hover_text("Geometry row indices, from 0, as ORCA counts.");
+                for index in coord.atoms_mut() {
+                    ui.add(DragValue::new(index).range(0..=max_index));
+                }
+
+                let (range, speed) = match coord.kind {
+                    ScanKind::Bond => (0.1..=20., 0.01),
+                    ScanKind::Angle => (0.0..=180., 0.5),
+                    ScanKind::Dihedral => (-360.0..=360., 0.5),
+                };
+                let unit = coord.kind.unit();
+                ui.label("From");
+                ui.add(
+                    DragValue::new(&mut coord.start)
+                        .range(range.clone())
+                        .speed(speed)
+                        .suffix(unit),
+                );
+                ui.label("to");
+                ui.add(
+                    DragValue::new(&mut coord.end)
+                        .range(range)
+                        .speed(speed)
+                        .suffix(unit),
+                );
+                ui.label("Points")
+                    .on_hover_text("Including both ends. Each is a constrained optimization.");
+                ui.add(DragValue::new(&mut coord.steps).range(2..=500));
+
+                if ui
+                    .small_button("✕")
+                    .on_hover_text("Remove this coordinate.")
+                    .clicked()
+                {
+                    remove = Some(i);
+                }
+            });
+
+            let names: Vec<String> = coord.atoms().iter().map(|&i| atoms.name(i)).collect();
+            let names = names.join("–");
+            ui.horizontal(|ui| match atoms.positions.and_then(|p| coord.measure(p)) {
+                Some(value) => {
+                    ui.small(format!("{names}: now {value:.3}{}", coord.kind.unit()));
+                    if ui
+                        .small_button("Start here")
+                        .on_hover_text("Start the scan at the current value.")
+                        .clicked()
+                    {
+                        coord.start = round_to(value, 3);
+                    }
+                }
+                None => {
+                    ui.small(names);
+                }
+            });
+        });
+    }
+
+    if let Some(i) = remove {
+        params.scan.remove(i);
+    }
+
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(
+                params.scan.len() < MAX_SCAN_COORDS,
+                Button::new("Add coordinate"),
+            )
+            .on_disabled_hover_text(format!("ORCA scans at most {MAX_SCAN_COORDS} coordinates."))
+            .clicked()
+        {
+            params.scan.push(ScanCoord::default());
+        }
+
+        if params.scan.len() > 1 {
+            ui.checkbox(&mut params.scan_simultaneous, "Simultaneous")
+                .on_hover_text(
+                    "Step every coordinate together, e.g. one bond breaking as another forms. \
+                    Otherwise, every combination is scanned, as a grid.",
+                );
+        }
+    });
+}
+
 pub(in crate::ui::popup) fn filter_input_files(config: &mut FileDialogConfig) {
     *config = std::mem::take(config).add_file_filter(
         "ORCA inputs",
@@ -948,6 +1186,18 @@ pub(in crate::ui::popup) fn filter_input_files(config: &mut FileDialogConfig) {
         }),
     );
     config.default_file_filter = Some("ORCA inputs".into());
+}
+
+pub(in crate::ui::popup) fn filter_hessian_files(config: &mut FileDialogConfig) {
+    *config = std::mem::take(config).add_file_filter(
+        "ORCA Hessian",
+        Filter::new(|path: &Path| {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("hess"))
+        }),
+    );
+    config.default_file_filter = Some("ORCA Hessian".into());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -969,6 +1219,14 @@ pub(in crate::ui::popup) fn output_name(path: &Path) -> Option<&'static str> {
         "input.globalminimum.xyz" => "Global minimum conformer (XYZ)",
         "input.finalensemble.xyz" => "Conformer ensemble (XYZ)",
         "input.md.xyz" => "MD trajectory (XYZ)",
+        "input_IRC_Full_trj.xyz" => "Full IRC trajectory (XYZ)",
+        "input_IRC_F_trj.xyz" => "Forward IRC trajectory (XYZ)",
+        "input_IRC_B_trj.xyz" => "Backward IRC trajectory (XYZ)",
+        "input_IRC_F.xyz" => "Forward IRC endpoint (XYZ)",
+        "input_IRC_B.xyz" => "Backward IRC endpoint (XYZ)",
+        "input.allxyz" => "Scan geometries (XYZ)",
+        "input.relaxscanact.dat" => "Scan energies",
+        "input.relaxscanscf.dat" => "Scan SCF energies",
         "input.hess" => "Hessian",
         "input.engrad" => "Energy and gradient",
         "input.property.txt" => "Properties",
@@ -982,6 +1240,13 @@ pub(in crate::ui::popup) fn output_name(path: &Path) -> Option<&'static str> {
 
 /// The file selected first: the final geometry, else the output.
 pub(in crate::ui::popup) fn primary_file(details: &Value, files: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(path) = files.iter().find(|path| {
+        path.file_name()
+            .is_some_and(|name| name == "input_IRC_Full_trj.xyz")
+    }) {
+        return Some(path.clone());
+    }
+
     details["final_geometry"]
         .as_str()
         .map(PathBuf::from)
@@ -1205,6 +1470,10 @@ pub(in crate::ui::popup) fn summary_ui(
             });
     }
 
+    if let Some(rows) = details["scan"].as_array() {
+        scan_results_ui(rows, &summary["scan"], lists, ui);
+    }
+
     if let Some(modes) = details["vibrational_modes"].as_array() {
         let imaginary = modes
             .iter()
@@ -1252,4 +1521,67 @@ pub(in crate::ui::popup) fn summary_ui(
     ui.separator();
 
     apply
+}
+
+/// A relaxed scan's points. `rows`: each coordinate's value, then the energy. `names`: the
+/// coordinates', e.g. `B 0 6`, where known.
+fn scan_results_ui(rows: &[Value], names: &Value, lists: &mut PageLists, ui: &mut Ui) {
+    let rows: Vec<Vec<f64>> = rows
+        .iter()
+        .filter_map(Value::as_array)
+        .map(|row| row.iter().filter_map(Value::as_f64).collect::<Vec<_>>())
+        .filter(|row| row.len() >= 2)
+        .collect();
+    let Some(coords) = rows.first().map(|row| row.len() - 1) else {
+        return;
+    };
+
+    let energies = rows.iter().filter_map(|row| row.last().copied());
+    let min = energies.clone().fold(f64::INFINITY, f64::min);
+    let max = energies.fold(f64::NEG_INFINITY, f64::max);
+
+    let title = format!(
+        "Surface scan · {} points, {:.2} kcal/mol range",
+        rows.len(),
+        (max - min) * KCAL_PER_HARTREE
+    );
+    CollapsingHeader::new(title)
+        .id_salt("orca_scan")
+        .default_open(true)
+        .show(ui, |ui| {
+            lists.show(ui, "orca_scan", 150.0, |ui| {
+                Grid::new("orca_scan_grid").striped(true).show(ui, |ui| {
+                    ui.strong("Point");
+                    for i in 0..coords {
+                        let name = names[i]
+                            .as_str()
+                            .map_or_else(|| format!("Coordinate {}", i + 1), str::to_owned);
+                        ui.strong(name);
+                    }
+                    ui.strong("Energy (Eₕ)");
+                    ui.strong("Relative (kcal/mol)");
+                    ui.end_row();
+
+                    for (i, row) in rows.iter().enumerate() {
+                        let (values, energy) = row.split_at(row.len() - 1);
+                        let energy = energy[0];
+
+                        ui.label((i + 1).to_string());
+                        for value in values.iter().take(coords) {
+                            ui.label(format!("{value:.3}"));
+                        }
+                        ui.label(format!("{energy:.8}"));
+                        let relative =
+                            RichText::new(format!("{:.2}", (energy - min) * KCAL_PER_HARTREE));
+                        ui.label(if energy == max {
+                            relative.color(COLOR_AMBER)
+                        } else {
+                            relative
+                        })
+                        .on_hover_text("Relative to the lowest point. Amber: the highest.");
+                        ui.end_row();
+                    }
+                });
+            });
+        });
 }

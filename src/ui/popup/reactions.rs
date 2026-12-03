@@ -13,7 +13,7 @@ use graphics::{EngineUpdates, Scene};
 use crate::{
     mol_diagrams::{DIAGRAM_SCALE_MAX, DIAGRAM_SCALE_MIN, DiagramRequest},
     prefs::ToSave,
-    reactions::{Entry, ParticipantAction, Query, ReactionsState},
+    reactions::{Entry, McsaEntry, McsaMatch, ParticipantAction, Query, ReactionsState},
     state::State,
     ui::{misc::selector, util::open_chebi_download},
     util::{RedrawFlags, handle_err, make_lig_3d},
@@ -161,6 +161,7 @@ pub(super) fn reactions_window(state: &mut ReactionsState, to_save: &mut ToSave,
         _ => &query,
     };
 
+    let mut search_mcsa = false;
     ui.horizontal_wrapped(|ui| {
         if matches!(displayed_query, Query::Pdb(_)) {
             ui.label("Resolving the protein's UniProt mapping…");
@@ -170,7 +171,21 @@ pub(super) fn reactions_window(state: &mut ReactionsState, to_save: &mut ToSave,
         for (label, url) in displayed_query.search_links() {
             ui.hyperlink_to(label, url);
         }
+
+        ui.add_space(12.0);
+        let mcsa_loading = matches!(state.mcsa.get(displayed_query), Some(McsaEntry::Loading(_)));
+        search_mcsa = ui
+            .add_enabled(
+                matches!(entry, Entry::Ready(_)) && !mcsa_loading,
+                Button::new(RichText::new("Search M-CSA").color(Color32::WHITE)),
+            )
+            .on_hover_text(
+                "Find mechanism entries in M-CSA, by UniProt accession, Rhea cross-reference, or \
+                EC number. Opens the entry in your browser if there's a single best match.",
+            )
+            .clicked();
     });
+    search_mcsa |= mcsa_results(state, displayed_query, ui);
     ui.separator();
 
     let mut retry = false;
@@ -257,6 +272,11 @@ pub(super) fn reactions_window(state: &mut ReactionsState, to_save: &mut ToSave,
         .diagrams
         .request(&diagram_requests, diagram_scale, ui.ctx());
 
+    if search_mcsa {
+        state.search_mcsa(&query);
+        ui.ctx().request_repaint();
+    }
+
     if retry {
         state.cache.remove(&query);
         state.load(query);
@@ -272,6 +292,74 @@ pub(super) fn reactions_window(state: &mut ReactionsState, to_save: &mut ToSave,
         }
         ui.ctx().request_repaint();
     }
+}
+
+/// M-CSA lookup status and entry links, grouped by how they matched. Returns true to retry.
+fn mcsa_results(state: &ReactionsState, query: &Query, ui: &mut Ui) -> bool {
+    let Some(entry) = state.mcsa.get(query) else {
+        return false;
+    };
+
+    match entry {
+        McsaEntry::Loading(_) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Searching M-CSA…");
+            });
+        }
+        McsaEntry::Failed(error) => {
+            let mut retry = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(Color32::LIGHT_RED, error);
+                retry = ui.button("Retry").clicked();
+            });
+
+            return retry;
+        }
+        McsaEntry::Ready(hits) if hits.is_empty() => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("No M-CSA entries found.");
+
+                let term: String = state
+                    .title
+                    .bytes()
+                    .map(|b| match b {
+                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' => {
+                            (b as char).to_string()
+                        }
+                        _ => format!("%{b:02X}"),
+                    })
+                    .collect();
+                ui.hyperlink_to(
+                    format!("Search M-CSA for \"{}\"", state.title),
+                    format!("https://www.ebi.ac.uk/thornton-srv/m-csa/search/?s={term}"),
+                );
+            });
+        }
+        McsaEntry::Ready(hits) => {
+            ScrollArea::vertical()
+                .id_salt(("mcsa_results", query))
+                .max_height(90.0)
+                .show(ui, |ui| {
+                    for tier in [McsaMatch::UniProt, McsaMatch::RheaXref, McsaMatch::Ec] {
+                        let mut tier_hits = hits.iter().filter(|h| h.matched == tier).peekable();
+                        if tier_hits.peek().is_none() {
+                            continue;
+                        }
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.weak(format!("M-CSA – {}", tier.label()));
+                            for hit in tier_hits {
+                                ui.hyperlink_to(format!("{}: {}", hit.id, hit.name), &hit.url)
+                                    .on_hover_text(format!("EC {}", hit.ecs.join(", ")));
+                            }
+                        });
+                    }
+                });
+        }
+    }
+
+    false
 }
 
 fn reaction_card(

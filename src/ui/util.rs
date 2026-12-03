@@ -13,7 +13,8 @@ use std::{
 use bio_apis::{amber_geostd, chebi, pubchem::find_cids_from_search, uniprot};
 use bio_files::MmCif;
 use egui::{
-    Button, Color32, FontId, RichText, TextEdit, TextFormat, TextWrapMode, Ui, text::LayoutJob,
+    Button, Color32, FontId, Resize, RichText, TextEdit, TextFormat, TextWrapMode, Ui,
+    text::LayoutJob,
 };
 use graphics::{EngineUpdates, Scene};
 use mol_defs::{
@@ -124,7 +125,7 @@ pub(in crate::ui) fn edit_mol_name(name: &Option<String>, ui: &mut Ui) -> Option
 
     ui.horizontal(|ui| {
         crate::label!(ui, "Name:", Color32::GRAY);
-        let width = ui.available_width().min(200.0);
+        let width = ui.available_width().min(300.0);
         changed = ui
             .add_sized(
                 [width, ui.spacing().interact_size.y],
@@ -140,6 +141,47 @@ pub(in crate::ui) fn edit_mol_name(name: &Option<String>, ui: &mut Ui) -> Option
             Some(text)
         }
     })
+}
+
+/// Edit free-text notes, in a box resizable by its corner. Returns the new text on change.
+fn edit_mol_notes(notes: &str, ui: &mut Ui) -> Option<String> {
+    let mut text = notes.to_owned();
+    let mut changed = false;
+
+    ui.horizontal_top(|ui| {
+        crate::label!(ui, "Notes:", Color32::GRAY);
+
+        // Width tracks the panel, as the name field does; only the height is dragged, so the box
+        // can't widen the sidebar.
+        let width = ui.available_width().min(300.0);
+        let row_height = ui.spacing().interact_size.y;
+
+        Resize::default()
+            .id_salt("mol_notes")
+            .resizable([false, true])
+            .with_stroke(false)
+            .min_size([width, row_height])
+            .max_width(width)
+            .default_height(row_height)
+            .show(ui, |ui| {
+                changed = ui
+                    .add_sized(
+                        ui.available_size(),
+                        TextEdit::multiline(&mut text).desired_rows(1),
+                    )
+                    .changed();
+            });
+    });
+
+    changed.then_some(text)
+}
+
+/// Changes made by `list_idents`, for the caller to apply after releasing molecule borrows.
+#[derive(Default)]
+pub(in crate::ui) struct IdentEdits {
+    /// `Some(None)` clears the name override.
+    pub name: Option<Option<String>>,
+    pub notes: Option<String>,
 }
 
 /// A molecule's identifiers, for display: small molecules and proteins each have their own kind.
@@ -159,18 +201,21 @@ impl<'a> Idents<'a> {
     }
 }
 
-/// Display a molecule's identifiers and, when supplied, an editable name above them.
-/// `description`, e.g. a protein's structure title, is shown in full below the name.
-/// Returns only changes to the name; the caller applies them after releasing molecule borrows.
+/// Display a molecule's identifiers and, when supplied, an editable name and notes above them.
+/// `description`, e.g. a protein's structure title, is shown in full below these.
 pub(in crate::ui) fn list_idents(
     name: Option<&Option<String>>,
+    notes: Option<&str>,
     description: Option<&str>,
-    idents: Idents,
+    idents: Option<Idents>,
     path: &Option<PathBuf>,
     prefs_dir: &Path,
     ui: &mut Ui,
-) -> Option<Option<String>> {
-    let name_change = name.and_then(|name| edit_mol_name(name, ui));
+) -> IdentEdits {
+    let edits = IdentEdits {
+        name: name.and_then(|name| edit_mol_name(name, ui)),
+        notes: notes.and_then(|notes| edit_mol_notes(notes, ui)),
+    };
 
     if let Some(descrip) = description {
         ident_row("Description", descrip.to_owned(), false, ui);
@@ -209,7 +254,8 @@ pub(in crate::ui) fn list_idents(
     }
 
     match idents {
-        Idents::Small(idents) => {
+        None => (),
+        Some(Idents::Small(idents)) => {
             for ident in idents {
                 if let MolIdent::Smiles(smiles) = ident {
                     draw_smiles(smiles, ui);
@@ -223,14 +269,14 @@ pub(in crate::ui) fn list_idents(
                 ident_row(ident.ident_type(), ident.ident_inner(), long, ui);
             }
         }
-        Idents::Peptide(idents) => {
+        Some(Idents::Peptide(idents)) => {
             for ident in idents {
                 ident_row(ident.ident_type(), ident.ident_inner(), false, ui);
             }
         }
     }
 
-    name_change
+    edits
 }
 
 /// One identifier, labeled with its type. `long` ones, e.g. InChI, are drawn in a smaller font.

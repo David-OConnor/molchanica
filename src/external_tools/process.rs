@@ -115,12 +115,14 @@ impl Drop for ToolWorkspace {
     }
 }
 
-/// A cloneable cancellation signal shared by the UI and a worker running a tool, and a short
-/// status note the worker may post, e.g. a remote job's place in its queue.
+/// A cloneable cancellation signal shared by the UI and a worker running a tool, a short
+/// status note the worker may post, e.g. a remote job's place in its queue, and the run folder,
+/// for tools that write their output there as they go.
 #[derive(Clone, Debug, Default)]
 pub struct RunControl {
     cancel_requested: Arc<AtomicBool>,
     note: Arc<Mutex<Option<String>>>,
+    directory: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl RunControl {
@@ -140,6 +142,17 @@ impl RunControl {
 
     pub fn note(&self) -> Option<String> {
         self.note.lock().ok().and_then(|note| note.clone())
+    }
+
+    pub fn set_directory(&self, directory: &Path) {
+        if let Ok(mut current) = self.directory.lock() {
+            *current = Some(directory.to_owned());
+        }
+    }
+
+    /// The running job's folder, if it writes output there while running.
+    pub fn directory(&self) -> Option<PathBuf> {
+        self.directory.lock().ok().and_then(|dir| dir.clone())
     }
 
     fn check_cancelled(&self, tool: Tool) -> io::Result<()> {

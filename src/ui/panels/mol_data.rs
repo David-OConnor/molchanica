@@ -1323,6 +1323,7 @@ pub(in crate::ui) fn metadata(
     {
         mol.common_mut().name = name;
         redraw.set(mol_type);
+        crate::file_io::queue_name_notes(state, (mol_type, i));
     }
 
     if result.load_all_idents

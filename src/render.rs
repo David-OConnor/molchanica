@@ -176,6 +176,7 @@ fn event_win_handler(
 /// since the last action-triggered or timed save (e.g. selection, visibility, molecule positions)
 /// still stick.
 fn exit_handler(state: &mut State) {
+    crate::file_io::flush_name_notes(state, true);
     state.update_save_prefs();
 }
 

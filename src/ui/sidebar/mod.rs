@@ -34,7 +34,7 @@ use crate::{
         num_field,
         panels::md_viewer,
         safety,
-        util::{Idents, list_idents},
+        util::{IdentEdits, Idents, list_idents},
     },
     util::{RedrawFlags, handle_err, handle_success},
 };
@@ -613,38 +613,54 @@ pub(in crate::ui) fn sidebar(
             }
 
             if !edit_mode {
-                let name_change = match state.active_mol() {
-                    Some(MolGenericRef::Small(mol)) => {
-                        ui.add_space(ROW_SPACING);
-                        list_idents(
-                            Some(&mol.common.name),
-                            None,
-                            Idents::Small(&mol.idents),
-                            &mol.common.path,
-                            &state.volatile.prefs_dir,
-                            ui,
-                        )
+                // (Common, description, identifiers)
+                let shown = match state.active_mol() {
+                    Some(MolGenericRef::Small(m)) => {
+                        Some((&m.common, None, Some(Idents::Small(&m.idents))))
                     }
-                    Some(MolGenericRef::Peptide(mol)) => {
-                        ui.add_space(ROW_SPACING);
-                        // The same description the main panel shows, but untruncated.
-                        list_idents(
-                            Some(&mol.common.name),
-                            mol.common.metadata.get("_struct.title").map(String::as_str),
-                            Idents::Peptide(&mol.idents),
-                            &mol.common.path,
-                            &state.volatile.prefs_dir,
-                            ui,
-                        )
-                    }
+                    // The same description the main panel shows, but untruncated.
+                    Some(MolGenericRef::Peptide(m)) => Some((
+                        &m.common,
+                        m.common.metadata.get("_struct.title").map(String::as_str),
+                        Some(Idents::Peptide(&m.idents)),
+                    )),
+                    Some(MolGenericRef::NucleicAcid(m)) => Some((&m.common, None, None)),
+                    Some(MolGenericRef::Lipid(m)) => Some((&m.common, None, None)),
                     _ => None,
                 };
 
-                if let Some(name) = name_change
+                let edits = match shown {
+                    Some((common, description, idents)) => {
+                        ui.add_space(ROW_SPACING);
+                        list_idents(
+                            Some(&common.name),
+                            Some(&common.notes),
+                            description,
+                            idents,
+                            &common.path,
+                            &state.volatile.prefs_dir,
+                            ui,
+                        )
+                    }
+                    None => IdentEdits::default(),
+                };
+
+                if (edits.name.is_some() || edits.notes.is_some())
+                    && let Some(active) = state.volatile.active_mol
+                {
+                    crate::file_io::queue_name_notes(state, active);
+                }
+
+                if let Some(name) = edits.name
                     && let Some(mut mol) = state.active_mol_mut()
                 {
                     mol.common_mut().name = name;
                     redraw.set(mol.mol_type());
+                }
+                if let Some(notes) = edits.notes
+                    && let Some(mut mol) = state.active_mol_mut()
+                {
+                    mol.common_mut().notes = notes;
                 }
             }
 

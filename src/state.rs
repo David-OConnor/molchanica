@@ -549,6 +549,8 @@ pub struct StateVolatile {
     /// The 3D selection cleared when a standalone sequence became active.
     pub pending_selection_redraw: Option<Selection>,
     pub last_prefs_save_check: Option<Instant>,
+    /// See `file_io::flush_name_notes`.
+    pub name_notes_pending: Option<crate::file_io::PendingNameNotes>,
     pub flags: SceneFlags,
     pub active_mol: Option<(MolType, usize)>,
     /// Most recently active peptide, retained while another molecule type is active.

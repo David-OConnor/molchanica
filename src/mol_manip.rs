@@ -582,6 +582,11 @@ pub(crate) fn pinned_atoms(state: &State, target: (MolType, usize)) -> &[usize] 
     &pins.atoms
 }
 
+/// Molecules with IMD pins.
+pub(crate) fn pin_targets(state: &State) -> impl Iterator<Item = (MolType, usize)> + '_ {
+    state.volatile.mol_manip.pins.iter().map(|p| p.target)
+}
+
 pub(crate) fn set_pins(
     state: &mut State,
     target: (MolType, usize),

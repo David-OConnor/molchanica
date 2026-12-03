@@ -140,7 +140,7 @@ pub(in crate::ui) fn load_popups(
     }
     if state.ui.popup.reactions {
         let open = show_popup(
-            popup("Rhea reactions")
+            popup("Enzymatic reactions")
                 .default_width(920.0)
                 .min_width(840.0)
                 .default_height(800.0)
@@ -772,7 +772,16 @@ pub(in crate::ui) fn metadata_popup(
 
             if let Some(idents_) = idents {
                 ui.add_space(ROW_SPACING);
-                result.name = list_idents(Some(src.name), None, idents_, src.path, prefs_dir, ui);
+                result.name = list_idents(
+                    Some(src.name),
+                    None,
+                    None,
+                    Some(idents_),
+                    src.path,
+                    prefs_dir,
+                    ui,
+                )
+                .name;
             } else {
                 result.name = edit_mol_name(src.name, ui);
             }
@@ -805,7 +814,7 @@ fn metadata_editor(
     ui.add_space(ROW_SPACING);
 
     if let Some(idents_) = idents {
-        let _ = list_idents(None, None, idents_, src.path, prefs_dir, ui);
+        let _ = list_idents(None, None, None, Some(idents_), src.path, prefs_dir, ui);
         ui.add_space(ROW_SPACING);
     }
 

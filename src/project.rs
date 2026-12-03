@@ -204,15 +204,23 @@ struct Common {
     is_2d: bool,
 }
 
+/// Notes ride in the saved metadata, so the layout, and older projects, are unchanged.
+const NOTES_KEY: &str = "molchanica_notes";
+
 impl Common {
     fn capture(m: &MoleculeCommon) -> Self {
+        let mut metadata = m.metadata.clone();
+        if !m.notes.is_empty() {
+            metadata.insert(NOTES_KEY.to_owned(), m.notes.clone());
+        }
+
         Self {
             ident: m.ident.clone(),
             name: m.name.clone(),
             path: m.path.clone(),
             filename: m.filename.clone(),
             positions: m.atom_posits.clone(),
-            metadata: m.metadata.clone(),
+            metadata,
             visible: vis_to_byte(m.visibility),
             md_copies: m.selected_for_md,
             is_2d: m.is_2d,
@@ -360,6 +368,7 @@ impl Common {
             .collect::<io::Result<Vec<_>>>()?;
         let mut common = MoleculeCommon::new(self.ident, atoms, bonds, self.metadata, self.path);
         common.name = self.name;
+        common.notes = common.metadata.remove(NOTES_KEY).unwrap_or_default();
         common.filename = self.filename;
         common.atom_posits = self.positions;
         common.visibility = vis_from_byte(self.visible);
