@@ -69,6 +69,7 @@ pub const METHODS: &[Choice] = &[
     c("B3LYP-3c", "B3LYP-3c", "Composite (built-in basis)", "Hybrid composite."),
     c("HF-3c", "HF-3c", "Composite (built-in basis)", "Hartree–Fock composite. Very fast; large systems."),
     c("XTB2", "GFN2-xTB", "Semi-empirical (no basis)", "Tight-binding. Very fast; conformer searches and pre-optimization."),
+    c("Native-GFN2-xTB", "GFN2-xTB (ORCA native)", "Semi-empirical (no basis)", "ORCA's built-in GFN2-xTB. Supports transition-state searches and IRC."),
     c("XTB1", "GFN1-xTB", "Semi-empirical (no basis)", "Tight-binding."),
     c("XTB0", "GFN0-xTB", "Semi-empirical (no basis)", "Non-self-consistent tight-binding."),
     c("AM1", "AM1", "Semi-empirical (no basis)", "NDDO semi-empirical."),
@@ -157,16 +158,20 @@ pub fn method_has_basis(method: &str) -> bool {
     let method = method.trim().to_ascii_lowercase();
 
     !(method.ends_with("-3c")
-        || method.starts_with("xtb")
-        || method.starts_with("gfn")
+        || is_xtb(&method)
         || matches!(method.as_str(), "am1" | "pm3" | "mndo" | "zindo/s"))
 }
 
 /// Whether `method` is xTB, which takes the xTB solvation models.
 fn is_xtb(method: &str) -> bool {
     let method = method.trim().to_ascii_lowercase();
+    let method = method.strip_prefix("native-").unwrap_or(&method);
 
     method.starts_with("xtb") || method.starts_with("gfn")
+}
+
+fn is_external_xtb(method: &str) -> bool {
+    is_xtb(method) && !method.trim().to_ascii_lowercase().starts_with("native-")
 }
 
 /// Generates enums with a label, keyword, help text, and a list of variants for dropdowns.
@@ -213,12 +218,33 @@ keyword_enum! {
         Optimize => ("Optimize geometry", "", "Minimize the energy with respect to atom positions."),
         OptFreq => ("Optimize, then frequencies", "", "Optimize, then compute vibrational frequencies to confirm a minimum, and thermochemistry."),
         TransitionState => ("Transition state search", "OptTS", "Optimize to a first-order saddle point, starting from an exact Hessian, then compute frequencies. Start from a guess near the TS."),
+        Irc => ("Intrinsic reaction coordinate (IRC)", "IRC", "Follow the downhill path from a transition state. Use its geometry and Hessian."),
+        Scan => ("Relaxed surface scan", "", "Step up to 3 bonds, angles, or dihedrals, optimizing everything else at each point."),
         Frequencies => ("Vibrational frequencies", "", "Harmonic frequencies, IR intensities, and thermochemistry at this geometry. Use an optimized geometry."),
         Charges => ("Partial charges", "", "Atomic partial charges. MBIS is slow but accurate; suitable for force-field parameterization."),
         ExcitedStates => ("Excited states (TD-DFT)", "", "Vertical excitation energies and the UV/Vis absorption spectrum."),
         Nmr => ("NMR shieldings", "NMR", "NMR chemical shieldings, and spin–spin couplings where requested."),
         ConformerSearch => ("Conformer search (GOAT)", "GOAT", "Global conformer search. Use a fast method, e.g. GFN2-xTB; it runs many optimizations."),
         Dynamics => ("Molecular dynamics", "MD", "Ab-initio MD. Much slower than force-field MD, but bonds may form and break."),
+    }
+}
+
+impl OrcaTask {
+    /// Whether it optimizes the geometry, so takes the optimization settings.
+    pub fn optimizes(self) -> bool {
+        matches!(
+            self,
+            Self::Optimize | Self::OptFreq | Self::TransitionState | Self::Scan
+        )
+    }
+}
+
+keyword_enum! {
+    IrcDirection {
+        #[default]
+        Both => ("Both", "both", "Follow both sides of the transition state."),
+        Forward => ("Forward", "forward", "Follow the forward side of the mode."),
+        Backward => ("Backward", "backward", "Follow the backward side of the mode."),
     }
 }
 
@@ -326,6 +352,159 @@ keyword_enum! {
         CpcmX => ("CPCM-X (xTB)", "CPCMX", "xTB methods only."),
     }
 }
+
+keyword_enum! {
+    /// A coordinate a relaxed surface scan steps.
+    ScanKind {
+        #[default]
+        Bond => ("Bond", "B", "Distance between 2 atoms, in Å."),
+        Angle => ("Angle", "A", "Angle between 3 atoms, in degrees."),
+        Dihedral => ("Dihedral", "D", "Dihedral angle of 4 atoms, in degrees."),
+    }
+}
+
+impl ScanKind {
+    pub fn atom_count(self) -> usize {
+        match self {
+            Self::Bond => 2,
+            Self::Angle => 3,
+            Self::Dihedral => 4,
+        }
+    }
+
+    pub fn unit(self) -> &'static str {
+        match self {
+            Self::Bond => " Å",
+            _ => "°",
+        }
+    }
+
+    /// A starting range, for when no value can be measured.
+    fn default_range(self) -> (f64, f64) {
+        match self {
+            Self::Bond => (1., 2.),
+            Self::Angle => (100., 140.),
+            Self::Dihedral => (0., 180.),
+        }
+    }
+}
+
+/// ORCA scans at most this many coordinates at once.
+pub const MAX_SCAN_COORDS: usize = 3;
+
+/// One coordinate of a relaxed surface scan.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScanCoord {
+    pub kind: ScanKind,
+    /// Geometry row indices, from 0, as ORCA counts. Only the first `kind.atom_count()` are used.
+    pub atoms: [u32; 4],
+    pub start: f64,
+    pub end: f64,
+    /// Points, including both ends.
+    pub steps: u32,
+}
+
+impl Default for ScanCoord {
+    fn default() -> Self {
+        let (start, end) = ScanKind::default().default_range();
+
+        Self {
+            kind: ScanKind::default(),
+            atoms: [0, 1, 2, 3],
+            start,
+            end,
+            steps: 11,
+        }
+    }
+}
+
+impl ScanCoord {
+    pub fn atoms(&self) -> &[u32] {
+        &self.atoms[..self.kind.atom_count()]
+    }
+
+    pub fn atoms_mut(&mut self) -> &mut [u32] {
+        &mut self.atoms[..self.kind.atom_count()]
+    }
+
+    /// E.g. `B 0 6`.
+    pub fn name(&self) -> String {
+        let atoms: Vec<String> = self.atoms().iter().map(u32::to_string).collect();
+
+        format!("{} {}", self.kind.keyword(), atoms.join(" "))
+    }
+
+    /// The scan block row, e.g. `B 0 6 = 1.45, 3.0, 40`.
+    fn line(&self) -> String {
+        format!(
+            "{} = {}, {}, {}",
+            self.name(),
+            number(self.start),
+            number(self.end),
+            self.steps
+        )
+    }
+
+    /// Set the range to suit the kind: from the current value where it can be measured.
+    pub fn reset_range(&mut self, positions: Option<&[Vec3]>) {
+        let (start, end) = self.kind.default_range();
+
+        match positions.and_then(|positions| self.measure(positions)) {
+            Some(value) => {
+                self.start = round_to(value, 3);
+                self.end = self.start + end - start;
+            }
+            None => (self.start, self.end) = (start, end),
+        }
+    }
+
+    /// The coordinate's value at `positions`, in Å or degrees.
+    pub fn measure(&self, positions: &[Vec3]) -> Option<f64> {
+        let p: Vec<Vec3> = self
+            .atoms()
+            .iter()
+            .map(|&i| positions.get(i as usize).copied())
+            .collect::<Option<_>>()?;
+
+        Some(match p.as_slice() {
+            &[a, b] => (b - a).magnitude(),
+            &[a, b, c] => (a - b)
+                .to_normalized()
+                .dot((c - b).to_normalized())
+                .clamp(-1., 1.)
+                .acos()
+                .to_degrees(),
+            &[a, b, c, d] => {
+                let axis = (c - b).to_normalized();
+                let v = (a - b) - axis * (a - b).dot(axis);
+                let w = (d - c) - axis * (d - c).dot(axis);
+
+                axis.cross(v).dot(w).atan2(v.dot(w)).to_degrees()
+            }
+            _ => return None,
+        })
+    }
+}
+
+pub fn round_to(value: f64, decimals: i32) -> f64 {
+    let scale = 10_f64.powi(decimals);
+
+    (value * scale).round() / scale
+}
+
+/// A number for an input, with up to 4 decimals and no trailing zeros, e.g. `1.45` or `3.0`.
+fn number(value: f64) -> String {
+    let text = format!("{value:.4}");
+    let text = text.trim_end_matches('0');
+
+    match text.strip_suffix('.') {
+        Some(whole) => format!("{whole}.0"),
+        None => text.to_owned(),
+    }
+}
+
+/// ORCA's default `Mayer_BondOrderThresh`.
+pub const MAYER_THRESH_DEFAULT: f32 = 0.1;
 
 keyword_enum! {
     MdThermostat {
@@ -451,8 +630,19 @@ pub struct OrcaParams {
     /// 0 for ORCA's default.
     pub opt_max_iter: u32,
     pub freq: FreqKind,
+    pub irc_direction: IrcDirection,
+    /// 0 for ORCA's default.
+    pub irc_max_iter: u32,
+    pub irc_hessian: Option<PathBuf>,
+    /// Zero-based atom pairs to report along the path.
+    pub irc_bonds: Vec<[u32; 2]>,
     pub charge_scheme: ChargeScheme,
-    pub mayer_bond_orders: bool,
+    /// For [`OrcaTask::Scan`].
+    pub scan: Vec<ScanCoord>,
+    /// Step every scan coordinate together, rather than over a grid.
+    pub scan_simultaneous: bool,
+    /// Mayer bond orders below this aren't reported.
+    pub mayer_thresh: f32,
     pub tddft_roots: u32,
     pub tddft_triplets: bool,
     pub md_timestep_fs: f32,
@@ -496,8 +686,14 @@ impl Default for OrcaParams {
             opt_thresh: GeomOptThresh::Opt,
             opt_max_iter: 0,
             freq: FreqKind::default(),
+            irc_direction: IrcDirection::default(),
+            irc_max_iter: 0,
+            irc_hessian: None,
+            irc_bonds: Vec::new(),
             charge_scheme: ChargeScheme::default(),
-            mayer_bond_orders: false,
+            scan: vec![ScanCoord::default()],
+            scan_simultaneous: false,
+            mayer_thresh: MAYER_THRESH_DEFAULT,
             tddft_roots: 10,
             tddft_triplets: false,
             md_timestep_fs: 0.5,
@@ -614,6 +810,26 @@ pub fn geometry_elements(geometry: &str) -> Vec<Option<Element>> {
         .collect()
 }
 
+/// Each geometry row's position, matching [`geometry_elements`]. `None` for a Z-matrix, or if a
+/// row has no position.
+pub fn geometry_positions(geometry: &str) -> Option<Vec<Vec3>> {
+    if is_zmatrix(geometry) {
+        return None;
+    }
+
+    geometry
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && variable_row(line).is_none())
+        .map(|line| {
+            let mut words = line.split_whitespace().skip(1);
+            let mut coord = || words.next()?.parse::<f64>().ok();
+
+            Some(Vec3::new(coord()?, coord()?, coord()?))
+        })
+        .collect()
+}
+
 impl OrcaParams {
     pub fn method(&self) -> &str {
         overridden(&self.method, &self.method_custom)
@@ -635,7 +851,7 @@ impl OrcaParams {
     }
 
     pub fn supports_mayer_bond_orders(&self) -> bool {
-        !is_xtb(self.method())
+        !is_external_xtb(self.method())
             && !matches!(self.task, OrcaTask::ConformerSearch | OrcaTask::Dynamics)
     }
 
@@ -644,7 +860,7 @@ impl OrcaParams {
             return None;
         }
 
-        if is_xtb(self.method())
+        if is_external_xtb(self.method())
             || matches!(self.task, OrcaTask::ConformerSearch | OrcaTask::Dynamics)
         {
             return Some(
@@ -653,6 +869,35 @@ impl OrcaParams {
         }
 
         self.plots.orbitals().err()
+    }
+
+    pub fn numeric_frequencies_required(&self) -> bool {
+        is_xtb(self.method())
+    }
+
+    pub fn irc_error(&self, atom_count: usize) -> Option<&'static str> {
+        if self.task != OrcaTask::Irc {
+            return None;
+        }
+
+        if self.irc_hessian.as_ref().is_some_and(|path| {
+            !path.is_absolute()
+                || path
+                    .to_str()
+                    .is_none_or(|name| name.contains(['"', '\r', '\n']))
+        }) {
+            return Some("Choose a Hessian file with an absolute path ORCA can read.");
+        }
+        if self.irc_bonds.len() > 3
+            || self
+                .irc_bonds
+                .iter()
+                .any(|&[a, b]| a == b || a as usize >= atom_count || b as usize >= atom_count)
+        {
+            return Some("IRC can monitor up to three pairs of distinct atoms in the geometry.");
+        }
+
+        None
     }
 
     /// The `!` keyword lines.
@@ -670,16 +915,26 @@ impl OrcaParams {
         model.push(self.reference.keyword().to_owned());
         lines.push(model);
 
+        let frequency = if self.numeric_frequencies_required() {
+            FreqKind::Numeric
+        } else {
+            self.freq
+        };
         let task = match self.task {
-            OrcaTask::Optimize => vec![self.opt_thresh.keyword()],
-            OrcaTask::OptFreq => vec![self.opt_thresh.keyword(), self.freq.keyword().to_owned()],
+            OrcaTask::Optimize | OrcaTask::Scan => vec![self.opt_thresh.keyword()],
+            OrcaTask::OptFreq => vec![self.opt_thresh.keyword(), frequency.keyword().to_owned()],
             OrcaTask::TransitionState => {
-                vec![
+                let mut keywords = vec![
                     OrcaTask::TransitionState.keyword().to_owned(),
-                    self.freq.keyword().to_owned(),
-                ]
+                    frequency.keyword().to_owned(),
+                ];
+                if self.opt_thresh != GeomOptThresh::Opt {
+                    keywords.push(self.opt_thresh.keyword());
+                }
+
+                keywords
             }
-            OrcaTask::Frequencies => vec![self.freq.keyword().to_owned()],
+            OrcaTask::Frequencies => vec![frequency.keyword().to_owned()],
             OrcaTask::Charges => vec![self.charge_scheme.keyword().to_owned()],
             task => vec![task.keyword().to_owned()],
         };
@@ -724,29 +979,63 @@ impl OrcaParams {
         if self.maxcore_mb > 0 {
             blocks.push(format!("%maxcore {}", self.maxcore_mb));
         }
-        if self.mayer_bond_orders && self.supports_mayer_bond_orders() {
-            blocks.push("%output\n  Print[P_Mayer] 1\nend".into());
-            blocks.push("%method\n  Mayer_BondOrderThresh 0.0\nend".into());
+        // ORCA reports Mayer bond orders by default.
+        if self.supports_mayer_bond_orders()
+            && (self.mayer_thresh - MAYER_THRESH_DEFAULT).abs() > 1e-6
+        {
+            blocks.push(format!(
+                "%method\n  Mayer_BondOrderThresh {}\nend",
+                number(self.mayer_thresh as f64)
+            ));
         }
         // ORCA runs xTB in the bundled xtb program, so the GBW holds no basis for orca_2mkl.
         // xtb writes `input.molden.input` itself instead.
-        if self.plots.wavefunction && is_xtb(self.method()) {
+        if self.plots.wavefunction && is_external_xtb(self.method()) {
             blocks.push("%xtb\n  XTBINPUTSTRING2 \"--molden\"\nend".into());
         }
 
-        let optimizes = matches!(
-            self.task,
-            OrcaTask::Optimize | OrcaTask::OptFreq | OrcaTask::TransitionState
-        );
         let mut geom = Vec::new();
-        if optimizes && self.opt_max_iter > 0 {
+        if self.task.optimizes() && self.opt_max_iter > 0 {
             geom.push(format!("  MaxIter {}", self.opt_max_iter));
         }
         if self.task == OrcaTask::TransitionState {
             geom.push("  Calc_Hess true".to_owned());
         }
+        if self.task == OrcaTask::Scan && !self.scan.is_empty() {
+            geom.push("  Scan".to_owned());
+            for coord in &self.scan {
+                geom.push(format!("    {}", coord.line()));
+            }
+            geom.push("  end".to_owned());
+
+            if self.scan_simultaneous && self.scan.len() > 1 {
+                geom.push("  Simul_Scan true".to_owned());
+            }
+        }
         if !geom.is_empty() {
             blocks.push(format!("%geom\n{}\nend", geom.join("\n")));
+        }
+
+        if self.task == OrcaTask::Irc {
+            let mut block = format!("%irc\n  Direction {}\n", self.irc_direction.keyword());
+            if self.irc_max_iter > 0 {
+                let _ = writeln!(block, "  MaxIter {}", self.irc_max_iter);
+            }
+            if let Some(path) = &self.irc_hessian {
+                let name = path.to_string_lossy();
+                #[cfg(windows)]
+                let name = name.replace('\\', "/");
+                let _ = writeln!(block, "  InitHess read\n  Hess_Filename \"{name}\"");
+            }
+            if !self.irc_bonds.is_empty() {
+                block.push_str("  Monitor_Internals\n");
+                for [a, b] in &self.irc_bonds {
+                    let _ = writeln!(block, "    {{ B {a} {b} }}");
+                }
+                block.push_str("  end\n");
+            }
+            block.push_str("end");
+            blocks.push(block);
         }
 
         if self.task == OrcaTask::ExcitedStates {
@@ -843,8 +1132,12 @@ impl OrcaParams {
 
     /// Problems with these parameters that ORCA would reject or misread.
     /// `electrons`: of the neutral molecule, where known.
-    pub fn warnings(&self, electrons: Option<i64>) -> Vec<String> {
+    pub fn warnings(&self, atom_count: usize, electrons: Option<i64>) -> Vec<String> {
         let mut warnings = Vec::new();
+
+        if self.task == OrcaTask::Scan {
+            warnings.extend(self.scan_warnings(atom_count));
+        }
 
         if self.method().is_empty() {
             warnings.push("No method is set.".to_owned());
@@ -874,6 +1167,44 @@ impl OrcaParams {
                     self.multiplicity
                 ));
             }
+        }
+
+        warnings
+    }
+
+    fn scan_warnings(&self, atom_count: usize) -> Vec<String> {
+        let mut warnings = Vec::new();
+
+        if self.scan.is_empty() {
+            warnings.push("Add a coordinate to scan.".to_owned());
+        }
+        if self.scan.len() > MAX_SCAN_COORDS {
+            warnings.push(format!("ORCA scans at most {MAX_SCAN_COORDS} coordinates."));
+        }
+
+        for coord in &self.scan {
+            let atoms = coord.atoms();
+            if atoms.iter().any(|&i| i as usize >= atom_count) {
+                warnings.push(format!(
+                    "{}: atom indices start at 0, and the geometry has {atom_count} atoms.",
+                    coord.name()
+                ));
+            }
+            if atoms
+                .iter()
+                .enumerate()
+                .any(|(i, a)| atoms[..i].contains(a))
+            {
+                warnings.push(format!("{}: an atom is repeated.", coord.name()));
+            }
+        }
+
+        let steps_differ = self.scan.windows(2).any(|w| w[0].steps != w[1].steps);
+        if self.scan_simultaneous && self.scan.len() > 1 && steps_differ {
+            warnings.push(
+                "A simultaneous scan needs the same number of points for each coordinate."
+                    .to_owned(),
+            );
         }
 
         warnings
@@ -1018,6 +1349,8 @@ impl OrcaJob {
                 "basis": if params.uses_basis() { params.basis() } else { String::new() },
                 "charge": params.charge,
                 "multiplicity": params.multiplicity,
+                "scan": (params.task == OrcaTask::Scan)
+                    .then(|| params.scan.iter().map(ScanCoord::name).collect::<Vec<_>>()),
             }),
             geometry_file: params.geometry_file(),
             esp_grid_points: params.plots.esp.then_some(params.plots.grid_points),
@@ -1134,6 +1467,8 @@ pub fn run(job: OrcaJob, control: &RunControl) -> io::Result<AdapterResult> {
     check_mpi(&executable, &job.input)?;
 
     let directory = create_results_dir("orca")?;
+    control.set_directory(&directory);
+
     let input = directory.join(format!("{BASE}.inp"));
     let output = directory.join(format!("{BASE}.out"));
     fs::write(&input, &job.input)?;
@@ -1170,6 +1505,13 @@ pub fn run(job: OrcaJob, control: &RunControl) -> io::Result<AdapterResult> {
     }
 
     let mut details = parse_output(&text);
+    if let Ok(scan) = fs::read_to_string(directory.join(format!("{BASE}.relaxscanact.dat"))) {
+        let rows = scan_rows(&scan);
+        if !rows.is_empty() {
+            details["scan"] = json!(rows);
+        }
+    }
+
     let molden = directory.join(format!("{BASE}.molden.input"));
     let nonempty = |path: &Path| fs::metadata(path).is_ok_and(|m| m.len() > 0);
     // Skipped when xtb already wrote it.
@@ -1401,6 +1743,18 @@ pub fn parse_output(text: &str) -> Value {
     }
 
     details
+}
+
+/// A relaxed scan's points: each coordinate's value, then the energy in Eₕ.
+fn scan_rows(text: &str) -> Vec<Vec<f64>> {
+    text.lines()
+        .filter_map(|line| {
+            line.split_whitespace()
+                .map(|word| word.parse().ok())
+                .collect::<Option<Vec<f64>>>()
+        })
+        .filter(|row| row.len() >= 2)
+        .collect()
 }
 
 fn mayer_bond_orders(text: &str) -> Vec<(usize, usize, f32)> {

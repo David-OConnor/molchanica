@@ -971,6 +971,7 @@ fn rfd3_parameters(
 enum FileAction {
     Input(Tool, String),
     OrcaInput,
+    OrcaHessian,
     Export(PathBuf),
     LoadRun(Tool),
 }
@@ -1758,6 +1759,7 @@ impl ToolWindow {
         });
         let quantum_chem::orca::FormEvent {
             pick_file,
+            pick_hessian,
             make_text,
             use_geometry,
         } = event;
@@ -1765,6 +1767,11 @@ impl ToolWindow {
         if pick_file {
             quantum_chem::orca::filter_input_files(self.dialog.config_mut());
             self.file_action = Some(FileAction::OrcaInput);
+            self.dialog.pick_file();
+        }
+        if pick_hessian {
+            quantum_chem::orca::filter_hessian_files(self.dialog.config_mut());
+            self.file_action = Some(FileAction::OrcaHessian);
             self.dialog.pick_file();
         }
         if make_text {
@@ -1972,6 +1979,7 @@ impl ToolWindow {
                 }
             }
             Some(FileAction::OrcaInput) => self.orca.input_file = path.display().to_string(),
+            Some(FileAction::OrcaHessian) => self.orca.params.irc_hessian = Some(path),
             Some(FileAction::Export(source)) => match fs::copy(&source, &path) {
                 Ok(_) => self.message = Some(format!("Saved {}", path.display())),
                 Err(error) => self.error = Some(error.to_string()),
@@ -2041,12 +2049,13 @@ impl ToolWindow {
         }
     }
 
-    /// The spinner, elapsed time, and cancel button for a running job.
-    fn progress_ui(&self, ui: &mut Ui) {
+    /// The spinner, elapsed time, run folder, and cancel button for a running job.
+    fn progress_ui(&mut self, ui: &mut Ui) {
         let Some((started, action)) = self.started else {
             return;
         };
 
+        let mut open_error = None;
         ui.horizontal(|ui| {
             ui.spinner();
             let elapsed = started.elapsed().as_secs();
@@ -2071,8 +2080,21 @@ impl ToolWindow {
                 if control.is_abort_requested() {
                     ui.label("Stopping…");
                 }
+
+                if let Some(folder) = control.directory()
+                    && ui
+                        .button("Open run folder")
+                        .on_hover_text(folder.display().to_string())
+                        .clicked()
+                {
+                    open_error = open_dir(&folder).err();
+                }
             }
         });
+        if let Some(error) = open_error {
+            self.error = Some(format!("Could not open the run folder: {error}"));
+        }
+
         ui.ctx().request_repaint_after(Duration::from_millis(500));
     }
 
@@ -2124,6 +2146,27 @@ impl ToolWindow {
             && let Some(request) = quantum_chem::bond_orders::orca_ui(&result.details, ui)
         {
             self.request = Some(request);
+        }
+        if *tool == Tool::Orca
+            && result.details["vibrational_modes"]
+                .as_array()
+                .is_some_and(|modes| {
+                    modes.iter().filter(|mode| mode["imaginary"].as_bool() == Some(true)).count() == 1
+                })
+            && let Some(geometry) = result.details["final_geometry"].as_str()
+            && let Some(hessian) = result
+                .files
+                .iter()
+                .find(|path| path.file_name().is_some_and(|name| name == "input.hess"))
+            && ui
+                .add_enabled(!self.busy(), Button::new("Use geometry and Hessian for IRC"))
+                .on_hover_text("Load into the ORCA form. Use the same method, charge, and solvent as the transition-state run.")
+                .clicked()
+        {
+            match self.orca.set_irc_start(Path::new(geometry), hessian.clone()) {
+                Ok(()) => self.message = Some("Loaded the IRC starting geometry and Hessian into the ORCA form.".into()),
+                Err(error) => self.error = Some(error.to_string()),
+            }
         }
         if *tool == Tool::Xtb {
             if let Some(apply) =
