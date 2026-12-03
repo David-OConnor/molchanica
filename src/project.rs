@@ -1751,6 +1751,7 @@ pub(crate) fn apply(
     state.volatile.session_restore_started = true;
     state.volatile.operating_mode = OperatingMode::Primary;
     state.volatile.mol_manip = Default::default();
+    state.ui.imd_enabled = false;
     state.volatile.representations = Default::default();
     state.volatile.flags = Default::default();
     state.volatile.md_local = Default::default();

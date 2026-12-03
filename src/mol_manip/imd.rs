@@ -1,9 +1,14 @@
 //! Overdamped Amber dynamics for whole-molecule manipulation.
 
-use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
 
-use dynamics::{AtomDynamics, ComputationDevice, FfMolType, HydrogenConstraint, LjCombiningRule,
-    MdConfig, MdOverrides, MdState, MolDynamics, Solvent, params::ParameterizationOptions};
+use dynamics::{
+    AtomDynamics, ComputationDevice, FfMolType, HydrogenConstraint, LjCombiningRule, MdConfig,
+    MdOverrides, MdState, MolDynamics, Solvent, params::ParameterizationOptions,
+};
 use lin_alg::f32::Vec3;
 use mol_defs::molecules::{MolType, common::MoleculeCommon, nucleic_acid::NucleicAcidType};
 
@@ -12,6 +17,8 @@ use crate::{mol_editor::pull_force, state::State};
 
 const CUTOFF: f32 = 10.;
 const MAX_STEP: f32 = 0.06;
+const PULL_STIFFNESS: f32 = 12.;
+const ATOM_PULL_CAP: f32 = 24.;
 
 struct Site {
     position: Vec3,
@@ -33,44 +40,141 @@ impl Environment {
     fn add(&mut self, state: &State, input: &MolDynamics) -> Result<(), String> {
         use bio_files::md_params::ForceFieldParamsIndexed;
 
-        let typed = state.ff_param_set.assign_atom_types(input, &ParameterizationOptions::local_only())
+        let typed = state
+            .ff_param_set
+            .assign_atom_types(input, &ParameterizationOptions::local_only())
             .map_err(|e| e.to_string())?;
         let charges = typed.assign_partial_charges().map_err(|e| e.to_string())?;
-        let general = state.ff_param_set.parameters(input.ff_mol_type).ok_or("Missing Amber tables")?;
-        let merged = input.mol_specific_params.as_ref().map(|p| dynamics::merge_params(general, p));
+        let general = state
+            .ff_param_set
+            .parameters(input.ff_mol_type)
+            .ok_or("Missing Amber tables")?;
+        let merged = input
+            .mol_specific_params
+            .as_ref()
+            .map(|p| dynamics::merge_params(general, p));
         let params = merged.as_ref().unwrap_or(general);
         let mut by_type = HashMap::new();
 
-        for ((atom, name), charge) in input.atoms.iter().zip(typed.atom_types()).zip(charges.values) {
+        for ((atom, name), charge) in input
+            .atoms
+            .iter()
+            .zip(typed.atom_types())
+            .zip(charges.values)
+        {
             let (sigma, epsilon) = match by_type.entry(name) {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     // Resolve Amber aliases once per type. Fixed atoms need no bonded parameters.
                     let mut sample = atom.clone();
                     sample.force_field_type = Some(name.clone());
-                    let indexed = ForceFieldParamsIndexed::new(params, &[sample], &[Vec::new()], false)
-                        .map_err(|e| e.to_string())?;
+                    let indexed =
+                        ForceFieldParamsIndexed::new(params, &[sample], &[Vec::new()], false)
+                            .map_err(|e| e.to_string())?;
                     let lj = &indexed.lennard_jones[&0];
                     *entry.insert((lj.sigma, lj.eps))
                 }
             };
-            if !sigma.is_finite() || !epsilon.is_finite() || epsilon < 0. || sigma < 0. || !charge.is_finite() {
-                return Err(format!("Invalid Amber contact parameters for atom {}", atom.serial_number));
+            if !sigma.is_finite()
+                || !epsilon.is_finite()
+                || epsilon < 0.
+                || sigma < 0.
+                || !charge.is_finite()
+            {
+                return Err(format!(
+                    "Invalid Amber contact parameters for atom {}",
+                    atom.serial_number
+                ));
             }
             let position = atom.posit.into();
             self.0.entry(cell(position)).or_default().push(Site {
-                position, sigma, epsilon, charge: charge * 18.2223,
+                position,
+                sigma,
+                epsilon,
+                charge: charge * 18.2223,
             });
         }
 
         Ok(())
     }
 
+    // Sweep every moving atom against the Amber contact radii.
+    fn translation_limit(
+        &self,
+        atoms: &[AtomDynamics],
+        direction: Vec3F64,
+        mut distance: f64,
+    ) -> f64 {
+        if self.0.is_empty() {
+            return distance;
+        }
+
+        for atom in atoms {
+            let start = Vec3F64::from(atom.posit);
+            let end = start + direction * distance;
+            let padding = Vec3::splat(CUTOFF);
+            let low = cell(Vec3::from(start.min(end)) - padding);
+            let high = cell(Vec3::from(start.max(end)) + padding);
+            let count = (i64::from(high.0) - i64::from(low.0) + 1)
+                .saturating_mul(i64::from(high.1) - i64::from(low.1) + 1)
+                .saturating_mul(i64::from(high.2) - i64::from(low.2) + 1);
+
+            let mut check = |sites: &[Site]| {
+                for site in sites {
+                    if atom.lj_eps * site.epsilon <= 0. {
+                        continue;
+                    }
+
+                    let radius = f64::from(0.5 * (atom.lj_sigma + site.sigma));
+                    let offset = Vec3F64::from(site.position) - start;
+
+                    let along = offset.dot(direction);
+                    if along <= 0. || along > distance + radius {
+                        continue;
+                    }
+
+                    let perpendicular_sq = (offset - direction * along).magnitude_squared();
+                    if perpendicular_sq < radius * radius {
+                        let entry = along - (radius * radius - perpendicular_sq).sqrt();
+                        distance = distance.min(entry.max(0.));
+                    }
+                }
+            };
+
+            // Large scroll or numeric jumps may span mostly empty cells.
+            if count > self.0.len() as i64 {
+                for sites in self.0.values() {
+                    check(sites);
+                }
+            } else {
+                for x in low.0..=high.0 {
+                    for y in low.1..=high.1 {
+                        for z in low.2..=high.2 {
+                            if let Some(sites) = self.0.get(&(x, y, z)) {
+                                check(sites);
+                            }
+                        }
+                    }
+                }
+            }
+            if distance == 0. {
+                break;
+            }
+        }
+
+        distance
+    }
+
     fn nearby(&self, position: Vec3) -> impl Iterator<Item = &Site> {
         let (x, y, z) = cell(position);
-        (-1..=1).flat_map(move |dx| (-1..=1).flat_map(move |dy| {
-            (-1..=1).filter_map(move |dz| self.0.get(&(x + dx, y + dy, z + dz))).flatten()
-        }))
+
+        (-1..=1).flat_map(move |dx| {
+            (-1..=1).flat_map(move |dy| {
+                (-1..=1)
+                    .filter_map(move |dz| self.0.get(&(x + dx, y + dy, z + dz)))
+                    .flatten()
+            })
+        })
     }
 }
 
@@ -93,12 +197,49 @@ fn allowed_fraction(separation: Vec3, step: Vec3, sigma: f32) -> f32 {
     (gap / (towards + discriminant.sqrt())).min(1.)
 }
 
+// Limit the strain energy of each Amber stretching or bending term during a drag.
+const MAX_BONDED_STRAIN: f32 = 1.; // kcal/mol
+
+struct BondedTerm {
+    indices: [usize; 3],
+    angle: bool,
+    equilibrium: f32,
+    tolerance: f32,
+}
+
+impl BondedTerm {
+    fn geometry(&self, atoms: &[AtomDynamics]) -> (f32, [Vec3; 3]) {
+        let [i, j, k] = self.indices;
+        let r = atoms[i].posit - atoms[j].posit;
+        let length = r.magnitude().max(1e-8);
+        let u = r / length;
+        if !self.angle {
+            return (length, [u, -u, Vec3::new_zero()]);
+        }
+
+        let s = atoms[k].posit - atoms[j].posit;
+        let other_length = s.magnitude().max(1e-8);
+        let v = s / other_length;
+        let normal = u.cross(v);
+        let sin = normal.magnitude();
+        let cos = u.dot(v);
+        let normal = normal / sin.max(1e-8);
+        let first = u.cross(normal) / length;
+        let last = normal.cross(v) / other_length;
+
+        (sin.atan2(cos), [first, -first - last, last])
+    }
+}
+
 pub(super) struct Drag {
     md: MdState,
+    pull_atom: Option<usize>,
+    bonded: Vec<BondedTerm>,
     environment: Environment,
     excluded: HashSet<(usize, usize)>,
-
+    reverse_sweep: bool,
     last_input: Option<Instant>,
+    last_update: Option<Instant>,
 }
 
 pub(super) fn orientation(before: &Pose, positions: &[Vec3F64]) -> super::QuaternionF64 {
@@ -119,7 +260,11 @@ pub(super) fn orientation(before: &Pose, positions: &[Vec3F64]) -> super::Quater
 }
 
 impl Drag {
-    pub(super) fn new(state: &State, before: &Pose) -> Result<Self, String> {
+    pub(super) fn new(
+        state: &State,
+        before: &Pose,
+        pull_atom: Option<usize>,
+    ) -> Result<Self, String> {
         let selected = before.mode.mol().unwrap();
         let mut environment = Environment::default();
         let mut mobile = None;
@@ -128,7 +273,13 @@ impl Drag {
             if !moving && !mol.visible() {
                 return Ok(());
             }
-            if mol.atoms.len() != mol.atom_posits.len() || mol.atom_posits.iter().any(|p| !p.magnitude_squared().is_finite()) {
+
+            if mol.atoms.len() != mol.atom_posits.len()
+                || mol
+                    .atom_posits
+                    .iter()
+                    .any(|p| !p.magnitude_squared().is_finite())
+            {
                 return Err(format!("Invalid coordinates in {}", mol.ident));
             }
 
@@ -136,34 +287,63 @@ impl Drag {
             for (a, &position) in atoms.iter_mut().zip(&mol.atom_posits) {
                 a.posit = position;
             }
-            let mut bonds: Vec<_> = mol.bonds.iter().map(|b| b.to_generic()).collect();
+            let mut bonds = Vec::with_capacity(mol.bonds.len());
+            for b in &mol.bonds {
+                let ends = atoms.get(b.atom_0).zip(atoms.get(b.atom_1));
+                let Some((first, second)) = ends else {
+                    return Err(format!("Invalid bond endpoints in {}", mol.ident));
+                };
+                // Use the same atom indices as the displayed bonds.
+                bonds.push(bio_files::BondGeneric {
+                    atom_0_sn: first.serial_number,
+                    atom_1_sn: second.serial_number,
+                    bond_type: b.discrete_type(),
+                });
+            }
             let mut residues = None;
             if kind == MolType::Peptide {
-                let protein = &state.peptides[i];
-                let res: Vec<_> = protein.residues.iter().map(|r| r.to_generic()).collect();
-                let excluded = crate::md::non_amino_acid_sns(&res);
-                atoms.retain(|a| !a.hetero && !excluded.contains(&a.serial_number));
+                let pep_res = crate::md::PeptideMdResidues::new(&state.peptides[i]);
+                let excluded = crate::md::non_amino_acid_sns(&pep_res.residues);
+                atoms.retain(|a| {
+                    !a.hetero
+                        && !excluded.contains(&a.serial_number)
+                        && !pep_res.hidden_sns.contains(&a.serial_number)
+                });
                 let serials: HashSet<_> = atoms.iter().map(|a| a.serial_number).collect();
                 bonds.retain(|b| serials.contains(&b.atom_0_sn) && serials.contains(&b.atom_1_sn));
-                residues = Some(res);
+                residues = Some(pep_res.residues);
             }
             if atoms.is_empty() {
                 return Ok(());
             }
 
-            let specific = state.mol_specific_params.get(&mol.ident).or_else(|| state.mol_specific_params.iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&mol.ident)).map(|(_, v)| v));
+            let specific = state.mol_specific_params.get(&mol.ident).or_else(|| {
+                state
+                    .mol_specific_params
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&mol.ident))
+                    .map(|(_, v)| v)
+            });
             let input = MolDynamics {
-                ff_mol_type: family, atoms, bonds, residues,
+                ff_mol_type: family,
+                atoms,
+                bonds,
+                residues,
                 mol_specific_params: specific.cloned(),
                 ..Default::default()
             };
             let options = ParameterizationOptions::local_only();
             if moving {
-                mobile = Some(state.ff_param_set.parameterize_with_options(&input, &options)
-                    .map_err(|e| format!("{}: {e}", mol.ident))?);
+                mobile = Some(
+                    state
+                        .ff_param_set
+                        .parameterize_with_options(&input, &options)
+                        .map_err(|e| format!("{}: {e}", mol.ident))?,
+                );
             } else {
-                environment.add(state, &input).map_err(|e| format!("{}: {e}", mol.ident))?;
+                environment
+                    .add(state, &input)
+                    .map_err(|e| format!("{}: {e}", mol.ident))?;
             }
 
             Ok(())
@@ -191,34 +371,114 @@ impl Drag {
             hydrogen_constraint: HydrogenConstraint::Flexible,
             barostat_cfg: None,
             max_init_relaxation_iters: None,
-            overrides: MdOverrides { long_range_recip_disabled: true, skip_counterion_insertion: true, skip_water_relaxation: true, ..Default::default() },
+            overrides: MdOverrides {
+                long_range_recip_disabled: true,
+                skip_counterion_insertion: true,
+                skip_water_relaxation: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let molecule = mobile.ok_or("Missing IMD target")?;
-        let params = molecule.explicit_params.as_ref().ok_or("Missing Amber topology")?;
-        // Bonded neighbors, including scaled 1Ã¢â‚¬â€œ4 pairs, follow their Amber terms.
-        let excluded = params.exclusions.iter().copied().chain(params.pairs_14.iter().map(|p| p.0))
-            .map(|(i,j)| (i.min(j), i.max(j))).collect();
+        let params = molecule
+            .explicit_params
+            .as_ref()
+            .ok_or("Missing Amber topology")?;
 
-        let (md, _) = MdState::new(&ComputationDevice::Cpu, &cfg, &[molecule], &state.ff_param_set)
-            .map_err(|e| e.to_string())?;
+        // Amber treats scaled 1-4 pairs separately from ordinary nonbonded contacts.
+        let excluded = params
+            .exclusions
+            .iter()
+            .copied()
+            .chain(params.pairs_14.iter().map(|p| p.0))
+            .map(|(i, j)| (i.min(j), i.max(j)))
+            .collect();
 
-        Ok(Self { md, environment, excluded,  last_input: None })
+        let mut bonded = Vec::new();
+        for &((i, j), ref p) in &params.bonds {
+            if !(p.k_b > 0. && p.r_0 > 0.) {
+                return Err(format!(
+                    "Missing Amber stretching parameters for bond {i}-{j}"
+                ));
+            }
+
+            bonded.push(BondedTerm {
+                indices: [i, j, j],
+                angle: false,
+                equilibrium: p.r_0,
+                tolerance: (MAX_BONDED_STRAIN / p.k_b).sqrt(),
+            });
+        }
+        for &((i, j, k), ref p) in &params.angles {
+            if !(p.k > 0. && p.theta_0 > 0.) {
+                return Err(format!(
+                    "Missing Amber bending parameters for angle {i}-{j}-{k}"
+                ));
+            }
+
+            bonded.push(BondedTerm {
+                indices: [i, j, k],
+                angle: true,
+                equilibrium: p.theta_0,
+                tolerance: (MAX_BONDED_STRAIN / p.k).sqrt(),
+            });
+        }
+
+        let (mut md, _) = MdState::new(
+            &ComputationDevice::Cpu,
+            &cfg,
+            &[molecule],
+            &state.ff_param_set,
+        )
+        .map_err(|e| e.to_string())?;
+
+        if pull_atom.is_some() {
+            for &i in super::pinned_atoms(state, selected) {
+                crate::mol_editor::set_atom_pinned(&mut md.atoms[i], true);
+            }
+        }
+
+        Ok(Self {
+            md,
+            pull_atom,
+            bonded,
+            environment,
+            excluded,
+            reverse_sweep: false,
+            last_input: None,
+            last_update: None,
+        })
     }
 
-    pub(super) fn received_input(&mut self) {
-        self.last_input = Some(Instant::now());
+    pub(super) fn received_input(&mut self) -> bool {
+        let now = Instant::now();
+        self.last_input = Some(now);
+
+        self.last_update
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(8))
     }
 
     pub(super) fn active(&self, held: bool) -> bool {
-        self.last_input.is_some_and(|t| held || t.elapsed() < Duration::from_millis(300))
+        self.last_input
+            .is_some_and(|t| held || t.elapsed() < Duration::from_millis(300))
+            && self
+                .last_update
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(8))
     }
 
-    fn displacement(&self, atom: &AtomDynamics, target: Vec3) -> Result<Vec3, String> {
-        let mut force = atom.force + pull_force(target - atom.posit, 12.);
-        let mut contacts = Vec::new();
-        for site in self.environment.nearby(atom.posit) {
-            let r = atom.posit - site.position;
+    pub(super) fn has_pending_input(&self) -> bool {
+        self.last_input > self.last_update
+    }
+
+    fn environment_interaction(
+        &self,
+        atom: &AtomDynamics,
+        position: Vec3,
+    ) -> Result<(Vec3, f32), String> {
+        let mut force = Vec3::new_zero();
+        let mut energy = 0.;
+        for site in self.environment.nearby(position) {
+            let r = position - site.position;
             let dist = r.magnitude();
             if dist >= CUTOFF {
                 continue;
@@ -229,21 +489,77 @@ impl Drag {
 
             let inv = dist.recip();
             let dir = r * inv;
-            let (sigma, epsilon) = LjCombiningRule::LorentzBerthelot.combine(atom.lj_sigma, atom.lj_eps, site.sigma, site.epsilon);
+            let (sigma, epsilon) = LjCombiningRule::LorentzBerthelot.combine(
+                atom.lj_sigma,
+                atom.lj_eps,
+                site.sigma,
+                site.epsilon,
+            );
             let sr6 = (sigma * inv).powi(6);
             force += dir * (24. * epsilon * sr6 * (2. * sr6 - 1.) * inv);
-            force += ewald::force_coulomb_short_range(dir, dist, inv, atom.partial_charge, site.charge, CUTOFF, self.md.cfg.spme_alpha).0;
-            if epsilon > 0. && dist < sigma + MAX_STEP {
-                contacts.push((r, sigma));
-            }
+            energy += 4. * epsilon * sr6 * (sr6 - 1.);
+            let (electrostatic_force, electrostatic_energy) = ewald::force_coulomb_short_range(
+                dir,
+                dist,
+                inv,
+                atom.partial_charge,
+                site.charge,
+                CUTOFF,
+                self.md.cfg.spme_alpha,
+            );
+            force += electrostatic_force;
+            energy += electrostatic_energy;
         }
+        Ok((force, energy))
+    }
+
+    fn displacement(&self, i: usize, pull: Vec3) -> Result<Vec3, String> {
+        let atom = &self.md.atoms[i];
+        let force = atom.force + pull + self.environment_interaction(atom, atom.posit)?.0;
         if !force.magnitude_squared().is_finite() {
             return Err("Unstable Amber forces. Relax the starting geometry.".into());
         }
 
-        // Small overdamped steps dissipate the work of dragging immediately.
-        let mut step = force * 0.001;
+        self.safe_step(i, force * 0.0005)
+    }
+
+    fn safe_step(&self, i: usize, mut step: Vec3) -> Result<Vec3, String> {
+        let atom = &self.md.atoms[i];
+        let mut contacts = Vec::new();
+        for site in self.environment.nearby(atom.posit) {
+            let r = atom.posit - site.position;
+            let sigma = 0.5 * (atom.lj_sigma + site.sigma);
+            if atom.lj_eps * site.epsilon > 0. && r.magnitude_squared() < (sigma + MAX_STEP).powi(2)
+            {
+                contacts.push((r, sigma));
+            }
+        }
+
+        for &j in &self.md.neighbors_nb.std_std[i] {
+            let other = &self.md.atoms[j];
+            if self.excluded.contains(&(i.min(j), i.max(j))) || atom.lj_eps * other.lj_eps <= 0. {
+                continue;
+            }
+
+            let separation = atom.posit - other.posit;
+            let sigma = 0.5 * (atom.lj_sigma + other.lj_sigma);
+            if separation.magnitude_squared() < (sigma + MAX_STEP).powi(2) {
+                contacts.push((separation, sigma));
+            }
+        }
+
         step *= MAX_STEP / step.magnitude().max(MAX_STEP);
+
+        // At contact, allow the atom to slide along the surface.
+        for &(r, sigma) in &contacts {
+            if r.magnitude_squared() < 1e-10 {
+                return Err("Coincident atoms. Relax the starting geometry.".into());
+            }
+
+            if r.magnitude_squared() <= (sigma + 1e-4).powi(2) {
+                step -= r * (r.dot(step).min(0.) / r.magnitude_squared());
+            }
+        }
         for (r, sigma) in contacts {
             step *= allowed_fraction(r, step, sigma);
         }
@@ -251,137 +567,222 @@ impl Drag {
         Ok(step)
     }
 
-    pub(super) fn advance(&mut self, positions: &mut [Vec3F64], before: &Pose, values: &TransformValues) -> Result<(), String> {
-        let pivot = before.pivot();
-        let rotation = if matches!(before.mode, super::ManipMode::Rotate(_)) {
-            let actual = orientation(before, positions);
-            let angle = 2. * actual.dot(values.rotation).abs().min(1.).acos();
-            // A large ring or wheel input should pull along the arc, including a half-turn.
-            actual.slerp(values.rotation, (0.7 / angle.max(0.7)).min(1.))
-        } else {
-            values.rotation
+    fn relax_bonded(&mut self, limits: &[f32]) -> Result<bool, String> {
+        // Project strained terms with inverse-mass weighting. Check contacts for every correction.
+        for pass in 0..12 {
+            let mut within_limits = true;
+            for n in 0..self.bonded.len() {
+                let index = if pass % 2 == 0 {
+                    n
+                } else {
+                    self.bonded.len() - 1 - n
+                };
+                let term = &self.bonded[index];
+                let (value, gradients) = term.geometry(&self.md.atoms);
+                let error = value - term.equilibrium;
+                if !error.is_finite() {
+                    return Err("Non-finite Amber bonded geometry".into());
+                }
+                if error.abs() <= term.tolerance {
+                    continue;
+                }
+
+                within_limits = false;
+                let ids = term.indices;
+                let count = if term.angle { 3 } else { 2 };
+                let weight: f32 = (0..count)
+                    .filter(|&n| !self.md.atoms[ids[n]].static_)
+                    .map(|n| gradients[n].magnitude_squared() / self.md.atoms[ids[n]].mass)
+                    .sum();
+                if weight < 1e-10 {
+                    continue;
+                }
+
+                let correction = -(error - error.signum() * term.tolerance * 0.5) / weight;
+                for n in 0..count {
+                    let i = ids[n];
+                    if self.md.atoms[i].static_ {
+                        continue;
+                    }
+
+                    let step =
+                        self.safe_step(i, gradients[n] * (correction / self.md.atoms[i].mass))?;
+                    self.md.atoms[i].posit += step;
+                }
+            }
+            if within_limits {
+                return Ok(true);
+            }
+        }
+
+        Ok(self.bonded.iter().zip(limits).all(|(term, &limit)| {
+            (term.geometry(&self.md.atoms).0 - term.equilibrium).abs() <= limit
+        }))
+    }
+
+    // Relax the collective translation coordinate. Internal Amber energies are translation invariant.
+    fn translate_towards(&mut self, delta: Vec3F64) -> Result<(), String> {
+        let distance = delta.magnitude();
+        if distance == 0. {
+            return Ok(());
+        }
+
+        let direction = delta / distance;
+        let mut step = self
+            .environment
+            .translation_limit(&self.md.atoms, direction, distance);
+
+        if step == 0. {
+            return Ok(());
+        }
+
+        // Work stored in the capped spring on the selected atom.
+        let spring_energy = |r: f64| {
+            let extension = r.min(f64::from(ATOM_PULL_CAP / PULL_STIFFNESS));
+
+            0.5 * f64::from(PULL_STIFFNESS) * extension * extension
+                + f64::from(ATOM_PULL_CAP) * (r - extension)
         };
-        let targets: Vec<Vec3> = before.positions.iter().map(|&p|
-            (pivot + rotation.rotate_vec(p - pivot) + values.translation).into()).collect();
+        let energy_at = |shift: Vec3| -> Result<f64, String> {
+            self.md
+                .atoms
+                .iter()
+                .map(|atom| {
+                    self.environment_interaction(atom, atom.posit + shift)
+                        .map(|(_, e)| f64::from(e))
+                })
+                .sum()
+        };
+
+        let start = energy_at(Vec3::new_zero())?;
+        loop {
+            let shift = Vec3::from(direction * step);
+            let work = spring_energy(distance) - spring_energy(distance - step);
+            if energy_at(shift)? - start <= work {
+                for atom in &mut self.md.atoms {
+                    atom.posit += shift;
+                }
+                break;
+            }
+            if step < 1e-5 {
+                break;
+            }
+            step *= 0.5;
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        positions: &mut [Vec3F64],
+        before: &Pose,
+        values: &TransformValues,
+        release: bool,
+    ) -> Result<(), String> {
+        if !release
+            && let Some(i) = self.pull_atom
+            && self.md.atoms.iter().all(|a| !a.static_)
+        {
+            self.translate_towards(before.positions[i] + values.translation - positions[i])?;
+        }
+
+        let pivot = before.pivot();
+        let target: Vec3 =
+            (self.pull_atom.map_or(pivot, |i| before.positions[i]) + values.translation).into();
+        let angular_pull = if matches!(before.mode, super::ManipMode::Rotate(_)) {
+            let error =
+                (values.rotation * orientation(before, positions).inverse()).to_normalized();
+            let axis = Vec3::new(error.x as f32, error.y as f32, error.z as f32);
+            let sin_half = axis.magnitude();
+            if sin_half > 1e-6 {
+                let angle = 2. * sin_half.atan2(error.w.abs() as f32);
+                axis * (angle.min(0.7) * error.w.signum() as f32 / sin_half)
+            } else {
+                Vec3::new_zero()
+            }
+        } else {
+            Vec3::new_zero()
+        };
+
         // Keep periodic images outside the cutoff as a long molecule turns.
         let current: Vec<_> = self.md.atoms.iter().map(|a| a.posit).collect();
-        self.md.cell = dynamics::SimBox::from_solute_atoms(&current, &dynamics::SimBoxInit::Pad(CUTOFF + 2.));
+        self.md.cell =
+            dynamics::SimBox::from_solute_atoms(&current, &dynamics::SimBoxInit::Pad(CUTOFF + 2.));
         let start = Instant::now();
+        self.last_update = Some(start);
+
         for _ in 0..12 {
             let energy = self.md.minimization_energy(&ComputationDevice::Cpu);
             self.md.check_force_error().map_err(|e| e.to_string())?;
             if !energy.is_finite() {
                 return Err("Unstable Amber energy. Relax the starting geometry.".into());
             }
-            let steps = self.md.atoms.iter().zip(&targets)
-                .map(|(a, &p)| self.displacement(a, p)).collect::<Result<Vec<_>, _>>()?;
 
-            // Protect intramolecular contacts too, excluding bonded and angle partners.
-            let mut fraction: f32 = 1.;
-            for (i, neighbors) in self.md.neighbors_nb.std_std.iter().enumerate() {
-                for &j in neighbors {
-                    if j <= i || self.excluded.contains(&(i,j)) {
-                        continue;
-                    }
-                    let a = &self.md.atoms[i];
-                    let b = &self.md.atoms[j];
-                    if a.lj_eps * b.lj_eps > 0. {
-                        fraction = fraction.min(allowed_fraction(a.posit - b.posit, steps[i] - steps[j], (a.lj_sigma + b.lj_sigma) * 0.5));
-                    }
+            // Steer the centroid and apply torque to the current conformation.
+            let atoms = &self.md.atoms;
+            let center =
+                atoms.iter().fold(Vec3::new_zero(), |sum, a| sum + a.posit) / atoms.len() as f32;
+            let translation = target - center;
+
+            let previous: Vec<_> = atoms.iter().map(|a| a.posit).collect();
+
+            // Permit an initially strained input to relax without increasing its distortion.
+            let limits: Vec<_> = self
+                .bonded
+                .iter()
+                .map(|term| {
+                    (term.geometry(atoms).0 - term.equilibrium)
+                        .abs()
+                        .max(term.tolerance)
+                })
+                .collect();
+
+            // Sweep against the latest neighbor positions. A contact limits only this atom.
+            let count = atoms.len();
+            for k in 0..count {
+                let i = if self.reverse_sweep { count - 1 - k } else { k };
+                let atom = &self.md.atoms[i];
+                if atom.static_ {
+                    continue;
                 }
+
+                let delta = match self.pull_atom {
+                    Some(selected) if selected == i && !release => target - atom.posit,
+                    Some(_) => Vec3::new_zero(),
+                    None => translation + angular_pull.cross(atom.posit - center),
+                };
+                let pull = pull_force(delta, PULL_STIFFNESS);
+                // Limit mouse pressure independently of cursor distance.
+                let cap = if self.pull_atom.is_some() {
+                    ATOM_PULL_CAP
+                } else {
+                    6.
+                };
+                let pull = pull * (cap / pull.magnitude().max(1e-12)).min(1.);
+                let step = self.displacement(i, pull)?;
+                self.md.atoms[i].posit += step;
             }
-            for (atom, step) in self.md.atoms.iter_mut().zip(steps) {
-                atom.posit += step * fraction;
+            self.reverse_sweep = !self.reverse_sweep;
+            if !self.relax_bonded(&limits)? {
+                for (atom, p) in self.md.atoms.iter_mut().zip(previous) {
+                    atom.posit = p;
+                }
+
+                break;
             }
-            if fraction == 0. || start.elapsed() >= Duration::from_millis(8) {
+
+            if start.elapsed() >= Duration::from_millis(8) {
                 break;
             }
         }
 
         for (p, atom) in positions.iter_mut().zip(&self.md.atoms) {
-            *p = atom.posit.into();
+            if !atom.static_ {
+                *p = atom.posit.into();
+            }
         }
 
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod temporary_drag_checks {
-    use super::*;
-    use crate::mol_manip::{ManipMode,ManipTarget};
-    use mol_defs::molecules::{Atom,Bond,small::MoleculeSmall};
-    use bio_files::BondType;
-    use na_seq::Element;
-
-    #[test]
-    fn drag_against_fixed_atom_and_rotate() {
-        let mut state = State::default();
-        state.ff_param_set = dynamics::params::FfParamSet::new_amber().unwrap();
-        let atom = |sn,x,y,ff: &str| Atom { serial_number: sn, element: Element::Carbon,
-            force_field_type: Some(ff.into()), partial_charge: Some(0.), posit: Vec3F64::new(x,y,0.), ..Default::default() };
-        let mut bond = Bond::new_basic(1,2,BondType::Single);
-        bond.atom_1=1;
-        let moving = MoleculeSmall::new("pair".into(),vec![atom(1,0.,0.,"c3"),atom(2,0.,1.53,"c3")],vec![bond], Default::default(),None);
-        state.ligands.push(moving);
-        let mut protein = mol_defs::molecules::peptide::MoleculePeptide::default();
-        protein.common.atoms = vec![atom(1,5.,0.,"CT")];
-        protein.common.atom_posits = vec![protein.common.atoms[0].posit];
-        state.peptides.push(protein);
-        let target=ManipTarget::Mol(MolType::Ligand,0);
-        let before=Pose::capture(&state,ManipMode::Move(target)).unwrap();
-        let mut drag=Drag::new(&state,&before).unwrap();
-        let mut pos=before.positions.clone();
-        let values = TransformValues{translation:Vec3F64::new(20.,0.,0.),..Default::default()};
-        for _ in 0..60 {
-            drag.advance(&mut pos,&before,&values).unwrap();
-            for p in &pos {
-                assert!((*p-state.peptides[0].common.atom_posits[0]).magnitude() >= drag.md.atoms[0].lj_sigma as f64 - 0.01);
-            }
-        }
-        assert!(pos[0].x>0.5,"{pos:?}");
-        assert!((pos[0]-pos[1]).magnitude() < 1.8, "{pos:?}");
-        assert!(pos[1].x > pos[0].x+0.01,"{pos:?}");
-        let before=Pose::capture(&state,ManipMode::Rotate(target)).unwrap();
-        let mut drag=Drag::new(&state,&before).unwrap();
-        let rotation=lin_alg::f64::Quaternion::from_axis_angle(Vec3F64::new(0.,0.,1.),1.);
-        let values = TransformValues{rotation,..Default::default()};
-        pos.clone_from(&before.positions);
-        for _ in 0..40 { drag.advance(&mut pos,&before,&values).unwrap(); }
-        assert!(pos[0].x-pos[1].x > 0.5,"{pos:?}");
-
-        let mut scene=graphics::Scene::default();
-        let mut redraw=crate::util::RedrawFlags::default();
-        let mut updates=graphics::EngineUpdates::default();
-        for (kind, ff, na_type) in [(MolType::NucleicAcid,"CT",NucleicAcidType::Dna),(MolType::NucleicAcid,"CT",NucleicAcidType::Rna),(MolType::Lipid,"cA",NucleicAcidType::Dna)] {
-            let mut common = state.ligands[0].common.clone();
-            for a in &mut common.atoms { a.force_field_type=Some(ff.into()); }
-            common.atom_posits.iter_mut().for_each(|p| p.z+=10.);
-            state.lipids.clear();
-            state.nucleic_acids.clear();
-            if kind==MolType::Lipid {
-                state.lipids.push(mol_defs::molecules::lipid::MoleculeLipid { common,..Default::default() });
-            } else {
-                state.nucleic_acids.push(mol_defs::molecules::nucleic_acid::MoleculeNucleicAcid { common,na_type,..Default::default() });
-            }
-            let mode=ManipMode::Move(ManipTarget::Mol(kind,0));
-            state.volatile.mol_manip.mode=mode;
-            state.volatile.mol_manip.imd_enabled=true;
-            assert!(super::super::ensure_session(&mut state));
-            let before=Pose::capture(&state,mode).unwrap();
-            state.volatile.mol_manip.session.as_mut().unwrap().raw_translation=Vec3F64::new(1.,0.,0.);
-            super::super::preview(&mut state,&mut scene,&mut redraw,&mut updates);
-            let after=Pose::capture(&state,mode).unwrap();
-            assert!(after.positions[0].x>0., "{kind:?} {}", super::super::status(&state));
-            super::super::finish_drag(&mut state,&mut redraw);
-            crate::edit_history::undo_redo(&mut state,&mut scene,false,&mut redraw,&mut updates);
-            assert!(before.matches(&state));
-            crate::edit_history::undo_redo(&mut state,&mut scene,true,&mut redraw,&mut updates);
-            assert!(after.matches(&state));
-        }
-        state.lipids[0].common.atoms[0].force_field_type=None;
-        state.volatile.mol_manip.mode=ManipMode::Move(ManipTarget::Mol(MolType::Lipid,0));
-        super::super::ensure_session(&mut state);
-        assert!(matches!(&state.volatile.mol_manip.session.as_ref().unwrap().imd,Some(Err(_))));
     }
 }

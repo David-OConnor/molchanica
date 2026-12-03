@@ -27,8 +27,8 @@ use lin_alg::{
 };
 use mol_defs::{
     molecules::{
-        Atom, Bond, Chain, MolType, MoleculeGeneric, Residue, aa_color,
-        common::MoleculeCommon, small::MoleculeSmall,
+        Atom, Bond, Chain, MolType, MoleculeGeneric, Residue, aa_color, common::MoleculeCommon,
+        small::MoleculeSmall,
     },
     sfc_mesh::{SOLVENT_RAD, make_sas_mesh},
 };
@@ -732,6 +732,8 @@ pub fn close_mol(
 
     #[cfg(feature = "sonification")]
     state.volatile.update_playing_audio_after_close(mol_type, i);
+
+    state.volatile.mol_manip.removed_molecule(mol_type, i);
 
     if let Some(path) = path {
         for history in &mut state.to_save.open_history {

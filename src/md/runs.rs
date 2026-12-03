@@ -42,7 +42,7 @@ pub struct RecentRun {
 
 #[derive(Clone)]
 pub enum RunInputs {
-    Gromacs(Box<crate::gromacs::Setup>),
+    Gromacs(Box<crate::md::gromacs::Setup>),
     Xtb {
         geometry: Vec<AtomGeneric>,
         mols: Vec<(dynamics::FfMolType, MoleculeCommon, usize)>,
@@ -542,7 +542,7 @@ fn gromacs_inputs(
         Err(_) => (mdp_path, mdp),
     };
 
-    RunInputs::Gromacs(Box::new(crate::gromacs::Setup {
+    RunInputs::Gromacs(Box::new(crate::md::gromacs::Setup {
         coordinates: Some(coordinates.to_owned()),
         topology: Some(topology),
         mdp: Some(mdp),
@@ -853,7 +853,7 @@ fn load_xtb(dir: &Path, max_gb: f32) -> io::Result<LoadedRun> {
     mol_set.name = name.clone();
     mol_set.path = Some(path);
 
-    let snapshots = crate::xtb::trajectory_snapshots(frames);
+    let snapshots = crate::quantum_chem::xtb::trajectory_snapshots(frames);
     let load_info = auto.summary(&snapshots, total);
 
     let mut trajectory = Trajectory::new_in_memory(snapshots.clone(), name, dt);

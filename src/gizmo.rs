@@ -403,6 +403,18 @@ pub(crate) fn manipulation_position(state: &State, target: ManipTarget) -> Optio
     };
 
     match state.volatile.operating_mode {
+        OperatingMode::Primary
+            if mol_manip::atom_pull_mode(state, state.volatile.mol_manip.mode) =>
+        {
+            let i = mol_manip::pull_atom(state, state.volatile.mol_manip.mode)?;
+            state
+                .get_mol(mol_type, index)?
+                .common()
+                .atom_posits
+                .get(i)
+                .copied()
+                .map(Into::into)
+        }
         OperatingMode::Primary => state
             .get_mol(mol_type, index)
             .map(|mol| mol.common().centroid().into()),

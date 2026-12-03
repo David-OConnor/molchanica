@@ -315,7 +315,7 @@ pub(crate) fn handle_ui_interactions(
         }
     }
 
-    mol_manip::tick_imd(state, redraw);
+    mol_manip::tick_imd(state, scene, redraw, updates);
 
     let handled = std::mem::take(&mut state.volatile.handled_window_keys);
     if ctx.text_edit_focused() || ctx.memory(|memory| memory.top_modal_layer().is_some()) {

@@ -20,7 +20,6 @@ mod docking;
 mod drawing;
 mod edit_history;
 mod file_io;
-mod force_fields;
 mod inputs;
 mod inspection;
 mod pocket_render;
@@ -46,7 +45,6 @@ mod crystal;
 mod drug_design;
 mod external_tools;
 mod gizmo;
-mod gromacs;
 mod lod_generalization;
 mod md;
 mod mol_alignment;
@@ -56,11 +54,11 @@ mod mol_editor;
 mod mol_manip;
 mod mol_placement;
 mod nucleic_acid_creation;
-mod orca;
 mod peptide_creation;
 mod peptide_ligands;
 mod properties;
 mod protein_alignment;
+mod quantum_chem;
 mod reactions;
 #[cfg(feature = "synthesis")]
 mod reactions_synthesis;
@@ -73,7 +71,6 @@ mod state;
 mod tests;
 mod therapeutic_misc;
 mod threads;
-mod xtb;
 
 use std::time::Instant;
 

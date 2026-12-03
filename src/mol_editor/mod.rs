@@ -126,6 +126,12 @@ pub(crate) fn pull_force(displacement: Vec3F32, strength: f32) -> Vec3F32 {
     force * (100. / magnitude.max(100.))
 }
 
+pub(crate) fn set_atom_pinned(atom: &mut dynamics::AtomDynamics, pinned: bool) {
+    atom.static_ = pinned;
+    atom.vel = Vec3F32::new_zero();
+    atom.accel = Vec3F32::new_zero();
+}
+
 impl MdEditor {
     pub(crate) fn set_pull_target(&mut self, index: usize, target: Vec3F32) {
         self.pull_target = Some((index, target));
@@ -156,9 +162,7 @@ impl MdEditor {
                 continue;
             };
 
-            atom.static_ = pinned;
-            atom.vel = Vec3F32::new_zero();
-            atom.accel = Vec3F32::new_zero();
+            set_atom_pinned(atom, pinned);
             if pinned && !self.pinned_atoms.contains(&i) {
                 self.pinned_atoms.push(i);
             } else if !pinned {
@@ -948,7 +952,7 @@ fn draw_bond(
                 let n = atoms.len();
                 let mut adj = vec![Vec::new(); n];
                 for b in bonds {
-                    if b.bond_type == BondType::Aromatic {
+                    if bond_mesh_type(b) == BondType::Aromatic {
                         adj[b.atom_0].push(b.atom_1);
                         adj[b.atom_1].push(b.atom_0);
                     }

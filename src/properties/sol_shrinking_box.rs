@@ -37,8 +37,10 @@ use mol_defs::molecules::{Atom, common::MoleculeCommon, small::MoleculeSmall};
 use na_seq::Element;
 
 use crate::{
-    gromacs::{make_gromacs_input, molecule_input_from_packed_copies},
-    md::MdBackend,
+    md::{
+        MdBackend,
+        gromacs::{make_gromacs_input, molecule_input_from_packed_copies},
+    },
     properties::{AMU_A3_TO_G_CM3, mean, mixing_analysis, mol_bounding_radius, prepare_mol_for_md},
 };
 

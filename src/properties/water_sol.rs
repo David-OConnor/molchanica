@@ -30,8 +30,7 @@ use mol_defs::{
 use na_seq::Element;
 
 use crate::{
-    gromacs::make_gromacs_input,
-    md::{MdBackend, build_dynamics, run_dynamics_blocking},
+    md::{MdBackend, build_dynamics, gromacs::make_gromacs_input, run_dynamics_blocking},
     properties::{AMU_A3_TO_G_CM3, io_error, mean, min_image, prepare_mol_for_md},
 };
 

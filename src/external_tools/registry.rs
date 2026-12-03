@@ -638,7 +638,8 @@ pub static REGISTRY: &[ToolSpec] = &[
         version_marker: "O   R   C   A",
         slow_probe: false,
     },
-    // Runs GFN-FF; see `force_fields`.
+    // Runs GFN-FF MD (see `force_fields`), and GFN-xTB in the quantum chemistry window (see
+    // `xtb_qc`).
     ToolSpec {
         tool: Tool::Xtb,
         catalog_slug: "xtb",

@@ -875,7 +875,7 @@ fn top_controls(
                 ui,
                 "Q chem",
                 COLOR_HIGHLIGHT,
-                "Run quantum chemistry calculations with Psi4, PySCF or ORCA."
+                "Run quantum chemistry calculations with Psi4, PySCF, ORCA or xTB."
             )
             .clicked()
             {

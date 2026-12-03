@@ -314,7 +314,7 @@ fn force_field_cfg(state: &mut State, ui: &mut Ui) {
     ui.label("Force field:");
     let external_topology = using_gromacs_files(state);
     ui.add_enabled_ui(!external_topology, |ui| {
-        crate::force_fields::selector(state, ui, "md_force_field", external_topology, true);
+        crate::md::force_fields::selector(state, ui, "md_force_field", external_topology, true);
     })
     .response
     .on_disabled_hover_text("GROMACS uses the force field in the loaded TOP.");
@@ -377,6 +377,10 @@ fn selected_mols_summary(state: &State, ui: &mut Ui) {
                 ..format.clone()
             },
         );
+    }
+
+    if md::md_skips_hidden_chains(state) {
+        label.append(". Only visible protein chains", 0., format);
     }
 
     ui.label(label);
@@ -484,7 +488,7 @@ fn run_picker(
             .on_hover_text("Select an MDP, GRO, and TOP together or choose each file separately. GROMACS resolves the TOP's ITP includes.")
             .clicked()
         {
-            super::md_gromacs::pick(state, crate::gromacs::InputFile::Bundle);
+            super::md_gromacs::pick(state, crate::md::gromacs::InputFile::Bundle);
         }
         if state.volatile.md_local.opened_inputs.is_some()
             && ui.button("Use selected molecules").clicked()
@@ -596,7 +600,7 @@ fn preparation_cfg(state: &mut State, ui: &mut Ui) {
     let gfnff = state.force_fields.family == ForceFieldFamily::Gfnn;
 
     if gfnff {
-        crate::force_fields::gfnff_solvent_selector(state, ui, "md_gfnff_solvent");
+        crate::md::force_fields::gfnff_solvent_selector(state, ui, "md_gfnff_solvent");
     } else if using_saved_inputs(state) {
         ui.label("Solvent from saved structure");
     } else {
@@ -1163,7 +1167,7 @@ fn output_control(state: &mut State, ui: &mut Ui) {
 
 pub(super) fn xtb_frame_interval(state: &mut State, ui: &mut Ui) {
     let memory = &mut state.to_save.md.config.snapshot_handlers.memory;
-    let previous = memory.unwrap_or(crate::xtb::DEFAULT_FRAME_INTERVAL);
+    let previous = memory.unwrap_or(crate::quantum_chem::xtb::DEFAULT_FRAME_INTERVAL);
     let mut interval = previous;
     num_field(&mut interval, "Frames every (steps):", 50, ui);
     if interval != previous {

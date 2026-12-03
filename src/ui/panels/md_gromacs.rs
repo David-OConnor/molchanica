@@ -6,7 +6,7 @@ use egui::{
 };
 
 use crate::{
-    gromacs::{InputFile, can_relax, generated_mdp, mdp_field_value, mdp_value, set_mdp_value},
+    md::gromacs::{InputFile, can_relax, generated_mdp, mdp_field_value, mdp_value, set_mdp_value},
     state::State,
 };
 

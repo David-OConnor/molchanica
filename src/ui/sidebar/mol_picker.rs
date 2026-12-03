@@ -540,6 +540,7 @@ fn convert_molecule(
         }
         _ => return,
     };
+    state.volatile.mol_manip.removed_molecule(old_type, old_i);
     common.copy_for_md = None;
     common.entity_i_range = None;
 

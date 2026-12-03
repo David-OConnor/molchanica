@@ -426,6 +426,16 @@ impl Volumes {
         self.items.get(i).map(|volume| volume.bounds().0)
     }
 
+    /// Moves volume `i` so its center is at `posit`.
+    pub fn move_to(&mut self, i: usize, posit: Vec3) {
+        let Some(volume) = self.items.get_mut(i) else {
+            return;
+        };
+
+        volume.placement.translation += posit - volume.bounds().0;
+        self.moved = true;
+    }
+
     /// Moves volume `from` before or after volume `to`.
     fn reorder(&mut self, from: usize, to: usize, after: bool) {
         let len = self.items.len();

@@ -2,6 +2,7 @@
 
 #[cfg(feature = "cuda")]
 pub(crate) mod gpu;
+mod origin;
 
 use std::{
     fs, io,
@@ -21,6 +22,7 @@ use dynamics::ComputationDevice;
 use egui::Context;
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f32::Vec3;
+pub(crate) use origin::Origin;
 use rayon::prelude::*;
 
 use crate::{
@@ -220,6 +222,7 @@ pub(crate) struct Item {
     pub path: PathBuf,
     /// E.g. the molecule it was computed for. Shown instead of the file name.
     pub name: Option<String>,
+    pub origin: Origin,
     pub source: Arc<str>,
     pub data: Arc<Wavefunction>,
     /// Whether this is the active one, inspected in its own window.
@@ -253,6 +256,7 @@ impl Item {
                 + 3.
         });
         Ok(Self {
+            origin: Origin::read(&path, &source),
             path,
             name: None,
             source: source.into(),

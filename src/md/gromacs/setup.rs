@@ -141,7 +141,7 @@ impl Setup {
         Ok(())
     }
 
-    pub(super) fn validate(&self) -> io::Result<()> {
+    pub(crate) fn validate(&self) -> io::Result<()> {
         if self.mdp.is_none() || self.coordinates.is_none() || self.topology.is_none() {
             return Err(io::Error::other("Choose an MDP, GRO, and TOP file."));
         }
@@ -149,7 +149,7 @@ impl Setup {
         Ok(())
     }
 
-    pub(super) fn run(&self) -> io::Result<GromacsOutput> {
+    pub(crate) fn run(&self) -> io::Result<GromacsOutput> {
         self.validate()?;
         let executable = absolute(&find_executable(Tool::Gromacs)?)?;
         let dir = absolute(&create_run_dir("gromacs")?)?;
@@ -158,7 +158,7 @@ impl Setup {
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))
     }
 
-    pub(super) fn save(&self, dir: &Path) -> io::Result<()> {
+    pub(crate) fn save(&self, dir: &Path) -> io::Result<()> {
         self.validate()?;
         let executable = absolute(&find_executable(Tool::Gromacs)?)?;
         let dir = absolute(dir)?;

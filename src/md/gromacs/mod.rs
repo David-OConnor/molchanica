@@ -42,7 +42,10 @@ use mol_defs::molecules::{Atom, Bond, common::MoleculeCommon};
 use na_seq::Element;
 
 use crate::{
-    md::{STATIC_ATOM_DIST_THRESH, add_copies, filter_peptide_atoms, get_mols_sel_for_md},
+    md::{
+        PeptideMdResidues, STATIC_ATOM_DIST_THRESH, add_copies, filter_peptide_atoms,
+        get_mols_sel_for_md,
+    },
     state::{ComputationType, State},
     util::{format_elapsed, handle_err, handle_success},
 };
@@ -356,7 +359,7 @@ pub fn build_molecule_inputs(
     near_lig_thresh: Option<f64>,
     sim_box_init: &SimBoxInit,
     param_set: &FfParamSet,
-    peptide_residues: &HashMap<String, Vec<bio_files::ResidueGeneric>>,
+    peptide_residues: &HashMap<String, PeptideMdResidues>,
 ) -> Result<MoleculeInputs, String> {
     let mut result = Vec::new();
     let mut placed_mols = Vec::new();
@@ -379,10 +382,13 @@ pub fn build_molecule_inputs(
         // todo: Do we need to do anything with the pep atom set here?
         let (dyn_mol, name, pep_set) = if *ff_mol_type == FfMolType::Peptide {
             // Apply the same peptide filtering as the built-in pipeline.
-            let residues = peptide_residues
-                .get(&mol.ident)
-                .map_or(&[][..], Vec::as_slice);
-            let (atoms, pep_set) = filter_peptide_atoms(mol, residues, mols_in, near_lig_thresh);
+            let pep_res = peptide_residues.get(&mol.ident);
+            let (atoms, pep_set) = filter_peptide_atoms(
+                mol,
+                pep_res.unwrap_or(&PeptideMdResidues::default()),
+                mols_in,
+                near_lig_thresh,
+            );
             if atoms.is_empty() {
                 return Err(format!(
                     "{} has no protein atoms after MD filtering",
@@ -403,7 +409,7 @@ pub fn build_molecule_inputs(
                     bonded_only: false,
                     mol_specific_params: None,
                     explicit_params: None,
-                    residues: peptide_residues.get(&mol.ident).cloned(),
+                    residues: pep_res.map(|p| p.residues.clone()),
                 },
                 if peptide_i == 0 {
                     "PEP".to_string()
@@ -449,15 +455,15 @@ pub fn build_molecule_inputs(
                 && let Some(nucleotide) = amber.parameters(*ff_mol_type)
                 && let Some(gaff) = amber.parameters(FfMolType::SmallOrganic)
                 && dyn_mol.atoms.iter().any(|atom| {
-                    atom.force_field_type.as_ref().is_some_and(|name| {
-                        gaff.mass.contains_key(name)
-                            && !nucleotide.mass.contains_key(name)
-                            && !dyn_mol
-                                .mol_specific_params
-                                .as_ref()
-                                .is_some_and(|params| params.mass.contains_key(name))
-                    })
+                atom.force_field_type.as_ref().is_some_and(|name| {
+                    gaff.mass.contains_key(name)
+                        && !nucleotide.mass.contains_key(name)
+                        && !dyn_mol
+                        .mol_specific_params
+                        .as_ref()
+                        .is_some_and(|params| params.mass.contains_key(name))
                 })
+            })
             {
                 return format!(
                     "{message}. This molecule has GAFF2 types. For a ligand, right-click its type indicator and choose Convert to Small Molecule."

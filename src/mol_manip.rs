@@ -337,7 +337,15 @@ impl Default for TransformValues {
     }
 }
 
+struct ImdPins {
+    target: (MolType, usize),
+    ident: String,
+    topology: u64,
+    atoms: Vec<usize>,
+}
+
 struct TransformSession {
+    pull_atom: Option<usize>,
     imd: Option<Result<imd::Drag, String>>,
     before: Pose,
     values: TransformValues,
@@ -347,7 +355,7 @@ struct TransformSession {
 }
 
 pub struct MolManip {
-    pub(crate) imd_enabled: bool,
+    pins: Vec<ImdPins>,
     pub mode: ManipMode,
     pub pivot: Option<Vec3>,
     pub(crate) gizmo_orientation: Quaternion,
@@ -367,7 +375,7 @@ pub struct MolManip {
 impl Default for MolManip {
     fn default() -> Self {
         Self {
-            imd_enabled: false,
+            pins: Vec::new(),
             mode: ManipMode::None,
             pivot: None,
             gizmo_orientation: Quaternion::new_identity(),
@@ -530,37 +538,170 @@ impl Pose {
 }
 
 pub(crate) fn imd_supported(target: ManipTarget) -> bool {
-    matches!(target, ManipTarget::Mol(MolType::Ligand | MolType::NucleicAcid | MolType::Lipid, _))
+    matches!(
+        target,
+        ManipTarget::Mol(MolType::Ligand | MolType::NucleicAcid | MolType::Lipid, _)
+    )
 }
 
-pub(crate) fn tick_imd(state: &mut State, redraw: &mut RedrawFlags) {
+impl TransformSession {
+    fn pivot(&self) -> Vec3F64 {
+        self.pull_atom
+            .map_or_else(|| self.before.pivot(), |i| self.before.positions[i])
+    }
+}
+
+impl MolManip {
+    pub(crate) fn removed_molecule(&mut self, kind: MolType, i: usize) {
+        self.pins.retain(|p| p.target != (kind, i));
+        for pins in &mut self.pins {
+            if pins.target.0 == kind && pins.target.1 > i {
+                pins.target.1 -= 1;
+            }
+        }
+    }
+}
+
+pub(crate) fn pinned_atoms(state: &State, target: (MolType, usize)) -> &[usize] {
+    let Some(pins) = state
+        .volatile
+        .mol_manip
+        .pins
+        .iter()
+        .find(|p| p.target == target)
+    else {
+        return &[];
+    };
+    let Some(mol) = state.get_mol(target.0, target.1) else {
+        return &[];
+    };
+    if pins.ident != mol.common().ident || pins.topology != Pose::topology(mol.common()) {
+        return &[];
+    }
+
+    &pins.atoms
+}
+
+pub(crate) fn set_pins(
+    state: &mut State,
+    target: (MolType, usize),
+    atoms: &[usize],
+    pin: bool,
+    redraw: &mut RedrawFlags,
+) {
+    finish_drag(state, redraw);
+    let Some(mol) = state.get_mol(target.0, target.1) else {
+        return;
+    };
+    let common = mol.common();
+    let mut indices = pinned_atoms(state, target).to_vec();
+    for &i in atoms {
+        if pin && i < common.atoms.len() && !indices.contains(&i) {
+            indices.push(i);
+        } else if !pin {
+            indices.retain(|&a| a != i);
+        }
+    }
+
+    let pins = ImdPins {
+        target,
+        ident: common.ident.clone(),
+        topology: Pose::topology(common),
+        atoms: indices,
+    };
+    state.volatile.mol_manip.pins.retain(|p| p.target != target);
+    if !pins.atoms.is_empty() {
+        state.volatile.mol_manip.pins.push(pins);
+    }
+    redraw.set(target.0);
+}
+
+pub(crate) fn atom_pull_mode(state: &State, mode: ManipMode) -> bool {
+    state.ui.imd_enabled
+        && state.volatile.operating_mode == OperatingMode::Primary
+        && matches!(mode, ManipMode::Move(target) if imd_supported(target))
+}
+
+pub(crate) fn pull_atom(state: &State, mode: ManipMode) -> Option<usize> {
+    let (kind, i) = mode.mol()?;
+    let [atom] = *state.ui.selection.selected_atoms(kind, i) else {
+        return None;
+    };
+
+    (state.volatile.active_mol == Some((kind, i))
+        && state
+            .get_mol(kind, i)?
+            .common()
+            .atom_posits
+            .get(atom)
+            .is_some()
+        && !pinned_atoms(state, (kind, i)).contains(&atom))
+    .then_some(atom)
+}
+
+pub(crate) fn tick_imd(
+    state: &mut State,
+    scene: &mut Scene,
+    redraw: &mut RedrawFlags,
+    updates: &mut EngineUpdates,
+) {
+    let mode = state.volatile.mol_manip.mode;
+    if atom_pull_mode(state, mode) {
+        let selected = pull_atom(state, mode);
+        if selected.is_none() {
+            end_transform(state, scene, false, redraw, updates);
+            return;
+        }
+        if state
+            .volatile
+            .mol_manip
+            .session
+            .as_ref()
+            .is_some_and(|s| s.pull_atom != selected)
+        {
+            finish_drag(state, redraw);
+        }
+    }
+
     if let Some(mut session) = state.volatile.mol_manip.session.take() {
         if let Some(Ok(drag)) = &session.imd
             && drag.active(state.ui.left_click_down)
             && session.before.mode == state.volatile.mol_manip.mode
             && session.before.operating_mode == state.volatile.operating_mode
         {
-            advance_imd(state, &mut session, redraw);
+            advance_imd(state, &mut session, redraw, false);
         }
         state.volatile.mol_manip.session = Some(session);
     }
 }
 
-fn advance_imd(state: &mut State, session: &mut TransformSession, redraw: &mut RedrawFlags) {
-    let Some(Ok(drag)) = &mut session.imd else { return };
+fn advance_imd(
+    state: &mut State,
+    session: &mut TransformSession,
+    redraw: &mut RedrawFlags,
+    release: bool,
+) {
+    let Some(Ok(drag)) = &mut session.imd else {
+        return;
+    };
     let before = &session.before;
-    let Some(mol) = target_mol_mut(state, before.mode, before.operating_mode) else { return };
-    if mol.ident != before.object_key || Pose::topology(mol) != before.topology
-        || mol.atom_posits.len() != before.positions.len() {
+    let Some(mol) = target_mol_mut(state, before.mode, before.operating_mode) else {
+        return;
+    };
+    if mol.ident != before.object_key
+        || Pose::topology(mol) != before.topology
+        || mol.atom_posits.len() != before.positions.len()
+    {
         session.imd = Some(Err("Target changed".into()));
         return;
     }
 
-    match drag.advance(&mut mol.atom_posits, before, &session.values) {
+    match drag.advance(&mut mol.atom_posits, before, &session.values, release) {
         Ok(()) => {
             if matches!(before.mode, ManipMode::Rotate(_)) {
                 let q = imd::orientation(before, &mol.atom_posits);
-                state.volatile.mol_manip.gizmo_orientation = (Quaternion::from(q) * before.gizmo_orientation).to_normalized();
+                state.volatile.mol_manip.gizmo_orientation =
+                    (Quaternion::from(q) * before.gizmo_orientation).to_normalized();
             }
             redraw.set(before.mode.mol().unwrap().0);
         }
@@ -578,6 +719,24 @@ fn ensure_session(state: &mut State) -> bool {
 
         return false;
     }
+    let selected = if atom_pull_mode(state, mode) {
+        let Some(i) = pull_atom(state, mode) else {
+            return false;
+        };
+        Some(i)
+    } else {
+        None
+    };
+
+    if state
+        .volatile
+        .mol_manip
+        .session
+        .as_ref()
+        .is_some_and(|s| s.pull_atom != selected)
+    {
+        finish_drag(state, &mut RedrawFlags::default());
+    }
     if state.volatile.mol_manip.session.as_ref().is_some_and(|s| {
         s.before.mode == mode && s.before.operating_mode == state.volatile.operating_mode
     }) {
@@ -587,16 +746,17 @@ fn ensure_session(state: &mut State) -> bool {
     let Some(before) = Pose::capture(state, mode) else {
         return false;
     };
-    let imd = (state.volatile.mol_manip.imd_enabled
+    let imd = (state.ui.imd_enabled
         && before.operating_mode == OperatingMode::Primary
         && mode.target().is_some_and(imd_supported))
-        .then(|| imd::Drag::new(state, &before));
+    .then(|| imd::Drag::new(state, &before, selected));
     if let Some(Err(error)) = &imd {
         crate::util::handle_err(&mut state.ui, format!("IMD: {error}"));
     }
 
     state.volatile.mol_manip.session = Some(TransformSession {
         imd,
+        pull_atom: selected,
         before,
         values: TransformValues::default(),
         raw_translation: Vec3F64::new_zero(),
@@ -866,9 +1026,10 @@ fn preview(
         ManipMode::None => (),
     }
     if let Some(imd) = &mut session.imd {
-        if let Ok(drag) = imd {
-            drag.received_input();
-            advance_imd(state, &mut session, redraw);
+        if let Ok(drag) = imd
+            && drag.received_input()
+        {
+            advance_imd(state, &mut session, redraw, false);
         }
     } else if apply_values(state, &session.before, values)
         && let Some((kind, i)) = session.before.mode.mol()
@@ -947,7 +1108,7 @@ pub(crate) fn begin_drag(state: &mut State, scene: &Scene, handle: Option<Handle
         {
             before.positions[i].into()
         }
-        _ => before.pivot().into(),
+        _ => manip.session.as_ref().unwrap().pivot().into(),
     });
 }
 
@@ -978,7 +1139,6 @@ pub fn handle_mol_manip_in_plane(
                     .session
                     .as_ref()
                     .unwrap()
-                    .before
                     .pivot()
                     .into()
             });
@@ -1065,8 +1225,7 @@ pub fn handle_mol_manip_in_out(
                 Constraint::Axis(axis) => Vec3F64::from(axis.vector()),
                 _ => fwd,
             };
-            let distance =
-                (session.before.pivot() - Vec3F64::from(scene.camera.position)).magnitude();
+            let distance = (session.pivot() - Vec3F64::from(scene.camera.position)).magnitude();
             let step = state.to_save.control_settings.mol_move_sens as f64 / 1_000. * distance;
             session.raw_translation += direction * (scroll * step);
         }
@@ -1087,20 +1246,41 @@ pub(crate) fn finish_drag(state: &mut State, redraw: &mut RedrawFlags) {
         state.volatile.mol_manip.session = None;
     }
 
-    if let Some(session) = state.volatile.mol_manip.session.take()
-        && session.before.mode == state.volatile.mol_manip.mode
-        && session.before.operating_mode == state.volatile.operating_mode
-        && let Some(after) = Pose::capture(state, session.before.mode)
-        && (after.positions != session.before.positions
-            || after.placement != session.before.placement)
-    {
-        use crate::edit_history::Operation;
-        let op = if session.imd.is_some() {
-            Operation::Pose { before: session.before, after, label: "IMD transform" }
-        } else {
-            Operation::Transform { before: session.before, after, values: session.values }
-        };
-        state.volatile.history.push(op);
+    let session = state.volatile.mol_manip.session.take().filter(|s| {
+        s.before.mode == state.volatile.mol_manip.mode
+            && s.before.operating_mode == state.volatile.operating_mode
+    });
+    if let Some(mut session) = session {
+        if session.pull_atom.is_some()
+            && matches!(&session.imd, Some(Ok(drag)) if drag.has_pending_input())
+        {
+            advance_imd(state, &mut session, redraw, false);
+        }
+
+        if session.pull_atom.is_some() && !session.before.matches(state) {
+            advance_imd(state, &mut session, redraw, true);
+        }
+
+        if let Some(after) = Pose::capture(state, session.before.mode)
+            && (after.positions != session.before.positions
+                || after.placement != session.before.placement)
+        {
+            use crate::edit_history::Operation;
+            let op = if session.imd.is_some() {
+                Operation::Pose {
+                    before: session.before,
+                    after,
+                    label: "IMD transform",
+                }
+            } else {
+                Operation::Transform {
+                    before: session.before,
+                    after,
+                    values: session.values,
+                }
+            };
+            state.volatile.history.push(op);
+        }
     }
     state.volatile.mol_manip.pivot = None;
     state.volatile.mol_manip.dragged = None;
@@ -1152,6 +1332,10 @@ pub(crate) fn end_transform(
     let mode = state.volatile.mol_manip.mode;
     if mode == ManipMode::None {
         return;
+    }
+
+    if atom_pull_mode(state, mode) {
+        redraw.set(mode.mol().unwrap().0);
     }
 
     let imd_pull = state.volatile.operating_mode == OperatingMode::MolEditor
@@ -1317,7 +1501,7 @@ pub(crate) fn status(state: &State) -> String {
         match manip.mode {
             ManipMode::Move(_) => {
                 let v = session.values.translation;
-                format!("Î” ({:+.3}, {:+.3}, {:+.3})", v.x, v.y, v.z)
+                format!("Δ ({:+.3}, {:+.3}, {:+.3})", v.x, v.y, v.z)
             }
             _ => format!("{:+.2}", session.values.angle.to_degrees()),
         }
@@ -1325,9 +1509,9 @@ pub(crate) fn status(state: &State) -> String {
         "0".to_owned()
     };
     let unit = if matches!(manip.mode, ManipMode::Move(_)) {
-        "Ã…"
+        "Å"
     } else {
-        "Â°"
+        "°"
     };
 
     format!(
@@ -1391,7 +1575,10 @@ pub fn set_manip(
         end_transform(state, scene, false, redraw, updates);
         *rebuild_md_editor = op == OperatingMode::MolEditor && !state.mol_editor.md.running;
     }
-    if mode == ManipMode::None || mode == previous {
+    if mode == ManipMode::None
+        || mode == previous
+        || (atom_pull_mode(state, mode) && pull_atom(state, mode).is_none())
+    {
         return;
     }
     let imd_move = op == OperatingMode::MolEditor

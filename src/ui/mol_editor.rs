@@ -600,22 +600,13 @@ fn simulation_controls(state: &mut State, ui: &mut Ui) {
                 .on_hover_text("Spring stiffness in kcal/mol/Å². Pull force is capped at 100 kcal/mol/Å.");
         });
 
-        let indices = match &state.ui.selection {
-            Selection::AtomLig((_, i)) => vec![*i],
-            Selection::AtomsLig((_, indices)) => indices.clone(),
-            _ => Vec::new(),
+        let selected: &[usize] = match &state.ui.selection {
+            Selection::AtomLig((_, i)) => std::slice::from_ref(i),
+            Selection::AtomsLig((_, indices)) => indices,
+            _ => &[],
         };
-        let pinned = &state.mol_editor.md.pinned_atoms;
-        let all_pinned = !indices.is_empty() && indices.iter().all(|i| pinned.contains(i));
-        if ui.add_enabled(!indices.is_empty(), egui::Button::new(if all_pinned { "Unpin selected" } else { "Pin selected" }))
-            .on_hover_text("Hold selected atoms fixed during IMD. Pins clear after structural edits.")
-            .clicked()
-        {
-            state.mol_editor.md.set_pinned(&indices, !all_pinned);
-        }
-        if ui.add_enabled(!state.mol_editor.md.pinned_atoms.is_empty(), egui::Button::new("Unpin all")).clicked() {
-            let pinned = state.mol_editor.md.pinned_atoms.clone();
-            state.mol_editor.md.set_pinned(&pinned, false);
+        if let Some((indices, pinned)) = crate::ui::util::pin_controls(ui, selected, &state.mol_editor.md.pinned_atoms, &state.mol_editor.mol.common.atoms) {
+            state.mol_editor.md.set_pinned(&indices, pinned);
         }
 
         if let Some(md) = &state.mol_editor.md.md {

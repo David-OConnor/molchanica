@@ -11,7 +11,9 @@ use mol_defs::molecules::common::MoleculeCommon;
 use serde_json::Value;
 
 use super::QcRequest;
-use crate::{external_tools::shared_adapter::AdapterResult, orca::MolTarget, ui::COLOR_ACTION};
+use crate::{
+    external_tools::shared_adapter::AdapterResult, quantum_chem::orca::MolTarget, ui::COLOR_ACTION,
+};
 
 pub(super) enum Destination {
     Molecule(MolTarget),
@@ -136,6 +138,22 @@ pub(in crate::ui::popup) fn orca_ui(details: &Value, ui: &mut Ui) -> Option<QcRe
     )
 }
 
+pub(in crate::ui::popup) fn xtb_ui(details: &Value, ui: &mut Ui) -> Option<QcRequest> {
+    let values = details.get("wiberg_bond_orders")?;
+    let geometry = details["final_geometry"]
+        .as_str()
+        .or(details["input_geometry"].as_str())
+        .map(Path::new);
+
+    actions_ui(
+        details,
+        geometry,
+        "Wiberg",
+        || Source::Pairs(values.clone()),
+        ui,
+    )
+}
+
 pub(in crate::ui::popup) fn psi4_ui(result: &AdapterResult, ui: &mut Ui) -> Option<QcRequest> {
     let geometry = result
         .files
@@ -202,7 +220,9 @@ fn actions_ui(
                     .as_array()
                     .is_some_and(|ids| !ids.is_empty())
                 && ui
-                    .button(RichText::new(format!("Assign to {ident}")).color(COLOR_ACTION))
+                    .button(
+                        RichText::new(format!("Assign bond orders to {ident}")).color(COLOR_ACTION),
+                    )
                     .on_hover_text(
                         "Update existing bonds using the atom order from this calculation.",
                     )

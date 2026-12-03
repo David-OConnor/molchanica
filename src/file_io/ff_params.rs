@@ -29,7 +29,7 @@ use dynamics::{
 use na_seq::{AaIdent, AminoAcidGeneral, Nucleotide};
 
 use crate::{
-    force_fields::family_name,
+    md::force_fields::family_name,
     state::State,
     ui::popup::ff_params::{FfCat, ProtMapSel},
 };

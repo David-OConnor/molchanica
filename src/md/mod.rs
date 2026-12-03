@@ -27,18 +27,21 @@ use dynamics::{
 };
 use graphics::{EngineUpdates, Entity, Scene};
 use lin_alg::f64::{Quaternion, Vec3};
-use mol_defs::molecules::{Atom, Bond, common::MoleculeCommon, nucleic_acid::NucleicAcidType};
+use mol_defs::molecules::{
+    Atom, Bond, common::MoleculeCommon, nucleic_acid::NucleicAcidType, peptide::MoleculePeptide,
+};
 use rand::RngExt;
 use viewer::SnapshotViewer;
 
 use crate::{
     cam::move_cam_to_active_mol,
-    gromacs,
+    quantum_chem::xtb,
     state::{ComputationGuard, ComputationType, State},
     util::{RedrawFlags, clear_cli_out, format_elapsed, handle_err, handle_success},
-    xtb,
 };
 
+pub mod force_fields;
+pub mod gromacs;
 pub mod mdposit;
 pub mod runs;
 pub mod trajectory;
@@ -308,23 +311,86 @@ pub fn non_amino_acid_sns(residues: &[ResidueGeneric]) -> HashSet<u32> {
         .collect()
 }
 
-/// Filter out hetero atoms, atoms outside amino acid residues, and if necessary, atoms not close
-/// to a ligand.
+/// A peptide's residues, limited to what MD runs on: its visible chains.
+#[derive(Clone, Default)]
+pub struct PeptideMdResidues {
+    /// Residues in visible chains.
+    pub residues: Vec<ResidueGeneric>,
+    /// Serial numbers of atoms in hidden chains.
+    pub hidden_sns: HashSet<u32>,
+}
+
+impl PeptideMdResidues {
+    pub fn new(pep: &MoleculePeptide) -> Self {
+        let in_hidden_chain = |atom_i: usize| {
+            pep.common
+                .atoms
+                .get(atom_i)
+                .and_then(|a| a.chain)
+                .and_then(|c| pep.chains.get(c))
+                .is_some_and(|c| !c.visible)
+        };
+
+        let mut hidden_sns: HashSet<_> = pep
+            .common
+            .atoms
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| in_hidden_chain(*i))
+            .map(|(_, a)| a.serial_number)
+            .collect();
+
+        let mut residues = Vec::with_capacity(pep.residues.len());
+        for res in &pep.residues {
+            // Drop the whole residue, so templating never sees a partial one.
+            if res.atoms.iter().any(|&i| in_hidden_chain(i)) {
+                hidden_sns.extend(&res.atom_sns);
+                continue;
+            }
+            residues.push(res.to_generic());
+        }
+
+        Self {
+            residues,
+            hidden_sns,
+        }
+    }
+
+    /// Doesn't account for hidden chains.
+    pub fn all(residues: Vec<ResidueGeneric>) -> Self {
+        Self {
+            residues,
+            hidden_sns: HashSet::new(),
+        }
+    }
+}
+
+/// True if a peptide selected for MD has a hidden chain, which MD skips.
+pub fn md_skips_hidden_chains(state: &State) -> bool {
+    state
+        .peptides
+        .iter()
+        .any(|p| p.common.selected_for_md.is_some() && p.chains.iter().any(|c| !c.visible))
+}
+
+/// Filter out hetero atoms, atoms outside amino acid residues or in hidden chains, and if
+/// necessary, atoms not close to a ligand.
 pub fn filter_peptide_atoms(
     pep: &MoleculeCommon,
-    residues: &[ResidueGeneric],
+    pep_res: &PeptideMdResidues,
     mols_non_pep: &[(FfMolType, &MoleculeCommon, usize)],
     near_lig_thresh: Option<f64>,
 ) -> (Vec<AtomGeneric>, HashSet<(usize, usize)>) {
     let mut set = HashSet::new();
-    let excluded = non_amino_acid_sns(residues);
+    let excluded = non_amino_acid_sns(&pep_res.residues);
 
     let atoms = pep
         .atoms
         .iter()
         .enumerate()
         .filter_map(|(i, a)| {
-            if excluded.contains(&a.serial_number) {
+            if excluded.contains(&a.serial_number) || pep_res.hidden_sns.contains(&a.serial_number)
+            {
                 return None;
             }
 
@@ -818,7 +884,7 @@ fn build_dynamics_with_residues(
     static_peptide: bool,
     near_lig_thresh: Option<f64>,
     pep_atom_set: &mut HashSet<(usize, usize)>,
-    peptide_residues: Option<&HashMap<String, Vec<ResidueGeneric>>>,
+    peptide_residues: Option<&HashMap<String, PeptideMdResidues>>,
 ) -> Result<(MdState, Vec<MolDynamics>), ParamError> {
     println!("Setting up dynamics...");
 
@@ -865,7 +931,7 @@ fn build_dynamics_with_residues(
         set
     });
     if let Some(set) = &mut gfnff_params {
-        crate::force_fields::configure_gfnff_md(&mut cfg, set.gfnff_mut().unwrap())
+        force_fields::configure_gfnff_md(&mut cfg, set.gfnff_mut().unwrap())
             .map_err(|e| ParamError::new(&e))?;
     }
 
@@ -1328,16 +1394,11 @@ pub fn get_mols_sel_for_md(state: &State) -> Vec<(FfMolType, &MoleculeCommon, us
     res
 }
 
-pub(crate) fn peptide_residue_map(state: &State) -> HashMap<String, Vec<ResidueGeneric>> {
+pub(crate) fn peptide_residue_map(state: &State) -> HashMap<String, PeptideMdResidues> {
     state
         .peptides
         .iter()
-        .map(|p| {
-            (
-                p.common.ident.clone(),
-                p.residues.iter().map(|r| r.to_generic()).collect(),
-            )
-        })
+        .map(|p| (p.common.ident.clone(), PeptideMdResidues::new(p)))
         .collect()
 }
 
@@ -1365,7 +1426,7 @@ pub(crate) fn setup_mols_dyn_with_residues(
     static_peptide: bool,
     near_lig_thresh: Option<f64>,
     box_dims: Option<(f32, f32, f32)>,
-    peptide_residues: Option<&HashMap<String, Vec<ResidueGeneric>>>,
+    peptide_residues: Option<&HashMap<String, PeptideMdResidues>>,
     ff_family: ForceFieldFamily,
 ) -> Result<(Vec<MolDynamics>, HashSet<(usize, usize)>), ParamError> {
     let gfnff = ff_family == ForceFieldFamily::Gfnn;
@@ -1387,10 +1448,13 @@ pub(crate) fn setup_mols_dyn_with_residues(
         // If so, we must rebuild bonds, as the indices they refer to will have changed, and some bonds
         // are no longer present.
         let dynamics_mol = if is_peptide {
-            let residues = peptide_residues
-                .and_then(|m| m.get(&mol.ident))
-                .map_or(&[][..], Vec::as_slice);
-            let (mut atoms, pep_set) = filter_peptide_atoms(mol, residues, mols, near_lig_thresh);
+            let pep_res = peptide_residues.and_then(|m| m.get(&mol.ident));
+            let (mut atoms, pep_set) = filter_peptide_atoms(
+                mol,
+                pep_res.unwrap_or(&PeptideMdResidues::default()),
+                mols,
+                near_lig_thresh,
+            );
             if gfnff {
                 let positions = mol
                     .atom_posits
@@ -1423,7 +1487,7 @@ pub(crate) fn setup_mols_dyn_with_residues(
                 bonded_only: false,
                 mol_specific_params: None,
                 explicit_params: None,
-                residues: peptide_residues.and_then(|m| m.get(&mol.ident).cloned()),
+                residues: pep_res.map(|p| p.residues.clone()),
             }
         } else {
             let atoms = mol.atoms.iter().map(|a| a.to_generic()).collect();

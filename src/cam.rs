@@ -476,9 +476,13 @@ pub fn move_cam_to_sel(state: &mut State, cam: &mut Camera, updates: &mut Engine
     state.ui.cam_snapshot = None;
 }
 
+/// A short distance in front of the camera.
+pub fn in_front_of_cam(cam: &Camera) -> Vec3 {
+    cam.position + cam.orientation.rotate_vec(FWD_VEC) * MOVE_TO_CAM_DIST
+}
+
 pub fn move_mol_to_cam(mol: &mut MoleculeCommon, cam: &Camera) {
-    let new_posit = cam.position + cam.orientation.rotate_vec(FWD_VEC) * MOVE_TO_CAM_DIST;
-    mol.move_to(new_posit.into());
+    mol.move_to(in_front_of_cam(cam).into());
 }
 
 /// Move a newly opened molecule in front of the camera, into free space where no other molecule
