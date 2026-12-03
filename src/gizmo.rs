@@ -588,6 +588,60 @@ pub(crate) fn update_overlays(state: &mut State, scene: &mut Scene, ctx: &egui::
     if state.volatile.operating_mode == OperatingMode::MolEditor {
         scene.vector_overlays.push(imd_overlay(state, scene));
     }
+    if state.volatile.operating_mode == OperatingMode::Primary && state.ui.imd_enabled {
+        scene.vector_overlays.push(pin_overlay(state, scene));
+    }
+}
+
+/// A pushpin marker on each IMD-pinned atom of visible molecules.
+fn pin_overlay(state: &State, scene: &Scene) -> VectorOverlay {
+    const NEEDLE: OverlayColor = (215, 220, 230, 255);
+    const HEAD: OverlayColor = (235, 70, 70, 255);
+    const OUTLINE: OverlayColor = (20, 24, 32, 230);
+
+    let scale = state.volatile.mol_manip.pixels_per_point;
+    let (x, y, w, h) = viewport_points(scene, scale);
+    let mut overlay = overlay_at(scene, scale, (x, y));
+
+    for target in mol_manip::pin_targets(state) {
+        let Some(mol) = state.get_mol(target.0, target.1) else {
+            continue;
+        };
+        if !mol.common().visible() {
+            continue;
+        }
+
+        for &i in mol_manip::pinned_atoms(state, target) {
+            let Some(&posit) = mol.common().atom_posits.get(i) else {
+                continue;
+            };
+            let (visible, ndc) = scene.camera.in_view(posit.into());
+            if !visible {
+                continue;
+            }
+
+            let (px, py) = ((ndc.0 * 0.5 + 0.5) * w, (0.5 - ndc.1 * 0.5) * h);
+            overlay.primitives.push(OverlayPrimitive::Line {
+                start: (px, py),
+                end: (px + 6., py - 9.),
+                stroke: OverlayStroke::new(1.5, NEEDLE),
+            });
+            overlay.primitives.push(OverlayPrimitive::Circle {
+                center: (px + 8., py - 12.),
+                radius: 4.5,
+                fill: Some(HEAD),
+                stroke: Some(OverlayStroke::new(1., OUTLINE)),
+            });
+            overlay.primitives.push(OverlayPrimitive::Circle {
+                center: (px, py),
+                radius: 1.5,
+                fill: Some(NEEDLE),
+                stroke: None,
+            });
+        }
+    }
+
+    overlay
 }
 
 fn imd_overlay(state: &State, scene: &Scene) -> VectorOverlay {

@@ -290,18 +290,19 @@ fn temp_path(path: &Path) -> io::Result<PathBuf> {
     let filename = path
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid managed filename"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid filename"))?;
 
     Ok(path.with_file_name(format!(".{filename}.{}.tmp", std::process::id())))
 }
 
-fn write_atomically(path: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Managed molecule path has no parent",
-        )
-    })?;
+/// Write via a temporary file beside `path`, so a failed write leaves the old file intact.
+pub(crate) fn write_atomically(
+    path: &Path,
+    write: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Path has no parent"))?;
     fs::create_dir_all(parent)?;
 
     let temp = temp_path(path)?;
