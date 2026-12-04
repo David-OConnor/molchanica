@@ -1,3 +1,4 @@
+use bio_files::BondType;
 use egui::{ComboBox, Ui};
 use graphics::{EngineUpdates, Scene};
 use mol_defs::sfc_mesh::MeshColoring;
@@ -268,6 +269,25 @@ pub fn view_settings(
             &mut state.ui.visibility.labels.residue_letter,
             "Lbl AA",
             "Show or hide one-letter amino-acid labels at each residue's backbone center",
+            ui,
+            redraw,
+        );
+    }
+
+    let has_non_int_bonds = state
+        .peptides
+        .iter()
+        .map(|m| &m.common)
+        .chain(state.ligands.iter().map(|m| &m.common))
+        .chain(state.nucleic_acids.iter().map(|m| &m.common))
+        .chain(state.lipids.iter().map(|m| &m.common))
+        .any(|m| m.bonds.iter().any(|b| b.bond_type == BondType::NonInteger));
+
+    if has_non_int_bonds {
+        toggle_btn(
+            &mut state.ui.visibility.labels.bond_order,
+            "Bond Order",
+            "Show or hide numerical bond order labels on non-integer bonds",
             ui,
             redraw,
         );
