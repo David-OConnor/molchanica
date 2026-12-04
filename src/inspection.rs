@@ -786,33 +786,21 @@ pub(crate) fn add_colors(
     Ok(())
 }
 
-pub fn capture_pick(state: &mut State) {
+/// Adds an atom to the pending measurement, or removes it if already picked. Doesn't touch the
+/// selection.
+fn toggle_pick(state: &mut State, reference: AtomRef) {
     if !state.ui.inspection.picking {
         return;
     }
-    let reference = if state.volatile.md_local.draw_md_mols {
-        state.ui.inspection.trajectory_pick.take()
-    } else {
-        let selected = expression::current_atoms(state);
-        if selected.iter().map(|s| s.atoms.len()).sum::<usize>() != 1 {
-            return;
-        }
-        let selected = &selected[0];
-        state
-            .get_mol(selected.mol_type, selected.mol_i)
-            .map(|m| AtomRef {
-                object: expression::object_key(&m),
-                serial: m.common().atoms[selected.atoms[0]].serial_number,
-                trajectory: false,
-            })
-    };
-    let Some(reference) = reference else {
-        return;
-    };
-    if state.ui.inspection.pending.contains(&reference) {
+
+    let pending = &mut state.ui.inspection.pending;
+    if let Some(i) = pending.iter().position(|a| *a == reference) {
+        pending.remove(i);
+
         return;
     }
-    state.ui.inspection.pending.push(reference);
+
+    pending.push(reference);
     if state.ui.inspection.pending.len() == state.ui.inspection.kind.count() {
         let atoms = std::mem::take(&mut state.ui.inspection.pending);
         let kind = state.ui.inspection.kind;
@@ -870,8 +858,9 @@ pub fn pick_trajectory(state: &mut State, scene: &Scene, cursor: (f32, f32)) {
             }
         }
     }
-    state.ui.inspection.trajectory_pick = hit.map(|(_, a)| a);
-    capture_pick(state);
+    if let Some((_, reference)) = hit {
+        toggle_pick(state, reference);
+    }
 }
 
 pub fn pick_atom(state: &mut State, scene: &Scene, cursor: (f32, f32)) {
@@ -926,15 +915,19 @@ pub fn pick_atom(state: &mut State, scene: &Scene, cursor: (f32, f32)) {
             }
         }
     }
-    if let Some((_, kind, index, atom)) = hit {
-        state.volatile.active_mol = Some((kind, index));
-        state.ui.selection = Selection::Atoms(vec![crate::selection::MoleculeAtoms {
-            mol_type: kind,
-            mol_i: index,
-            atoms: vec![atom],
-        }]);
-        capture_pick(state);
-    }
+    let Some((_, kind, index, atom)) = hit else {
+        return;
+    };
+    let Some(mol) = state.get_mol(kind, index) else {
+        return;
+    };
+
+    let reference = AtomRef {
+        object: expression::object_key(&mol),
+        serial: mol.common().atoms[atom].serial_number,
+        trajectory: false,
+    };
+    toggle_pick(state, reference);
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]

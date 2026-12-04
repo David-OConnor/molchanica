@@ -871,7 +871,7 @@ impl Default for AaSeqDisplayCache {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LabelVis {
     pub residue_letter: bool,
     pub mol: bool,
@@ -898,6 +898,71 @@ impl Default for LabelVis {
         }
     }
 }
+
+/// Leads the versioned project encoding. Older projects start with a bool (0 or 1) instead.
+const LABEL_VIS_MARKER: u8 = u8::MAX;
+const LABEL_VIS_VERSION: u8 = 1;
+
+impl Encode for LabelVis {
+    fn encode<E: bincode::enc::Encoder>(
+        &self,
+        encoder: &mut E,
+    ) -> Result<(), bincode::error::EncodeError> {
+        LABEL_VIS_MARKER.encode(encoder)?;
+        LABEL_VIS_VERSION.encode(encoder)?;
+
+        self.residue_letter.encode(encoder)?;
+        self.mol.encode(encoder)?;
+        self.atom_sn.encode(encoder)?;
+        self.atom_q.encode(encoder)?;
+        self.atom_detailed.encode(encoder)?;
+        self.bond.encode(encoder)?;
+        self.chain.encode(encoder)?;
+        self.bond_order.encode(encoder)
+    }
+}
+
+impl<Context> Decode<Context> for LabelVis {
+    fn decode<D: bincode::de::Decoder<Context = Context>>(
+        decoder: &mut D,
+    ) -> Result<Self, bincode::error::DecodeError> {
+        let first = u8::decode(decoder)?;
+        let versioned = first == LABEL_VIS_MARKER;
+
+        let residue_letter = if versioned {
+            if u8::decode(decoder)? != LABEL_VIS_VERSION {
+                return Err(bincode::error::DecodeError::Other(
+                    "Unsupported label visibility version",
+                ));
+            }
+            bool::decode(decoder)?
+        } else {
+            match first {
+                0 => false,
+                1 => true,
+                v => return Err(bincode::error::DecodeError::InvalidBooleanValue(v)),
+            }
+        };
+
+        let mut result = Self {
+            residue_letter,
+            mol: bool::decode(decoder)?,
+            atom_sn: bool::decode(decoder)?,
+            atom_q: bool::decode(decoder)?,
+            atom_detailed: bool::decode(decoder)?,
+            bond: bool::decode(decoder)?,
+            chain: bool::decode(decoder)?,
+            ..Default::default()
+        };
+        if versioned {
+            result.bond_order = bool::decode(decoder)?;
+        }
+
+        Ok(result)
+    }
+}
+
+bincode::impl_borrow_decode!(LabelVis);
 
 /// Font sizes of the text labels drawn over the 3D render. (`TextOverlay` has no separate stroke
 /// weight; the size is also what controls thickness.)
