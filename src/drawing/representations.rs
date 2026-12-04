@@ -21,7 +21,8 @@ use crate::{
         atoms_bonds::{bond_entities, bond_extent_radius, bond_mesh_type},
         ribbon_mesh::build_ribbon_mesh,
     },
-    render::MESH_POCKET_START,
+    inspection::AtomRef,
+    render::{Color, MESH_POCKET_START},
     selection::{
         Selection, ViewSelLevel,
         expression::{self, object_key},
@@ -62,11 +63,15 @@ impl Representation {
     }
 }
 
+/// Atoms picked for a pending measurement; distinct from `COLOR_SELECTED`.
+const COLOR_MEASURE_PICK: Color = (0.1, 0.45, 1.);
+
 #[derive(Default)]
 pub struct RepresentationCache {
     fingerprint: Option<u64>,
     mesh_slots: Vec<usize>,
     selection: Selection,
+    measure_picks: Vec<AtomRef>,
     pub errors: Vec<String>,
 }
 
@@ -818,7 +823,9 @@ pub fn update(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates)
     let geometry_changed = cache.fingerprint != Some(fingerprint)
         || cache.mesh_slots.first().is_some_and(|&i| i != mesh_start);
     if !geometry_changed {
-        if cache.selection != state.ui.selection {
+        if cache.selection != state.ui.selection
+            || cache.measure_picks != state.ui.inspection.pending
+        {
             update_highlight(state, scene, updates, enabled);
         }
         return;
@@ -905,7 +912,28 @@ fn update_highlight(
             }
         }
     }
+
+    if enabled {
+        for pick in &state.ui.inspection.pending {
+            let Some(point) = pick.position(state) else {
+                continue;
+            };
+
+            let mut entity = Entity::new(
+                MESH_BALL_STICK_SPHERE,
+                point.into(),
+                Quaternion::new_identity(),
+                0.35,
+                COLOR_MEASURE_PICK,
+                ATOM_SHININESS,
+            );
+            entity.class = EntityClass::SelectionHighlight as u32;
+            scene.entities.push(entity);
+        }
+    }
+
     state.volatile.representations.selection = state.ui.selection.clone();
+    state.volatile.representations.measure_picks = state.ui.inspection.pending.clone();
     clear_mol_entity_indices(state, None);
     updates.entities = EntityUpdate::All;
 }

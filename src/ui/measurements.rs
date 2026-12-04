@@ -57,7 +57,6 @@ pub struct InspectionUi {
     pub message: String,
     pub csv: String,
     pub csv_name: String,
-    pub trajectory_pick: Option<AtomRef>,
     pub import: egui_file_dialog::FileDialog,
 }
 
@@ -232,7 +231,8 @@ fn controls(state: &mut State, ui: &mut Ui, ctx: &egui::Context) {
             ui,
             "Pick atoms",
             COLOR_ACTION,
-            "Select atoms in sequence to measure"
+            "Right-click atoms in sequence to measure. Right-click a picked atom to unpick it. \
+            Doesn't change the selection."
         )
         .clicked()
         {
