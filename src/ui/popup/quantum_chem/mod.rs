@@ -1145,6 +1145,9 @@ pub(super) fn output_name(path: &Path) -> Option<&'static str> {
         ("summary", "wiberg-lowdin-bond-orders.xyz") => {
             Some("Wiberg–Löwdin calculation geometry (XYZ)")
         }
+        ("psi4", name) if name.starts_with("irc_traj.") && name.ends_with(".xyz") => {
+            Some("IRC trajectory (XYZ)")
+        }
         ("psi4", "output.dat") | (_, "psi4.out") => Some("Psi4 output"),
         _ => None,
     }

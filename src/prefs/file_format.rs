@@ -486,6 +486,7 @@ impl LabelVis {
             self.bond as u8,
             self.chain as u8,
             self.residue_letter as u8,
+            self.bond_order as u8,
         ]
     }
     pub(crate) fn from_bytes(data: &[u8]) -> io::Result<Self> {
@@ -497,6 +498,7 @@ impl LabelVis {
             bond: data[4] != 0,
             chain: data[5] != 0,
             residue_letter: data.get(6).is_some_and(|v| *v != 0),
+            bond_order: data.get(7).is_none_or(|v| *v != 0),
         })
     }
 }

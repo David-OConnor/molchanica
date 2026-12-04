@@ -5,6 +5,7 @@ use std::{
     collections::HashMap,
     io,
     io::ErrorKind,
+    mem,
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
@@ -1038,6 +1039,7 @@ fn draw_bond(
         neighbor_posit,
         false,
         to_hydrogen,
+        ui.visibility.labels.bond_order,
     ));
 }
 
@@ -1280,7 +1282,8 @@ fn update_edited_mol(state: &mut State, lig_i: usize) -> bool {
 /// compound from any it was loaded from. Identifiers, metadata and other data keyed to that one
 /// would name the wrong thing, so replace them: Our SMILES, and a provisional name, e.g. "Editor 0".
 /// Then look up the structure on PubChem: If it has the compound, its CID and other identifiers
-/// come in, and the name becomes e.g. "Editor | 1123 | Taurine".
+/// come in, and the name becomes e.g. "Editor | 1123 | Taurine". A name the molecule already had
+/// is kept.
 ///
 /// Returns the file the molecule was loaded from, if any.
 fn name_edited_mol(state: &mut State, lig_i: usize) -> Option<PathBuf> {
@@ -1314,8 +1317,17 @@ fn name_edited_mol(state: &mut State, lig_i: usize) -> Option<PathBuf> {
     }
     lig.common.filename.clear();
 
-    lig.common.ident = ident.clone();
-    lig.common.name = Some(ident);
+    // Keep a name it already has, e.g. when updating, unless it's a provisional one matching its
+    // ident.
+    let ident_prev = mem::replace(&mut lig.common.ident, ident.clone());
+    let named = lig
+        .common
+        .name
+        .as_deref()
+        .is_some_and(|n| !n.trim().is_empty() && n != ident_prev);
+    if !named {
+        lig.common.name = Some(ident);
+    }
 
     // Molecule-specific params are keyed by name; build them under the new one.
     lig.frcmod_loaded = false;

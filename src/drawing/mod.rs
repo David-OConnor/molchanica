@@ -1300,6 +1300,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
             neighbor_posit,
             mol_active,
             to_hydrogen,
+            ui.visibility.labels.bond_order,
         );
 
         for ent in entities.iter_mut().filter(|ent| ent.overlay_text.is_none()) {
