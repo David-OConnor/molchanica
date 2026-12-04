@@ -880,6 +880,8 @@ pub struct LabelVis {
     pub atom_detailed: bool,
     pub bond: bool,
     pub chain: bool,
+    /// Numerical labels on non-integer bonds.
+    pub bond_order: bool,
 }
 
 impl Default for LabelVis {
@@ -892,6 +894,7 @@ impl Default for LabelVis {
             atom_detailed: false,
             bond: false,
             chain: false,
+            bond_order: true,
         }
     }
 }

@@ -1144,6 +1144,7 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
             neighbor_posit,
             false,
             to_hydrogen,
+            ui.visibility.labels.bond_order,
         );
 
         if !matches!(view, MoleculeView::BallAndStick | MoleculeView::SpaceFill) {

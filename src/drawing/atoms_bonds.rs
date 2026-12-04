@@ -419,6 +419,7 @@ pub fn bond_entities(
     neighbor: (Vec3, bool),
     mol_active: bool,  // i.e. selected
     to_hydrogen: bool, // A covalent bond to H
+    order_label: bool, // Label non-integer bonds with their order.
 ) -> Vec<Entity> {
     let mut result = Vec::new();
 
@@ -573,7 +574,8 @@ pub fn bond_entities(
         }
     }
 
-    if bond.bond_type == BondType::NonInteger
+    if order_label
+        && bond.bond_type == BondType::NonInteger
         && let Some(order) = bond
             .non_integer_bond_order
             .filter(|order| order.is_finite())

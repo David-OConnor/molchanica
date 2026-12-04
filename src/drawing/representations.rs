@@ -409,6 +409,7 @@ fn fingerprint(state: &State) -> u64 {
     format!("{:?}", state.to_save.inspection.colors).hash(&mut hash);
     format!("{:?}", state.to_save.inspection.solid_colors).hash(&mut hash);
     state.to_save.sa_surface_precision.to_bits().hash(&mut hash);
+    state.ui.visibility.labels.bond_order.hash(&mut hash);
     for (kind, i, mol) in expression::objects(state) {
         (kind as u8).hash(&mut hash);
         i.hash(&mut hash);
@@ -765,6 +766,7 @@ fn draw_layer(
                 false,
                 common.atoms[a].element == Element::Hydrogen
                     || common.atoms[b].element == Element::Hydrogen,
+                state.ui.visibility.labels.bond_order,
             );
             for entity in &mut bonds {
                 let color = entity.color;
