@@ -368,8 +368,8 @@ pub fn build_molecule_inputs(
 
     let mut pep_atom_set = HashSet::new();
     let mut peptide_i = 0;
-    let box_dims = match sim_box_init {
-        SimBoxInit::Fixed((lo, hi)) => Some((hi.x - lo.x, hi.y - lo.y, hi.z - lo.z)),
+    let fixed_box = match sim_box_init {
+        SimBoxInit::Fixed((lo, hi)) => Some((Vec3F64::new_zero(), Vec3F64::from(*hi - *lo))),
         SimBoxInit::Pad(_) => None,
     };
 
@@ -481,7 +481,7 @@ pub fn build_molecule_inputs(
 
         if count > 1 {
             let before_extra = placed_mols.len();
-            add_copies(&mut placed_mols, &dyn_mol, count - 1, box_dims);
+            add_copies(&mut placed_mols, &dyn_mol, count - 1, fixed_box);
             let placed_extra = placed_mols.len() - before_extra;
             if placed_extra != count - 1 {
                 return Err(format!(
