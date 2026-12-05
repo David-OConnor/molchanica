@@ -190,6 +190,7 @@ impl Job {
                         } else {
                             egui::FontFamily::Proportional
                         },
+                        max_dist: None,
                     }),
                     ..Default::default()
                 })

@@ -199,6 +199,7 @@ fn text_overlay(
                 size: ui.label_sizes.atom_sn,
                 color: LABEL_COLOR_ATOM,
                 font_family: FontFamily::Proportional,
+                max_dist: Some(ui.label_max_dist),
             });
         }
     }
@@ -222,6 +223,7 @@ fn text_overlay(
                 size: ui.label_sizes.chain,
                 color: LABEL_COLOR_ATOM,
                 font_family: FontFamily::Proportional,
+                max_dist: None,
             });
         }
     }
@@ -245,6 +247,7 @@ fn text_overlay(
             size: mol_label_size,
             color,
             font_family: FontFamily::Proportional,
+            max_dist: None,
         });
     }
 }
@@ -1155,7 +1158,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
                     ui,
                 );
             } else if editor_atom_sns {
-                entity.overlay_text = Some(mol_editor::atom_sn_label(atom, ui.label_sizes.atom_sn));
+                entity.overlay_text = Some(mol_editor::atom_sn_label(atom, ui));
             }
 
             entity.class = mol.mol_type().entity_type() as u32;
@@ -1167,7 +1170,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
     if let MolGenericRef::Small(m) = &mol
         && show_pharmacophore
     {
-        result.extend(draw_mol_pharmacophore(m, mode, ui.label_sizes.atom_sn));
+        result.extend(draw_mol_pharmacophore(m, mode, ui));
     }
 
     if mol_view == MoleculeView::SpaceFill {
@@ -1380,7 +1383,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
             neighbor_posit,
             mol_active,
             to_hydrogen,
-            ui.visibility.labels.bond_order,
+            ui.visibility.labels.bond_order.then_some(ui.label_max_dist),
         );
 
         for ent in entities.iter_mut().filter(|ent| ent.overlay_text.is_none()) {
@@ -1414,10 +1417,8 @@ pub fn draw_mol_with_pharmacophore_visibility(
                     }
                     atoms_labeled[i_atom] = true;
 
-                    entity.overlay_text = Some(mol_editor::atom_sn_label(
-                        &mol.common().atoms[i_atom],
-                        ui.label_sizes.atom_sn,
-                    ));
+                    entity.overlay_text =
+                        Some(mol_editor::atom_sn_label(&mol.common().atoms[i_atom], ui));
                 }
             }
         }
@@ -1459,7 +1460,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
 fn draw_mol_pharmacophore(
     mol: &MoleculeSmall,
     op_mode: OperatingMode,
-    label_size: f32,
+    ui: &StateUi,
 ) -> Vec<Entity> {
     let mut res = Vec::new();
 
@@ -1481,9 +1482,10 @@ fn draw_mol_pharmacophore(
         if op_mode == OperatingMode::MolEditor {
             ent.overlay_text = Some(TextOverlay {
                 text: format!("{}", i + 1),
-                size: label_size,
+                size: ui.label_sizes.atom_sn,
                 color: LABEL_COLOR_ATOM,
                 font_family: FontFamily::Proportional,
+                max_dist: Some(ui.label_max_dist),
             });
         }
 

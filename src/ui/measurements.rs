@@ -140,11 +140,23 @@ pub fn paint_measurements(
             }
         }
 
-        let anchor = match measurement.kind {
-            MeasureKind::Angle => projected[1],
-            MeasureKind::Dihedral => projected[1].lerp(projected[2], 0.5),
-            MeasureKind::Distance => projected[0].lerp(projected[1], 0.5),
+        let (anchor, anchor_world) = match measurement.kind {
+            MeasureKind::Angle => (projected[1], points[1]),
+            MeasureKind::Dihedral => (
+                projected[1].lerp(projected[2], 0.5),
+                (points[1] + points[2]) / 2.,
+            ),
+            MeasureKind::Distance => (
+                projected[0].lerp(projected[1], 0.5),
+                (points[0] + points[1]) / 2.,
+            ),
         };
+
+        // As with atom and bond labels: hidden when far, where they overlap into clutter.
+        let cam_dist = (anchor_world - Vec3::from(camera.position)).magnitude();
+        if cam_dist > state.ui.label_max_dist as f64 {
+            continue;
+        }
 
         paint_measurement_text(
             painter,

@@ -49,8 +49,9 @@ use crate::{
     },
     selection::{Selection, ViewSelLevel},
     state::{
-        CamSnapshot, DistFilter, LabelSizes, LabelVis, LipidUi, MsaaSetting, NucleicAcidUi,
-        ResColoring, UiVisibility, Visibility,
+        CamSnapshot, DistFilter, LABEL_MAX_DIST_DEFAULT, LABEL_MAX_DIST_MAX, LABEL_MAX_DIST_MIN,
+        LabelSizes, LabelVis, LipidUi, MsaaSetting, NucleicAcidUi, ResColoring, UiVisibility,
+        Visibility,
     },
 };
 
@@ -1400,6 +1401,7 @@ impl UiPrefs {
         out.push(self.floor_visible as u8);
         out.push(self.floor_grid_spacing);
         out.push(self.mol_view_active_site.to_u8());
+        out.extend_from_slice(&self.label_max_dist.to_le_bytes());
 
         out
     }
@@ -1453,6 +1455,8 @@ impl UiPrefs {
         let mut floor_grid_spacing = DEFAULT_FLOOR_GRID_SPACING;
         // Absent in prefs files written before active-site residues had their own view.
         let mut mol_view_active_site = ActiveSiteView::default();
+        // Absent in prefs files written before the label distance cutoff.
+        let mut label_max_dist = LABEL_MAX_DIST_DEFAULT;
         if i + 20 <= data.len() {
             let sizes = &mut label_sizes;
             for size in [
@@ -1480,6 +1484,13 @@ impl UiPrefs {
             if let Some(&v) = data.get(i + 2) {
                 mol_view_active_site = ActiveSiteView::from_u8(v);
             }
+
+            if data.len() >= i + 7 {
+                let v = parse_le!(data, f32, i + 3..i + 7);
+                if v.is_finite() {
+                    label_max_dist = v.clamp(LABEL_MAX_DIST_MIN, LABEL_MAX_DIST_MAX);
+                }
+            }
         }
 
         Ok(Self {
@@ -1494,6 +1505,7 @@ impl UiPrefs {
             dist_filter,
             nearby_dist_thresh,
             label_sizes,
+            label_max_dist,
             floor_visible,
             floor_grid_spacing,
         })
