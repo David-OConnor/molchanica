@@ -689,7 +689,7 @@ pub fn paint(state: &State, scene: &Scene, ctx: &egui::Context, reserved: (f32, 
     let painter = ctx
         .layer_painter(egui::LayerId::new(
             egui::Order::Background,
-            egui::Id::new("measurements"),
+            egui::Id::unique("measurements"),
         ))
         .with_clip_rect(viewport);
 
@@ -771,7 +771,7 @@ pub fn paint_labels(state: &mut State, scene: &Scene, ctx: &egui::Context, reser
     let painter = ctx
         .layer_painter(egui::LayerId::new(
             egui::Order::Background,
-            egui::Id::new("selection_label_lines"),
+            egui::Id::unique("selection_label_lines"),
         ))
         .with_clip_rect(viewport);
 
@@ -782,7 +782,7 @@ pub fn paint_labels(state: &mut State, scene: &Scene, ctx: &egui::Context, reser
         let position = anchor + egui::vec2(label.offset[0], label.offset[1]);
         let position = viewport.shrink(8.).clamp(position);
 
-        egui::Area::new(egui::Id::new(("selection_label", i)))
+        egui::Area::new(egui::Id::unique(("selection_label", i)))
             .order(egui::Order::Middle)
             .movable(false)
             .fixed_pos(position)

@@ -256,7 +256,7 @@ pub(crate) fn pan_control(
         state.ui.pan_drag = None;
         return;
     };
-    let response = egui::Area::new(egui::Id::new("camera_pan"))
+    let response = egui::Area::new(egui::Id::unique("camera_pan"))
         .fixed_pos(rect.min)
         .default_size(rect.size())
         .movable(false)

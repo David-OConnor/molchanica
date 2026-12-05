@@ -1473,7 +1473,7 @@ pub(in crate::ui) fn ff_param_editor(state: &mut State, ui: &mut Ui) {
 
     let family = state.force_fields.family;
 
-    if family == ForceFieldFamily::Gfnn {
+    if family.is_gfnff() {
         gfnff_parameters(state, ui);
 
         return;
@@ -1617,32 +1617,20 @@ pub(in crate::ui) fn ff_param_editor(state: &mut State, ui: &mut Ui) {
     }
 }
 
-fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
-    ui.label("GFN-FF · xTB whole-system potential");
-    ui.label(
-        "Native Dynamics: nonperiodic atoms, flexible hydrogens, no generated solvent or barostat.",
-    );
-    ui.label("Explicit water and ions may be loaded as ordinary molecules.");
-    ui.horizontal(|ui| {
-        crate::md::force_fields::gfnff_solvent_selector(state, ui, "gfnff_parameter_solvent");
-    });
-    ui.add_space(ROW_SPACING);
-
-    let Some(set) = state
-        .force_fields
-        .params
-        .as_mut()
-        .and_then(|p| p.gfnff_mut())
-    else {
-        return;
-    };
-    let path = state.ui.ff_params.gfnff_executable.get_or_insert_with(|| {
+/// The xTB engine, and where to find libxtb and the executable.
+fn xtb_paths(
+    set: &mut dynamics::params::gfnff::GfnffSet,
+    executable: &mut Option<String>,
+    library: &mut Option<String>,
+    ui: &mut Ui,
+) {
+    let path = executable.get_or_insert_with(|| {
         set.executable
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default()
     });
-    let library = state.ui.ff_params.gfnff_library.get_or_insert_with(|| {
+    let library = library.get_or_insert_with(|| {
         set.library
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
@@ -1657,6 +1645,7 @@ fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
                 GfnffEngine::Auto => "Auto",
                 GfnffEngine::Library => "libxtb",
                 GfnffEngine::Executable => "Executable",
+                GfnffEngine::Native => "Native",
             })
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut set.engine, GfnffEngine::Auto, "Auto");
@@ -1686,6 +1675,43 @@ fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
     ui.small(
         "Inspection uses the executable for charges and energy terms. Leave blank for the installed xTB or XTB_EXECUTABLE/PATH.",
     );
+}
+
+fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
+    let native = state.force_fields.family == ForceFieldFamily::GfnffNative;
+    // What computes charges and energy terms.
+    let source = if native { "axtb-gfnff" } else { "xTB" };
+
+    ui.label(if native {
+        "GFN-FF · native whole-system potential (axtb-gfnff). No xTB needed; gas phase only."
+    } else {
+        "GFN-FF · xTB whole-system potential"
+    });
+    ui.label(
+        "Native Dynamics: nonperiodic atoms, flexible hydrogens, no generated solvent or barostat.",
+    );
+    ui.label("Explicit water and ions may be loaded as ordinary molecules.");
+    ui.horizontal(|ui| {
+        crate::md::force_fields::gfnff_solvent_selector(state, ui, "gfnff_parameter_solvent");
+    });
+    ui.add_space(ROW_SPACING);
+
+    let Some(set) = state
+        .force_fields
+        .params
+        .as_mut()
+        .and_then(|p| p.gfnff_mut())
+    else {
+        return;
+    };
+    if !native {
+        xtb_paths(
+            set,
+            &mut state.ui.ff_params.gfnff_executable,
+            &mut state.ui.ff_params.gfnff_library,
+            ui,
+        );
+    }
     let mut override_charge = set.total_charge.is_some();
     if ui
         .checkbox(&mut override_charge, "Override total simulation charge (e)")
@@ -1696,10 +1722,17 @@ fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
     if let Some(charge) = &mut set.total_charge {
         ui.add(egui::DragValue::new(charge).speed(1.).max_decimals(0));
     } else {
-        ui.small("Default total charge: 0. xTB calculates atomic partial charges.");
+        ui.small(format!(
+            "Default total charge: 0. {source} calculates atomic partial charges."
+        ));
     }
     let backend = set.clone();
-    if ui.button("Reload xTB and reassign").clicked() {
+    let reload = if native {
+        "Reassign"
+    } else {
+        "Reload xTB and reassign"
+    };
+    if ui.button(reload).clicked() {
         state.force_fields.invalidate();
         state.ui.ff_params.gfnff_executable = None;
         state.ui.ff_params.gfnff_library = None;
@@ -1711,7 +1744,7 @@ fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
         let result = match job.try_recv() {
             Ok(result) => Some(result),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Some(Err("xTB inspection worker stopped".into()))
+                Some(Err("GFN-FF inspection worker stopped".into()))
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
         };
@@ -1777,7 +1810,7 @@ fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
     if let Some(error) = &st.gfnff_error {
         ui.colored_label(Color32::LIGHT_RED, error);
     }
-    if st.gfnff_report.is_some() && ui.small_button("Show native MD values").clicked() {
+    if st.gfnff_report.is_some() && ui.small_button("Show MD values").clicked() {
         st.gfnff_report = None;
     }
 
@@ -1802,9 +1835,7 @@ fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
                         .md_local
                         .mol_dynamics
                         .as_ref()
-                        .filter(|md| {
-                            md.cfg.ff_family == ForceFieldFamily::Gfnn && md.force_error.is_none()
-                        })
+                        .filter(|md| md.cfg.ff_family.is_gfnff() && md.force_error.is_none())
                         .map(|md| &md.potential_components)
                 });
             let value = components.and_then(|c| c.iter().find(|c| c.name == name));
@@ -1813,8 +1844,8 @@ fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
         }
     });
     ui.add_space(ROW_SPACING);
-    ui.label("xTB derives topology and coefficients from the initial geometry and elements. All terms above contribute to every force evaluation.");
-    ui.label("Read only: energy terms and EEQ charges come from xTB. Coefficients are owned by xTB; LJ σ/ε and Amber PME settings do not apply.");
+    ui.label(format!("{source} derives topology and coefficients from the initial geometry and elements. All terms above contribute to every force evaluation."));
+    ui.label(format!("Read only: energy terms and EEQ charges come from {source}. Coefficients are owned by {source}; LJ σ/ε and Amber PME settings do not apply."));
     if let Some(report) = &state.ui.ff_params.gfnff_report {
         ui.label(format!(
             "Inspected molecule total: {:.6} kcal/mol",
@@ -1832,7 +1863,7 @@ fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
         }
     }
     if let Some(md) = &state.volatile.md_local.mol_dynamics
-        && md.cfg.ff_family == ForceFieldFamily::Gfnn
+        && md.cfg.ff_family.is_gfnff()
     {
         ui.label(format!(
             "Total potential energy: {:.6} kcal/mol",

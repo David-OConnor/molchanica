@@ -26,7 +26,7 @@ use std::{
 };
 
 use bio_files::{
-    AtomGeneric, BondGeneric, create_bonds, gromacs,
+    AtomGeneric, BondGeneric, gromacs,
     gromacs::{
         GromacsInput, GromacsOutput, MdpParams, MoleculeInput,
         gro::{AtomGro, Gro},
@@ -44,7 +44,7 @@ use na_seq::Element;
 use crate::{
     md::{
         PeptideMdResidues, STATIC_ATOM_DIST_THRESH, add_copies, filter_peptide_atoms,
-        get_mols_sel_for_md,
+        filter_peptide_bonds, get_mols_sel_for_md,
     },
     state::{ComputationType, State},
     util::{format_elapsed, handle_err, handle_success},
@@ -396,7 +396,7 @@ pub fn build_molecule_inputs(
                 ));
             }
 
-            let bonds = create_bonds(&atoms);
+            let bonds = filter_peptide_bonds(mol, &atoms);
             (
                 MolDynamics {
                     ff_mol_type: FfMolType::Peptide,

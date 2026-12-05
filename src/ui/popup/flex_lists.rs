@@ -110,7 +110,7 @@ pub(super) fn page<R>(
     salt: &'static str,
     add_contents: impl FnOnce(&mut Ui, &mut PageLists) -> R,
 ) -> R {
-    let id = ui.id().with(salt);
+    let id = ui.scope_id().with(salt);
     let viewport_height = ui.available_height();
 
     let mut prev: PageState = ui.data(|data| data.get_temp(id)).unwrap_or_default();

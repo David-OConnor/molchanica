@@ -497,7 +497,7 @@ pub(crate) fn paint(state: &State, scene: &Scene, ctx: &egui::Context) {
     let painter = ctx
         .layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
-            egui::Id::new("region_selection"),
+            egui::Id::unique("region_selection"),
         ))
         .with_clip_rect(egui::Rect::from_min_size(
             Pos2::new(vp.0, vp.1),

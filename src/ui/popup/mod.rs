@@ -321,7 +321,7 @@ pub(in crate::ui) fn load_popups(
         // An explicit ID, as the dormant `protein_design` window has the same title.
         let open = show_popup(
             popup("Protein design")
-                .id(Id::new("protein_tools"))
+                .id(Id::unique("protein_tools"))
                 .default_width(760.0)
                 .default_height(900.0),
             ui.ctx(),

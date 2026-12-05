@@ -13,7 +13,7 @@ use crate::{
 
 pub(super) fn take(ui: &Ui, action: &str) -> bool {
     ui.ctx().data_mut(|data| {
-        let id = Id::new("editor_action");
+        let id = Id::unique("editor_action");
         if data.get_temp::<String>(id).as_deref() == Some(action) {
             data.remove::<String>(id);
 
@@ -26,8 +26,8 @@ pub(super) fn take(ui: &Ui, action: &str) -> bool {
 
 pub(super) fn palette(state: &State, ui: &mut Ui) {
     ui.ctx()
-        .data_mut(|data| data.remove::<String>(Id::new("editor_action")));
-    let chosen = action_search::show(ui, Id::new("editor_palette"), "Editor actions", || {
+        .data_mut(|data| data.remove::<String>(Id::unique("editor_action")));
+    let chosen = action_search::show(ui, Id::unique("editor_palette"), "Editor actions", || {
         let atom = matches!(
             state.ui.selection,
             Selection::AtomLig(_) | Selection::AtomsLig(_)
@@ -117,7 +117,7 @@ pub(super) fn palette(state: &State, ui: &mut Ui) {
 
     if let Some(chosen) = chosen {
         ui.ctx()
-            .data_mut(|data| data.insert_temp(Id::new("editor_action"), chosen.to_owned()));
+            .data_mut(|data| data.insert_temp(Id::unique("editor_action"), chosen.to_owned()));
     }
 }
 

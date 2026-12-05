@@ -164,12 +164,35 @@ fn chain_filter(
         .on_hover_text("Limit the table to these chains.");
 }
 
-/// A visibility toggle per chain. Returns the index of the chain clicked.
-fn chain_vis_row(mol: &MoleculePeptide, ui: &mut Ui) -> Option<usize> {
+/// A chain visibility change requested from the chain vis row.
+enum ChainVisAction {
+    /// Toggle the chain at this index.
+    Toggle(usize),
+    /// Set every chain's visibility to this value.
+    SetAll(bool),
+}
+
+/// A visibility toggle per chain, with All and None buttons. Returns the action clicked.
+fn chain_vis_row(mol: &MoleculePeptide, ui: &mut Ui) -> Option<ChainVisAction> {
     let mut clicked = None;
 
     ui.horizontal_wrapped(|ui| {
         ui.label("Chain vis:");
+
+        if ui
+            .button("All")
+            .on_hover_text("Show all chains.")
+            .clicked()
+        {
+            clicked = Some(ChainVisAction::SetAll(true));
+        }
+        if ui
+            .button("None")
+            .on_hover_text("Hide all chains.")
+            .clicked()
+        {
+            clicked = Some(ChainVisAction::SetAll(false));
+        }
 
         for (i, chain) in mol.chains.iter().enumerate() {
             let color = active_color(chain.visible);
@@ -178,7 +201,7 @@ fn chain_vis_row(mol: &MoleculePeptide, ui: &mut Ui) -> Option<usize> {
                 .button(RichText::new(chain.id.clone()).color(color))
                 .clicked()
             {
-                clicked = Some(i);
+                clicked = Some(ChainVisAction::Toggle(i));
             }
         }
     });
@@ -205,7 +228,7 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
         format!("Residues and chains from {}", mol.common.ident),
         Color32::WHITE
     );
-    let chain_to_toggle = chain_vis_row(mol, ui);
+    let chain_vis_action = chain_vis_row(mol, ui);
     ui.separator();
     ui.add_space(ROW_SPACING);
 
@@ -472,9 +495,18 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
         state.ui.popup.lig_pocket_creation = false;
     }
 
-    if let Some(chain_i) = chain_to_toggle {
-        let chain = &mut state.peptides[peptide_i].chains[chain_i];
-        chain.visible = !chain.visible;
+    if let Some(action) = chain_vis_action {
+        let chains = &mut state.peptides[peptide_i].chains;
+        match action {
+            ChainVisAction::Toggle(chain_i) => {
+                chains[chain_i].visible = !chains[chain_i].visible;
+            }
+            ChainVisAction::SetAll(visible) => {
+                for chain in chains.iter_mut() {
+                    chain.visible = visible;
+                }
+            }
+        }
 
         if state.ui.mol_view_peptide == MoleculeView::Ribbon {
             state.volatile.flags.update_ss_mesh = true;

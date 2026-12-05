@@ -144,7 +144,7 @@ pub fn selector<T: PartialEq + Copy>(
 
     let id_salt = options
         .iter()
-        .fold(Id::new("selector"), |id, (_, label, _)| id.with(label));
+        .fold(Id::unique("selector"), |id, (_, label, _)| id.with(label));
 
     wrap_together(ui, id_salt, |ui| {
         selector_box().show(ui, add_options);
@@ -195,7 +195,7 @@ pub fn wrapped_section<R>(
     id_salt: impl AsIdSalt,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    let id = ui.id().with(id_salt);
+    let id = ui.scope_id().with(id_salt);
     let width_prev: Option<f32> = ui.data(|d| d.get_temp(id));
 
     // The same test egui uses for widgets. Ending a row with nothing on it would leave a gap.

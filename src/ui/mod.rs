@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::Once,
+    time::{Duration, Instant},
+};
 
 use bio_apis::{pdbe, rcsb};
 use chrono::Local;
@@ -440,7 +443,7 @@ fn search_in_mol(state: &mut State, scene: &mut Scene, redraw: &mut RedrawFlags,
     let search_resp = ui
         .add(
             TextEdit::singleline(&mut state.ui.atom_res_search)
-                .id(egui::Id::new(primary_actions::FIND_ID))
+                .id(egui::Id::unique(primary_actions::FIND_ID))
                 .desired_width(60.)
                 .text_color_opt(text_color),
         )
@@ -977,6 +980,10 @@ fn top_controls(
 /// This function draws the (immediate-mode) GUI.
 /// [UI items](https://docs.rs/egui/latest/egui/struct.Ui.html)
 pub fn ui_handler(state: &mut State, ui: &mut Ui, scene: &mut Scene) -> EngineUpdates {
+    // Once only: each call clones both styles.
+    static COMPACT_STYLE: Once = Once::new();
+    COMPACT_STYLE.call_once(|| use_compact_style(ui.ctx()));
+
     let selection_before = crate::edit_history::SelectionState::capture(state);
     let history_revision = state.volatile.history.revision;
     let editor_before = ui
@@ -1338,7 +1345,7 @@ fn query_input(
         .add_enabled(
             !query_loading,
             TextEdit::singleline(&mut state.ui.db_input)
-                .id(egui::Id::new(primary_actions::DB_QUERY_ID))
+                .id(egui::Id::unique(primary_actions::DB_QUERY_ID))
                 .desired_width(180.),
         )
         .on_hover_text(query_help);

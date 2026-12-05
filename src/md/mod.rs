@@ -17,7 +17,7 @@ use std::{
 
 use bincode::{Decode, Encode};
 use bio_files::{
-    AtomGeneric, ResidueGeneric, ResidueType, create_bonds, gromacs::GromacsOutput,
+    AtomGeneric, BondGeneric, ResidueGeneric, ResidueType, create_bonds, gromacs::GromacsOutput,
     md_params::ForceFieldParams,
 };
 use dynamics::{
@@ -421,6 +421,16 @@ pub fn filter_peptide_atoms(
         .collect();
 
     (atoms, set)
+}
+
+/// Retain covalent topology for the selected peptide atoms.
+fn filter_peptide_bonds(mol: &MoleculeCommon, atoms: &[AtomGeneric]) -> Vec<BondGeneric> {
+    let included: HashSet<_> = atoms.iter().map(|a| a.serial_number).collect();
+    mol.bonds
+        .iter()
+        .filter(|b| included.contains(&b.atom_0_sn) && included.contains(&b.atom_1_sn))
+        .map(Bond::to_generic)
+        .collect()
 }
 
 fn mol_centroid(m: &MolDynamics) -> Vec3 {
@@ -1450,7 +1460,7 @@ pub(crate) fn setup_mols_dyn_with_residues(
     peptide_residues: Option<&HashMap<String, PeptideMdResidues>>,
     ff_family: ForceFieldFamily,
 ) -> Result<(Vec<MolDynamics>, HashSet<(usize, usize)>), ParamError> {
-    let gfnff = ff_family == ForceFieldFamily::Gfnn;
+    let gfnff = ff_family.is_gfnff();
     if gfnff {
         validate_gfnff_positions(mols)?;
     }
@@ -1467,8 +1477,7 @@ pub(crate) fn setup_mols_dyn_with_residues(
         let is_peptide = *ff_mol_type == FfMolType::Peptide;
 
         // In the case of Peptides, we perform optional filtering, e.g. for only atoms near a ligand.
-        // If so, we must rebuild bonds, as the indices they refer to will have changed, and some bonds
-        // are no longer present.
+        // Keep only the existing covalent bonds between selected atoms.
         let dynamics_mol = if is_peptide {
             let pep_res = peptide_residues.and_then(|m| m.get(&mol.ident));
             let (mut atoms, pep_set) = filter_peptide_atoms(
@@ -1496,7 +1505,7 @@ pub(crate) fn setup_mols_dyn_with_residues(
             pep_atom_set.extend(pep_set.into_iter().map(|(_, atom_i)| (peptide_i, atom_i)));
             peptide_i += 1;
 
-            let bonds = create_bonds(&atoms);
+            let bonds = filter_peptide_bonds(mol, &atoms);
 
             MolDynamics {
                 ff_mol_type: FfMolType::Peptide,
@@ -1739,7 +1748,7 @@ pub fn start_md(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdate
     }
 
     if (!gromacs_files
-        && state.force_fields.family == ForceFieldFamily::Gfnn
+        && state.force_fields.family.is_gfnff()
         && !matches!(
             state.to_save.md.backend,
             MdBackend::Dynamics | MdBackend::xTb
@@ -1749,7 +1758,8 @@ pub fn start_md(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdate
     {
         handle_err(
             &mut state.ui,
-            "xTB supports GFN-FF only; GFN-FF supports the Dynamics and xTB backends.".into(),
+            "xTB supports GFN-FF (xTB) only; GFN-FF supports the Dynamics and xTB backends."
+                .into(),
         );
 
         return;
@@ -1775,7 +1785,7 @@ pub fn start_md(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdate
 
     match state.to_save.md.backend {
         MdBackend::Dynamics => {
-            let message = if state.force_fields.family == ForceFieldFamily::Gfnn {
+            let message = if state.force_fields.family.is_gfnff() {
                 "Running MD. Initializing GFN-FF and relaxing the molecules..."
             } else {
                 "Running MD. Initializing water, and relaxing the molecules..."
@@ -1806,7 +1816,7 @@ pub fn start_md_energy_computation(state: &mut State) {
     match launch_md_energy_computation(state) {
         Ok(snap) => {
             if let Some(en) = &snap.energy_data {
-                let data = if state.force_fields.family == ForceFieldFamily::Gfnn {
+                let data = if state.force_fields.family.is_gfnff() {
                     format!(
                         "GFN-FF potential energy: {:.6} kcal/mol",
                         en.energy_potential

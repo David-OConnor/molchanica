@@ -154,7 +154,7 @@ impl AutoLoad {
 
 /// Available system memory, in bytes.
 fn available_memory() -> Option<u64> {
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().ok()?;
     sys.refresh_memory();
     let avail = sys.available_memory();
 
