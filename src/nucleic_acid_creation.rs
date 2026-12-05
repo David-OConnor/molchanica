@@ -99,6 +99,7 @@ pub fn group_residues(mol: &mut MoleculeNucleicAcid, grouping: ResidueGrouping) 
             atom_sns,
             dihedral: None,
             end,
+            active_site: false,
         });
     };
 

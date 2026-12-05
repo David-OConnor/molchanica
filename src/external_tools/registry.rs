@@ -36,11 +36,17 @@ pub enum Tool {
     Orca,
     Xtb,
     Gemmi,
+    /// RustiQ's Hartree–Fock and MP2, compiled in. Not in [`Self::ALL`]: there is nothing to
+    /// install or probe.
+    RustIq,
+    /// Hartree's HF, DFT, MP2, and coupled cluster, compiled in. Not in [`Self::ALL`], as with
+    /// [`Self::RustIq`].
+    Hartree,
 }
 
 impl Tool {
     /// Every tool, in the order the status panel lists them: prediction and design first, then the
-    /// simulation and file-format helpers.
+    /// simulation and file-format helpers. Libraries compiled into Molchanica are left out.
     pub const ALL: [Self; 17] = [
         Self::OpenDde,
         Self::Boltz2,
@@ -88,6 +94,8 @@ pub enum ToolKind {
     VenvPython,
     /// A launcher in a managed Conda prefix.
     CondaScript,
+    /// A Rust library compiled into Molchanica. Always available; never looked for.
+    Library,
 }
 
 /// How Molchanica runs a tool once it is installed.
@@ -157,7 +165,48 @@ pub struct ToolSpec {
     pub slow_probe: bool,
 }
 
+/// What the status panel and links show for a library compiled into Molchanica, which has no
+/// `bio_tools` catalog entry.
+struct LibraryInfo {
+    name: &'static str,
+    summary: &'static str,
+    links: &'static [(&'static str, &'static str)],
+    license: License,
+    license_details: &'static str,
+}
+
+const RUSTIQ: LibraryInfo = LibraryInfo {
+    name: "RustiQ",
+    summary: "Hartree–Fock and MP2, in Rust. Built in; experimental.",
+    links: &[
+        ("Docs", "https://mveril.github.io/RustiQ/"),
+        ("API", "https://docs.rs/rustiq-chem-core"),
+        ("Source", "https://github.com/mveril/RustiQ"),
+    ],
+    license: License::Mit,
+    license_details: "MIT or Apache-2.0.",
+};
+
+const HARTREE: LibraryInfo = LibraryInfo {
+    name: "Hartree",
+    summary: "HF, DFT, MP2, and coupled cluster, in Rust. Built in.",
+    links: &[
+        ("API", "https://docs.rs/hartree"),
+        ("Source", "https://github.com/nmrtist/hartree"),
+    ],
+    license: License::Mit,
+    license_details: "MIT or Apache-2.0.",
+};
+
 impl ToolSpec {
+    fn library(&self) -> Option<&'static LibraryInfo> {
+        match self.tool {
+            Tool::RustIq => Some(&RUSTIQ),
+            Tool::Hartree => Some(&HARTREE),
+            _ => None,
+        }
+    }
+
     /// The shared `bio_tools` catalog entry.
     pub fn catalog(&self) -> Option<&'static CatalogEntry> {
         catalog::by_slug(self.catalog_slug)
@@ -185,6 +234,10 @@ impl ToolSpec {
 
     /// How the tool is written wherever a person reads it.
     pub fn name(&self) -> &'static str {
+        if let Some(library) = self.library() {
+            return library.name;
+        }
+
         match self.recipe() {
             Some(recipe) => recipe.name(),
             None => self.catalog().map_or(self.catalog_slug, CatalogEntry::name),
@@ -193,12 +246,20 @@ impl ToolSpec {
 
     /// A short description, shown in the status panel.
     pub fn summary(&self) -> &'static str {
+        if let Some(library) = self.library() {
+            return library.summary;
+        }
+
         self.catalog()
             .map_or(MISSING_CATALOG, |entry| entry.spec.summary)
     }
 
     /// The page to send someone to for more: the project's home, else its repository, else docs.
     pub fn url(&self) -> &'static str {
+        if let Some(library) = self.library() {
+            return library.links[0].1;
+        }
+
         self.catalog()
             .and_then(|entry| {
                 entry
@@ -212,6 +273,10 @@ impl ToolSpec {
 
     /// Official links in display order, as `(label, url)`. Only links the tool has are included.
     pub fn links(&self) -> Vec<(&'static str, &'static str)> {
+        if let Some(library) = self.library() {
+            return library.links.to_vec();
+        }
+
         let Some(entry) = self.catalog() else {
             return Vec::new();
         };
@@ -233,12 +298,20 @@ impl ToolSpec {
 
     /// The licence's short label, e.g. `MIT`.
     pub fn license(&self) -> License {
+        if let Some(library) = self.library() {
+            return library.license;
+        }
+
         self.catalog()
             .map_or(License::Other, |entry| entry.spec.license)
     }
 
     /// Licence terms of the whole stack a run needs, not just the upstream repository's label.
     pub fn license_details(&self) -> &'static str {
+        if let Some(library) = self.library() {
+            return library.license_details;
+        }
+
         self.catalog()
             .map_or(MISSING_CATALOG, |entry| entry.spec.license_details)
     }
@@ -673,6 +746,42 @@ pub static REGISTRY: &[ToolSpec] = &[
         install_hint: MANAGED_HINT,
         version_args: &["--help"],
         version_marker: "GEMMI library",
+        slow_probe: false,
+    },
+    // HF and MP2 in the quantum chemistry window; see `quantum_chem::rustiq`.
+    ToolSpec {
+        tool: Tool::RustIq,
+        catalog_slug: "rustiq",
+        kind: ToolKind::Library,
+        adapter: ToolAdapter::External,
+        executable: "",
+        exe_override_env: None,
+        root_override_env: None,
+        bundle_root_override_env: None,
+        bundle_subdir: None,
+        required_assets: &[],
+        molchanica_managed: false,
+        install_hint: "Built into Molchanica.",
+        version_args: &[],
+        version_marker: "",
+        slow_probe: false,
+    },
+    // HF, DFT, and post-HF in the quantum chemistry window; see `quantum_chem::hartree_qc`.
+    ToolSpec {
+        tool: Tool::Hartree,
+        catalog_slug: "hartree",
+        kind: ToolKind::Library,
+        adapter: ToolAdapter::External,
+        executable: "",
+        exe_override_env: None,
+        root_override_env: None,
+        bundle_root_override_env: None,
+        bundle_subdir: None,
+        required_assets: &[],
+        molchanica_managed: false,
+        install_hint: "Built into Molchanica.",
+        version_args: &[],
+        version_marker: "",
         slow_probe: false,
     },
 ];

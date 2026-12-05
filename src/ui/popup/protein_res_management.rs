@@ -14,12 +14,12 @@ use mol_defs::molecules::{
 
 use crate::{
     button,
-    cam::move_cam_to_sel,
+    cam::{cam_look_at, move_cam_to_sel},
     drawing::{MoleculeView, peptide::draw_peptide, wrappers::draw_all_pockets},
     label,
     peptide_ligands::{attach_lig, detach_het_res, remove_het_res, set_res_hetero},
     render::MESH_POCKET_START,
-    selection::Selection,
+    selection::{SelAtom, Selection, aa_res_matches, parse_aa_res},
     state::{ResMgmtFilter, State},
     ui::{
         COL_SPACING, COLOR_ACTION, COLOR_REMOVE, ROW_SPACING,
@@ -33,8 +33,18 @@ const HIDE_BTN_WIDTH: f32 = 54.;
 /// Fits "Non-Het".
 const HET_BTN_WIDTH: f32 = 58.;
 
+/// A toggle for whether residues are part of the active site. See `Residue::active_site`.
+pub(in crate::ui) fn active_site_btn(active: bool, residues_desc: &str, ui: &mut Ui) -> bool {
+    ui.button(RichText::new("Active site").color(active_color(active)))
+        .on_hover_text(format!(
+            "Toggle whether {residues_desc} part of the active site. Active-site residues can \
+            have their own view; see \"Active site\" in the view settings."
+        ))
+        .clicked()
+}
+
 /// The residue's chain ID, from its first atom.
-fn res_chain_id<'a>(mol: &'a MoleculePeptide, res: &Residue) -> &'a str {
+pub(in crate::ui) fn res_chain_id<'a>(mol: &'a MoleculePeptide, res: &Residue) -> &'a str {
     res.atoms
         .first()
         .and_then(|&i| mol.common.atoms[i].chain)
@@ -44,16 +54,26 @@ fn res_chain_id<'a>(mol: &'a MoleculePeptide, res: &Residue) -> &'a str {
 }
 
 /// Each whitespace-separated term must match the name, serial number, or chain ID. "chain" limits
-/// the next term to the chain ID. `query` must be lowercase.
+/// the next term to the chain ID. "arg90", "arg 90" or "r90" match that residue exactly. `query`
+/// must be lowercase.
 fn res_matches_search(query: &str, res: &Residue, chain: &str) -> bool {
     let name = res.res_type.to_string().to_lowercase();
     let serial_number = res.serial_number.to_string();
     let chain = chain.to_lowercase();
 
-    let mut terms = query.split_whitespace();
+    let mut terms = query.split_whitespace().peekable();
     while let Some(term) = terms.next() {
+        // "arg 90" spans two terms.
+        let aa_res = parse_aa_res(term).or_else(|| {
+            let pair = parse_aa_res(&format!("{term} {}", terms.peek()?))?;
+            terms.next();
+            Some(pair)
+        });
+
         let matched = if term == "chain" {
             terms.next().is_none_or(|id| id == chain)
+        } else if let Some((aa, sn)) = aa_res {
+            aa_res_matches(res, aa, sn)
         } else {
             name.contains(term) || serial_number.contains(term) || term == chain
         };
@@ -218,6 +238,10 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
             TextEdit::singleline(&mut state.ui.popup.res_mgmt_search)
                 .hint_text("Search name, number, chain")
                 .desired_width(200.),
+        )
+        .on_hover_text(
+            "Space-separated terms; each must match the residue's name, number, or chain. \
+            \"chain B\" matches chain B only. \"Arg90\", \"Arg 90\" or \"R90\" match that residue.",
         );
 
         ui.add_space(COL_SPACING / 2.);
@@ -227,6 +251,10 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
             &mut state.ui.popup.res_mgmt_chains_excluded,
             ui,
         );
+
+        ui.add_space(COL_SPACING / 2.);
+        ui.toggle_value(&mut state.ui.popup.res_mgmt_active_only, "Active site only")
+            .on_hover_text("List only residues that are part of the active site.");
     });
     ui.add_space(ROW_SPACING / 2.);
 
@@ -246,7 +274,9 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
     let mut pocket_to_add = None;
     let mut res_to_detach = None;
     let mut res_to_select = None;
+    let mut cam_target = None;
     let mut res_to_toggle_hidden = None;
+    let mut res_to_toggle_active = None;
     let mut res_to_set_hetero = None;
     let mut res_to_remove = None;
     let mut close = false;
@@ -254,6 +284,7 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
     let filter = state.ui.popup.res_mgmt_filter;
     let search = state.ui.popup.res_mgmt_search.to_lowercase();
     let chains_excluded = &state.ui.popup.res_mgmt_chains_excluded;
+    let active_only = state.ui.popup.res_mgmt_active_only;
 
     let mut residues: Vec<_> = mol
         .residues
@@ -263,6 +294,7 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
             let chain = res_chain_id(mol, res);
 
             res_in_type_filter(mol, *i, filter)
+                && (!active_only || res.active_site)
                 && !chains_excluded.contains(chain)
                 && res_matches_search(&search, res, chain)
         })
@@ -275,7 +307,7 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
 
     ScrollArea::vertical().max_height(400.).show(ui, |ui| {
         Grid::new("res_mgmt_grid")
-            .num_columns(9)
+            .num_columns(11)
             .spacing([ROW_SPACING, ROW_SPACING / 2.])
             .striped(true)
             .show(ui, |ui| {
@@ -302,6 +334,19 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
                     ui.label(format!("chain {}", res_chain_id(mol, res)));
                     ui.label(format!("{} atoms", res.atoms.len()));
 
+                    if ui
+                        .button("Cam")
+                        .on_hover_text(
+                            "Move the camera to this residue, looking at it. Doesn't change the \
+                            selection.",
+                        )
+                        .clicked()
+                    {
+                        cam_target = mol
+                            .get_sel_atom(&Selection::Residue(res_i))
+                            .map(|atom| atom.posit);
+                    }
+
                     // What clicking sets, as with Hide/Unhide.
                     let het_text = if hetero { "Non-Het" } else { "Hetero" };
                     if ui
@@ -313,6 +358,10 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
                         .clicked()
                     {
                         res_to_set_hetero = Some((res_i, !hetero));
+                    }
+
+                    if active_site_btn(res.active_site, "this residue is", ui) {
+                        res_to_toggle_active = Some(res_i);
                     }
 
                     if is_ligand
@@ -448,6 +497,12 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
         redraw.set_all();
     }
 
+    if let Some(target) = cam_target {
+        cam_look_at(&mut scene.camera, target);
+        updates.camera = true;
+        state.ui.cam_snapshot = None;
+    }
+
     if let Some(res_i) = res_to_toggle_hidden {
         let hidden_residues = &mut state.peptides[peptide_i].hidden_residues;
         if !hidden_residues.remove(&res_i) {
@@ -456,6 +511,12 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
 
         state.volatile.flags.ss_mesh_dirty = true;
         draw_peptide(state, scene, updates);
+    }
+
+    if let Some(res_i) = res_to_toggle_active {
+        let res = &mut state.peptides[peptide_i].residues[res_i];
+        res.active_site = !res.active_site;
+        redraw.peptide = true;
     }
 
     if let Some((res_i, hetero)) = res_to_set_hetero {

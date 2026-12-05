@@ -431,8 +431,8 @@ fn search_in_mol(state: &mut State, scene: &mut Scene, redraw: &mut RedrawFlags,
     let help_txt = "Search in the active molecule or sequence by position or residue letter; \
     for molecules, search by atom serial number, residue serial number, \
     amino acid identifier, hetero residue name, etc. In Atom/Bond mode, an atom serial number \
-    matches the atom and its connected bonds. Press Enter to go to the next match, e.g. the \
-    same residue number in another chain.";
+    selects that atom. \"Arg90\", \"Arg 90\" or \"R90\" selects that residue in either mode. \
+    Matching residues in all visible chains are selected together. Enter leaves the field.";
 
     let text_color = state.ui.atom_res_search_miss.then_some(COLOR_OUT_ERROR);
 
@@ -446,12 +446,11 @@ fn search_in_mol(state: &mut State, scene: &mut Scene, redraw: &mut RedrawFlags,
         )
         .on_hover_text(help_txt);
 
-    let enter_pressed = search_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-
-    if search_resp.changed() || enter_pressed {
+    // Enter surrenders focus, so movement keys etc. reach the scene.
+    if search_resp.changed() {
         let sel_prev = state.ui.selection.clone();
 
-        let found = select_from_search(state, enter_pressed);
+        let found = select_from_search(state);
         let miss = !found && !state.ui.atom_res_search.trim().is_empty();
 
         if miss != state.ui.atom_res_search_miss {
@@ -470,11 +469,6 @@ fn search_in_mol(state: &mut State, scene: &mut Scene, redraw: &mut RedrawFlags,
             {
                 *center = orbit_center(state);
             }
-        }
-
-        // Enter surrenders focus by default; keep it, so repeated presses cycle through matches.
-        if enter_pressed {
-            search_resp.request_focus();
         }
     }
 

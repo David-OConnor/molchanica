@@ -40,7 +40,7 @@ use mol_defs::{
 use na_seq::{AaIdent, AminoAcid, Sequence};
 
 use crate::{
-    drawing::MoleculeView,
+    drawing::{ActiveSiteView, MoleculeView},
     external_tools::data_root,
     file_io::FileDialogs,
     md::{MdStateLocal, trajectory::Trajectory},
@@ -692,6 +692,8 @@ pub struct StateUi {
     pub synthesis_reactions: crate::reactions_synthesis::SynthesisReactionsState,
     /// View mode for proteins/peptides.
     pub mol_view_peptide: MoleculeView,
+    /// View mode for active-site residues of proteins/peptides.
+    pub mol_view_active_site: ActiveSiteView,
     /// View mode for everything other than proteins/peptides.
     pub mol_view: MoleculeView,
     pub view_sel_level: ViewSelLevel,
@@ -882,6 +884,8 @@ pub struct LabelVis {
     pub chain: bool,
     /// Numerical labels on non-integer bonds.
     pub bond_order: bool,
+    /// Distance, angle, and dihedral measurements.
+    pub measurements: bool,
 }
 
 impl Default for LabelVis {
@@ -895,13 +899,14 @@ impl Default for LabelVis {
             bond: false,
             chain: false,
             bond_order: true,
+            measurements: true,
         }
     }
 }
 
 /// Leads the versioned project encoding. Older projects start with a bool (0 or 1) instead.
 const LABEL_VIS_MARKER: u8 = u8::MAX;
-const LABEL_VIS_VERSION: u8 = 1;
+const LABEL_VIS_VERSION: u8 = 2;
 
 impl Encode for LabelVis {
     fn encode<E: bincode::enc::Encoder>(
@@ -918,7 +923,8 @@ impl Encode for LabelVis {
         self.atom_detailed.encode(encoder)?;
         self.bond.encode(encoder)?;
         self.chain.encode(encoder)?;
-        self.bond_order.encode(encoder)
+        self.bond_order.encode(encoder)?;
+        self.measurements.encode(encoder)
     }
 }
 
@@ -928,9 +934,11 @@ impl<Context> Decode<Context> for LabelVis {
     ) -> Result<Self, bincode::error::DecodeError> {
         let first = u8::decode(decoder)?;
         let versioned = first == LABEL_VIS_MARKER;
+        let mut version = 0;
 
         let residue_letter = if versioned {
-            if u8::decode(decoder)? != LABEL_VIS_VERSION {
+            version = u8::decode(decoder)?;
+            if !(1..=LABEL_VIS_VERSION).contains(&version) {
                 return Err(bincode::error::DecodeError::Other(
                     "Unsupported label visibility version",
                 ));
@@ -954,8 +962,11 @@ impl<Context> Decode<Context> for LabelVis {
             chain: bool::decode(decoder)?,
             ..Default::default()
         };
-        if versioned {
+        if version >= 1 {
             result.bond_order = bool::decode(decoder)?;
+        }
+        if version >= 2 {
+            result.measurements = bool::decode(decoder)?;
         }
 
         Ok(result)
@@ -1103,6 +1114,8 @@ pub struct PopupState {
     pub res_mgmt_search: String,
     /// Chain IDs the residue management popup doesn't list.
     pub res_mgmt_chains_excluded: HashSet<String>,
+    /// The residue management popup lists only active-site residues.
+    pub res_mgmt_active_only: bool,
     /// Adding a ligand to a protein. `Some` while that popup is open.
     pub lig_attach: Option<LigAttachUi>,
     pub parquet_db: bool,

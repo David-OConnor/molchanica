@@ -4,10 +4,12 @@
 //!
 //! [xTB docs](https://xtb-docs.readthedocs.io/en/latest/)
 
-use std::{env, fmt::Write as _, fs, io, path::Path, process::Command, thread};
+use std::{env, fmt::Write as _, fs, io, path::Path, process::Command};
 
+use bio_files::xyz::load_xyz_trajectory;
 use serde_json::{Value, json};
 
+use super::ScanPeak;
 use crate::{
     external_tools::{
         RunControl, Tool, find_executable, run_tool_logged, shared_adapter::AdapterResult,
@@ -160,6 +162,7 @@ pub struct XtbParams {
     /// Lower is tighter.
     pub accuracy: f32,
     pub max_scc_iters: u32,
+    /// Set from the saved prefs, or the cores, when the quantum chemistry window first opens.
     pub threads: u32,
     pub molden: bool,
     pub density_cube: bool,
@@ -175,8 +178,6 @@ pub struct XtbParams {
 
 impl Default for XtbParams {
     fn default() -> Self {
-        let cores = thread::available_parallelism().map_or(1, |n| n.get());
-
         Self {
             method: XtbMethod::default(),
             task: XtbTask::default(),
@@ -190,7 +191,7 @@ impl Default for XtbParams {
             electronic_temp: 300.,
             accuracy: 1.,
             max_scc_iters: 250,
-            threads: cores.min(8) as u32,
+            threads: 1,
             molden: true,
             density_cube: false,
             cube_step: 0.3,
@@ -225,30 +226,9 @@ impl XtbParams {
         }
     }
 
-    /// The geometry's rows, less blank and comment lines.
-    fn geometry_rows(&self) -> impl Iterator<Item = &str> {
-        self.geometry
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-    }
-
     /// Why the geometry can't be written as XYZ, if it can't.
     pub fn geometry_error(&self) -> Option<String> {
-        self.geometry_rows().enumerate().find_map(|(i, row)| {
-            let words: Vec<&str> = row.split_whitespace().collect();
-            let valid = match words.as_slice() {
-                [symbol, coords @ ..] if coords.len() == 3 => {
-                    symbol.starts_with(|c: char| c.is_ascii_alphabetic())
-                        && coords
-                            .iter()
-                            .all(|v| v.parse::<f64>().is_ok_and(f64::is_finite))
-                }
-                _ => false,
-            };
-
-            (!valid).then(|| format!("Row {} isn't an element, then x, y, z.", i + 1))
-        })
+        geometry_error(&self.geometry)
     }
 
     /// The xcontrol input, if one is needed.
@@ -327,23 +307,6 @@ impl XtbParams {
         args
     }
 
-    /// The geometry as an XYZ file, with rows past `max_atoms` left out.
-    fn xyz(&self, title: &str, max_atoms: usize) -> String {
-        let count = self.geometry_rows().count();
-        let title = title.lines().next().unwrap_or_default();
-        let mut text = format!("{count}\n{title}\n");
-
-        for row in self.geometry_rows().take(max_atoms) {
-            text.push_str(row);
-            text.push('\n');
-        }
-        if count > max_atoms {
-            let _ = writeln!(text, "…and {} more atoms", count - max_atoms);
-        }
-
-        text
-    }
-
     /// The command line and files a run uses, with geometry rows past `max_atoms` left out.
     pub fn preview(&self, title: &str, max_atoms: usize) -> String {
         let args: Vec<String> = self
@@ -359,7 +322,7 @@ impl XtbParams {
             .collect();
 
         let mut text = format!("# Command\nxtb {}\n\n# {GEOMETRY}\n", args.join(" "));
-        text.push_str(&self.xyz(title, max_atoms));
+        text.push_str(&xyz(&self.geometry, title, max_atoms));
         if let Some(xcontrol) = self.xcontrol() {
             let _ = write!(text, "\n# {XCONTROL}\n{xcontrol}");
         }
@@ -405,6 +368,49 @@ impl XtbParams {
     }
 }
 
+/// A form geometry's rows of element, then x, y, z in Å, less blank and comment lines.
+pub fn geometry_rows(geometry: &str) -> impl Iterator<Item = &str> {
+    geometry
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+}
+
+/// Why a form geometry can't be written as XYZ, if it can't.
+pub fn geometry_error(geometry: &str) -> Option<String> {
+    geometry_rows(geometry).enumerate().find_map(|(i, row)| {
+        let words: Vec<&str> = row.split_whitespace().collect();
+        let valid = match words.as_slice() {
+            [symbol, coords @ ..] if coords.len() == 3 => {
+                symbol.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && coords
+                        .iter()
+                        .all(|v| v.parse::<f64>().is_ok_and(f64::is_finite))
+            }
+            _ => false,
+        };
+
+        (!valid).then(|| format!("Row {} isn't an element, then x, y, z.", i + 1))
+    })
+}
+
+/// A form geometry as an XYZ file, with rows past `max_atoms` left out.
+pub fn xyz(geometry: &str, title: &str, max_atoms: usize) -> String {
+    let count = geometry_rows(geometry).count();
+    let title = title.lines().next().unwrap_or_default();
+    let mut text = format!("{count}\n{title}\n");
+
+    for row in geometry_rows(geometry).take(max_atoms) {
+        text.push_str(row);
+        text.push('\n');
+    }
+    if count > max_atoms {
+        let _ = writeln!(text, "…and {} more atoms", count - max_atoms);
+    }
+
+    text
+}
+
 /// One xTB run, ready to start.
 pub struct XtbJob {
     args: Vec<String>,
@@ -422,7 +428,7 @@ pub struct XtbJob {
 impl XtbJob {
     /// `target`: the molecule the geometry came from, if it still matches it.
     pub fn new(params: &XtbParams, title: &str, target: Option<MolTarget>) -> io::Result<Self> {
-        if params.geometry_rows().next().is_none() {
+        if geometry_rows(&params.geometry).next().is_none() {
             return Err(io::Error::other("Enter a geometry."));
         }
         if let Some(error) = params.geometry_error() {
@@ -445,7 +451,7 @@ impl XtbJob {
 
         Ok(Self {
             args: params.args(),
-            xyz: params.xyz(title, usize::MAX),
+            xyz: xyz(&params.geometry, title, usize::MAX),
             xcontrol: params.xcontrol(),
             threads: params.threads.max(1),
             method: params.method(),
@@ -527,6 +533,9 @@ pub fn run(job: XtbJob, control: &RunControl) -> io::Result<AdapterResult> {
     }
 
     let mut details = parse_output(&text, &directory, job.method, &job.elements());
+    if let Some(peak) = read_scan_peak(&directory) {
+        details["scan_peak"] = peak;
+    }
 
     let geometry = directory.join(FINAL_GEOMETRY);
     let geometry = geometry.is_file().then_some(geometry);
@@ -593,6 +602,35 @@ fn xtb_error(text: &str) -> Option<String> {
 // ---------------------------------------------------------------------------------------------
 // Output parsing
 // ---------------------------------------------------------------------------------------------
+
+/// Extract the highest-energy frame from xTB's relaxed-scan trajectory.
+fn read_scan_peak(directory: &Path) -> Option<Value> {
+    let frames = load_xyz_trajectory(&directory.join("xtbscan.log")).ok()?;
+    let energies = frames
+        .iter()
+        .map(|frame| {
+            let comment = frame.comment.trim();
+            let value = comment
+                .strip_prefix("energy:")
+                .or_else(|| comment.strip_prefix("SCF done"))?
+                .split_whitespace()
+                .next()?;
+
+            value
+                .parse::<f64>()
+                .ok()
+                .filter(|energy| energy.is_finite())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let peak = ScanPeak::from_energies(energies.into_iter())?;
+
+    let filename = format!("xtbscan.{:03}.xyz", peak.step);
+    let path = directory.join(&filename);
+    frames[peak.step - 1].save(&path).ok()?;
+    let xyz = fs::read_to_string(path).ok();
+
+    Some(peak.details(&filename, xyz))
+}
 
 /// Results read from xTB's output and files, as the run details. Keys match ORCA's where they
 /// mean the same, so the two share a results summary.

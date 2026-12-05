@@ -1,21 +1,34 @@
 //! Paginated reaction cards shared by the ligand and protein sidebars.
 
+use std::collections::{HashMap, HashSet};
+
 use bio_apis::{
     chebi, pubchem,
     rhea::{Reaction, ReactionSide},
 };
+use bio_files::ResidueType;
 use egui::{
     Align, Align2, Button, Color32, FontId, Frame, Layout, RichText, ScrollArea, Sense, Slider,
     TextStyle, Ui, pos2, vec2,
 };
 use graphics::{EngineUpdates, Scene};
+use mol_defs::molecules::peptide::MoleculePeptide;
+use na_seq::AaIdent;
 
 use crate::{
     mol_diagrams::{DIAGRAM_SCALE_MAX, DIAGRAM_SCALE_MIN, DiagramRequest},
     prefs::ToSave,
-    reactions::{Entry, McsaEntry, McsaMatch, ParticipantAction, Query, ReactionsState},
+    reactions::{
+        Entry, McsaEntry, McsaHit, McsaMatch, ParticipantAction, Query, ReactionsState,
+        mcsa_residue_matches, open_url,
+    },
     state::State,
-    ui::{misc::selector, util::open_chebi_download},
+    ui::{
+        COLOR_ACTION,
+        misc::selector,
+        popup::protein_res_management::{active_site_btn, res_chain_id},
+        util::open_chebi_download,
+    },
     util::{RedrawFlags, handle_err, make_lig_3d},
 };
 
@@ -64,7 +77,14 @@ pub(super) fn poll_downloads(
     super::reactions_synthesis::poll_downloads(state, scene, redraw, updates);
 }
 
-pub(super) fn reactions_window(state: &mut ReactionsState, to_save: &mut ToSave, ui: &mut Ui) {
+/// `peptide` is the protein the window was opened for, if any.
+pub(super) fn reactions_window(
+    state: &mut ReactionsState,
+    to_save: &mut ToSave,
+    mut peptide: Option<&mut MoleculePeptide>,
+    redraw: &mut RedrawFlags,
+    ui: &mut Ui,
+) {
     state.diagrams.poll(ui.ctx());
     ui.heading(RichText::new(&state.title).color(Color32::WHITE));
     let has_chebi_id = matches!(state.selected.as_ref(), Some(Query::Chebi(_)));
@@ -173,19 +193,21 @@ pub(super) fn reactions_window(state: &mut ReactionsState, to_save: &mut ToSave,
         }
 
         ui.add_space(12.0);
-        let mcsa_loading = matches!(state.mcsa.get(displayed_query), Some(McsaEntry::Loading(_)));
-        search_mcsa = ui
-            .add_enabled(
-                matches!(entry, Entry::Ready(_)) && !mcsa_loading,
-                Button::new(RichText::new("Search M-CSA").color(Color32::WHITE)),
-            )
-            .on_hover_text(
-                "Find mechanism entries in M-CSA, by UniProt accession, Rhea cross-reference, or \
-                EC number. Opens the entry in your browser if there's a single best match.",
-            )
-            .clicked();
+        search_mcsa = mcsa_button(
+            state.mcsa.get(displayed_query),
+            matches!(entry, Entry::Ready(_)),
+            ui,
+        );
     });
-    search_mcsa |= mcsa_results(state, displayed_query, ui);
+    search_mcsa |= mcsa_results(
+        &mut state.mcsa,
+        &mut state.mcsa_chains_excluded,
+        &state.title,
+        displayed_query,
+        peptide.as_deref_mut(),
+        redraw,
+        ui,
+    );
     ui.separator();
 
     let mut retry = false;
@@ -294,9 +316,47 @@ pub(super) fn reactions_window(state: &mut ReactionsState, to_save: &mut ToSave,
     }
 }
 
-/// M-CSA lookup status and entry links, grouped by how they matched. Returns true to retry.
-fn mcsa_results(state: &ReactionsState, query: &Query, ui: &mut Ui) -> bool {
-    let Some(entry) = state.mcsa.get(query) else {
+/// "Search M-CSA" until a search finds entries; then a button opening the selected entry.
+/// Returns true to search.
+fn mcsa_button(mcsa: Option<&McsaEntry>, rhea_ready: bool, ui: &mut Ui) -> bool {
+    match mcsa {
+        Some(McsaEntry::Ready { hits, selected }) => {
+            if let Some(hit) = hits.get(*selected)
+                && ui
+                    .button(RichText::new("Open M-CSA page in browser").color(Color32::WHITE))
+                    .on_hover_text(format!("M-CSA {}: {}", hit.id, hit.name))
+                    .clicked()
+            {
+                open_url(&hit.url);
+            }
+
+            false
+        }
+        _ => ui
+            .add_enabled(
+                rhea_ready && !matches!(mcsa, Some(McsaEntry::Loading(_))),
+                Button::new(RichText::new("Search M-CSA").color(Color32::WHITE)),
+            )
+            .on_hover_text(
+                "Find mechanism entries and their catalytic residues in M-CSA, by UniProt \
+                accession, Rhea cross-reference, or EC number.",
+            )
+            .clicked(),
+    }
+}
+
+/// M-CSA lookup status, entries grouped by how they matched, and the selected entry's catalytic
+/// residues. Returns true to retry.
+fn mcsa_results(
+    mcsa: &mut HashMap<Query, McsaEntry>,
+    chains_excluded: &mut HashSet<String>,
+    title: &str,
+    query: &Query,
+    peptide: Option<&mut MoleculePeptide>,
+    redraw: &mut RedrawFlags,
+    ui: &mut Ui,
+) -> bool {
+    let Some(entry) = mcsa.get_mut(query) else {
         return false;
     };
 
@@ -310,18 +370,17 @@ fn mcsa_results(state: &ReactionsState, query: &Query, ui: &mut Ui) -> bool {
         McsaEntry::Failed(error) => {
             let mut retry = false;
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(Color32::LIGHT_RED, error);
+                ui.colored_label(Color32::LIGHT_RED, error.as_str());
                 retry = ui.button("Retry").clicked();
             });
 
             return retry;
         }
-        McsaEntry::Ready(hits) if hits.is_empty() => {
+        McsaEntry::Ready { hits, .. } if hits.is_empty() => {
             ui.horizontal_wrapped(|ui| {
                 ui.label("No M-CSA entries found.");
 
-                let term: String = state
-                    .title
+                let term: String = title
                     .bytes()
                     .map(|b| match b {
                         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' => {
@@ -331,35 +390,349 @@ fn mcsa_results(state: &ReactionsState, query: &Query, ui: &mut Ui) -> bool {
                     })
                     .collect();
                 ui.hyperlink_to(
-                    format!("Search M-CSA for \"{}\"", state.title),
+                    format!("Search M-CSA for \"{title}\""),
                     format!("https://www.ebi.ac.uk/thornton-srv/m-csa/search/?s={term}"),
                 );
             });
         }
-        McsaEntry::Ready(hits) => {
+        McsaEntry::Ready { hits, selected } => {
             ScrollArea::vertical()
                 .id_salt(("mcsa_results", query))
-                .max_height(90.0)
+                .max_height(70.0)
                 .show(ui, |ui| {
                     for tier in [McsaMatch::UniProt, McsaMatch::RheaXref, McsaMatch::Ec] {
-                        let mut tier_hits = hits.iter().filter(|h| h.matched == tier).peekable();
+                        let mut tier_hits = hits
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, h)| h.matched == tier)
+                            .peekable();
                         if tier_hits.peek().is_none() {
                             continue;
                         }
 
                         ui.horizontal_wrapped(|ui| {
                             ui.weak(format!("M-CSA – {}", tier.label()));
-                            for hit in tier_hits {
-                                ui.hyperlink_to(format!("{}: {}", hit.id, hit.name), &hit.url)
-                                    .on_hover_text(format!("EC {}", hit.ecs.join(", ")));
+                            for (i, hit) in tier_hits {
+                                ui.selectable_value(
+                                    selected,
+                                    i,
+                                    format!("{}: {}", hit.id, hit.name),
+                                )
+                                .on_hover_text(format!(
+                                    "EC {}. Click to show its catalytic residues.",
+                                    hit.ecs.join(", ")
+                                ));
                             }
                         });
                     }
                 });
+
+            if let Some(hit) = hits.get(*selected) {
+                let accessions = match query {
+                    Query::UniProt(a) => &a[..],
+                    _ => &[],
+                };
+
+                ui.add_space(4.0);
+                mcsa_residues(hit, peptide, accessions, chains_excluded, redraw, ui);
+            }
         }
     }
 
     false
+}
+
+fn role_color(function_type: &str) -> Color32 {
+    match function_type {
+        "reactant" => Color32::from_rgb(240, 165, 95),
+        "interaction" => Color32::from_rgb(125, 195, 230),
+        _ => Color32::from_rgb(175, 175, 190),
+    }
+}
+
+/// E.g. "Arg7 (chain A)".
+fn res_desc(mol: &MoleculePeptide, res_i: usize) -> String {
+    let Some(res) = mol.residues.get(res_i) else {
+        return String::new();
+    };
+
+    let name = match &res.res_type {
+        ResidueType::AminoAcid(aa) => aa.to_str(AaIdent::ThreeLetters),
+        other => other.to_string(),
+    };
+    format!(
+        "{name}{} (chain {})",
+        res.serial_number,
+        res_chain_id(mol, res)
+    )
+}
+
+/// The entry's catalytic residues, with M-CSA's PDB and UniProt numbering, location, roles,
+/// and annotation. With `peptide`, toggles to mark its matching residues as the active site, and
+/// checkboxes limiting these to some of its chains.
+fn mcsa_residues(
+    hit: &McsaHit,
+    peptide: Option<&mut MoleculePeptide>,
+    accessions: &[String],
+    chains_excluded: &mut HashSet<String>,
+    redraw: &mut RedrawFlags,
+    ui: &mut Ui,
+) {
+    const PDB_LABEL_GUIDE: &str = "PDB residue: author number, then PDB sequence number in \
+        parentheses if different, chain, then biological-assembly chain in parentheses if \
+        different.";
+
+    if hit.residues.is_empty() {
+        ui.label(format!(
+            "M-CSA lists no catalytic residues for entry {}.",
+            hit.id
+        ));
+        return;
+    }
+
+    let mut pdb_ids: Vec<&str> = hit
+        .residues
+        .iter()
+        .filter_map(|r| r.reference_chain())
+        .map(|c| c.pdb_id.as_str())
+        .filter(|id| !id.is_empty())
+        .collect();
+    pdb_ids.sort_unstable();
+    pdb_ids.dedup();
+
+    let mut uniprot_ids: Vec<&str> = hit
+        .residues
+        .iter()
+        .filter_map(|r| r.reference_sequence())
+        .map(|s| s.uniprot_id.as_str())
+        .filter(|id| !id.is_empty())
+        .collect();
+    uniprot_ids.sort_unstable();
+    uniprot_ids.dedup();
+
+    // The protein's residues each catalytic residue maps to, in any chain.
+    let matches_any_chain: Vec<Vec<usize>> = hit
+        .residues
+        .iter()
+        .map(|r| match peptide.as_deref() {
+            Some(mol) => mcsa_residue_matches(mol, r, accessions),
+            None => Vec::new(),
+        })
+        .collect();
+
+    // Chains with matching residues, in the protein's order.
+    let chain_ids: Vec<&str> = match peptide.as_deref() {
+        Some(mol) => {
+            let matched: HashSet<&str> = matches_any_chain
+                .iter()
+                .flatten()
+                .map(|&i| res_chain_id(mol, &mol.residues[i]))
+                .collect();
+
+            let mut ids: Vec<&str> = mol
+                .chains
+                .iter()
+                .map(|c| c.id.as_str())
+                .filter(|id| matched.contains(id))
+                .collect();
+            ids.dedup();
+            ids
+        }
+        None => Vec::new(),
+    };
+
+    // As above, in the checked chains only.
+    let matches: Vec<Vec<usize>> = matches_any_chain
+        .iter()
+        .map(|res_is| {
+            res_is
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    peptide.as_deref().is_some_and(|mol| {
+                        !chains_excluded.contains(res_chain_id(mol, &mol.residues[i]))
+                    })
+                })
+                .collect()
+        })
+        .collect();
+
+    let is_active = |res_is: &[usize]| {
+        peptide.as_deref().is_some_and(|mol| {
+            res_is
+                .iter()
+                .all(|&i| mol.residues.get(i).is_some_and(|r| r.active_site))
+        })
+    };
+
+    let all_matched: Vec<usize> = matches.iter().flatten().copied().collect();
+    // Residues to set, and whether to make them part of the active site.
+    let mut to_set: Option<(Vec<usize>, bool)> = None;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("Catalytic residues ({}):", hit.residues.len()))
+                .color(Color32::WHITE),
+        );
+        for id in &pdb_ids {
+            ui.hyperlink_to(
+                format!("PDB {id}"),
+                format!("https://www.rcsb.org/structure/{id}"),
+            )
+            .on_hover_text("M-CSA's reference structure");
+        }
+        for id in &uniprot_ids {
+            ui.hyperlink_to(
+                format!("UniProt {id}"),
+                format!("https://www.uniprot.org/uniprotkb/{id}"),
+            )
+            .on_hover_text("M-CSA's reference sequence");
+        }
+
+        ui.add_space(12.0);
+        ui.weak("Roles:");
+        for function_type in ["reactant", "interaction", "spectator"] {
+            ui.label(RichText::new(function_type).color(role_color(function_type)));
+        }
+
+        if !chain_ids.is_empty() {
+            ui.add_space(12.0);
+            if ui
+                .add_enabled(
+                    !is_active(&all_matched),
+                    Button::new(RichText::new("Add all to the active site").color(COLOR_ACTION)),
+                )
+                .on_hover_text(
+                    "Mark the protein's residues matching these, in the checked chains, as part \
+                    of its active site.",
+                )
+                .clicked()
+            {
+                to_set = Some((all_matched.clone(), true));
+            }
+
+            ui.weak("Chains:");
+            for &id in &chain_ids {
+                let mut checked = !chains_excluded.contains(id);
+                if ui
+                    .checkbox(&mut checked, id)
+                    .on_hover_text(format!(
+                        "Include chain {id}'s residues when marking the active site from these."
+                    ))
+                    .changed()
+                {
+                    if checked {
+                        chains_excluded.remove(id);
+                    } else {
+                        chains_excluded.insert(id.to_owned());
+                    }
+                }
+            }
+        }
+    });
+
+    ScrollArea::vertical()
+        .id_salt(("mcsa_residues", hit.id))
+        .max_height(220.0)
+        .show(ui, |ui| {
+            for (i, residue) in hit.residues.iter().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(mol) = peptide.as_deref() {
+                        let res_is = &matches[i];
+
+                        if res_is.is_empty() {
+                            let reason = if matches_any_chain[i].is_empty() {
+                                format!("No matching residue in {}.", mol.common.ident)
+                            } else {
+                                "Its matching residues are in unchecked chains.".to_owned()
+                            };
+                            ui.add_enabled(false, Button::new("Active site"))
+                                .on_disabled_hover_text(reason);
+                        } else {
+                            let desc: Vec<_> = res_is.iter().map(|&r| res_desc(mol, r)).collect();
+                            let verb = if res_is.len() == 1 { "is" } else { "are" };
+                            let active = is_active(res_is);
+
+                            if active_site_btn(active, &format!("{} {verb}", desc.join(", ")), ui) {
+                                to_set = Some((res_is.clone(), !active));
+                            }
+                        }
+                    }
+
+                    match residue.reference_chain() {
+                        Some(chain) => {
+                            ui.label(RichText::new(chain.label()).strong().color(Color32::WHITE))
+                                .on_hover_text(PDB_LABEL_GUIDE);
+                        }
+                        None => {
+                            ui.weak("Not found in PDB");
+                        }
+                    }
+                    if let Some(seq) = residue.reference_sequence() {
+                        ui.label(format!("UniProt {}", seq.label()));
+                    }
+
+                    ui.weak(residue.location_description());
+                    if !residue.ptm.is_empty() {
+                        ui.label(format!("PTM: {}", residue.ptm))
+                            .on_hover_text("Modified residue code");
+                    }
+
+                    if let Some(chain) = residue.reference_chain()
+                        && !chain.domain_cath_id.is_empty()
+                    {
+                        ui.hyperlink_to(
+                            format!("CATH {}", chain.domain_cath_id),
+                            format!(
+                                "https://www.cathdb.info/version/latest/superfamily/{}",
+                                chain.domain_cath_id
+                            ),
+                        )
+                        .on_hover_text(format!("Domain {}", chain.domain_name));
+                    }
+                });
+
+                ui.indent(("mcsa_residue", hit.id, i), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let roles = residue.distinct_roles();
+                        for (j, role) in roles.iter().enumerate() {
+                            let text = if j + 1 < roles.len() {
+                                format!("{},", role.function)
+                            } else {
+                                role.function.clone()
+                            };
+                            let hover = [&role.function_type, &role.group_function, &role.emo]
+                                .into_iter()
+                                .filter(|s| !s.is_empty())
+                                .map(String::as_str)
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+
+                            ui.label(RichText::new(text).color(role_color(&role.function_type)))
+                                .on_hover_text(hover);
+                        }
+                    });
+
+                    if !residue.main_annotation.is_empty() {
+                        ui.add(
+                            egui::Label::new(RichText::new(&residue.main_annotation).weak()).wrap(),
+                        );
+                    }
+                });
+                ui.add_space(4.0);
+            }
+        });
+
+    if let Some((res_is, active)) = to_set
+        && let Some(mol) = peptide
+    {
+        for i in res_is {
+            if let Some(res) = mol.residues.get_mut(i) {
+                res.active_site = active;
+            }
+        }
+        redraw.peptide = true;
+    }
 }
 
 fn reaction_card(

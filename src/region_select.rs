@@ -348,6 +348,20 @@ pub(crate) fn finish(state: &mut State, scene: &mut Scene, redraw: &mut RedrawFl
                 continue;
             };
             let visibility = &state.ui.visibility;
+            // Active-site residues with their own view ignore the peptide, hetero and sidechain
+            // toggles.
+            let active_view = crate::drawing::active_site_view(
+                state.ui.mol_view_active_site,
+                &peptide.residues,
+                atom,
+            );
+            let toggled_off = (visibility.hide_hetero && atom.hetero)
+                || (visibility.hide_protein && !atom.hetero)
+                || ((visibility.hide_sidechains
+                    || state.ui.mol_view_peptide == MoleculeView::Backbone)
+                    && !atom.hetero
+                    && matches!(atom.role, Some(AtomRole::Sidechain | AtomRole::H_Sidechain)));
+
             if filtered[i]
                 || peptide.atom_hidden(i)
                 || atom
@@ -355,13 +369,8 @@ pub(crate) fn finish(state: &mut State, scene: &mut Scene, redraw: &mut RedrawFl
                     .and_then(|c| peptide.chains.get(c))
                     .is_some_and(|c| !c.visible)
                 || (visibility.hide_hydrogen && atom.element == Element::Hydrogen)
-                || (visibility.hide_hetero && atom.hetero)
-                || (visibility.hide_protein && !atom.hetero)
                 || (visibility.hide_water && atom.role == Some(AtomRole::Water))
-                || ((visibility.hide_sidechains
-                    || state.ui.mol_view_peptide == MoleculeView::Backbone)
-                    && !atom.hetero
-                    && matches!(atom.role, Some(AtomRole::Sidechain | AtomRole::H_Sidechain)))
+                || (toggled_off && active_view.is_none())
             {
                 continue;
             }
@@ -374,7 +383,7 @@ pub(crate) fn finish(state: &mut State, scene: &mut Scene, redraw: &mut RedrawFl
             if !visible || !inside(screen, &shape) {
                 continue;
             }
-            let radius = match state.ui.mol_view_peptide {
+            let radius = match active_view.unwrap_or(state.ui.mol_view_peptide) {
                 MoleculeView::SpaceFill => atom.element.vdw_radius(),
                 MoleculeView::Ribbon => 0.8,
                 MoleculeView::Surface | MoleculeView::Dots => {
