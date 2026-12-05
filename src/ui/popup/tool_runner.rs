@@ -3309,16 +3309,15 @@ fn fields_ui(
 }
 
 /// How many of `groups`, in order, go in the left column so the two come out about as tall.
-/// Heights are guessed in rows: one per heading and field, plus a text box's rows. "Calculation"
-/// stays on the left, under the molecule, as in the other backends. `None` when there's only one
-/// group, or none would be on the right.
+/// Estimate one row per heading and field, plus text box rows. Keep Calculation and Solvation
+/// under the molecule. Return `None` if no group would go on the right.
 fn column_split(
     groups: &[(&str, Option<&FieldGroup>, Vec<&FormField>)],
     task: &str,
 ) -> Option<usize> {
     let min_left = groups
         .iter()
-        .position(|(label, _, _)| *label == "Calculation")
+        .rposition(|(label, _, _)| matches!(*label, "Calculation" | "Solvation"))
         .map_or(1, |index| index + 1);
     if groups.len() <= min_left {
         return None;

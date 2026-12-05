@@ -5,6 +5,7 @@
 //! [RustiQ manual](https://mveril.github.io/RustiQ/)
 
 use std::{
+    collections::HashSet,
     fmt::Write as _,
     fs::{self, File},
     io::{self, Read, Write as _},
@@ -120,7 +121,7 @@ pub const BASIS_SETS: &[Choice] = &[
     basis("aug-cc-pvtz", "aug-cc-pVTZ", "Dunning", "Large. Slow."),
     basis("def2-svp", "def2-SVP", "Karlsruhe", "Double-zeta, polarized."),
     basis("def2-svpd", "def2-SVPD", "Karlsruhe", "def2-SVP with diffuse functions."),
-    basis("def2-tzvp", "def2-TZVP", "Karlsruhe", "Triple-zeta, polarized."),
+    basis("def2-tzvp", "def2-TZVP", "Karlsruhe", "Triple-zeta, polarized. RustiQ cannot use its spherical f shells on C, N, or O."),
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -1142,9 +1143,9 @@ fn compute(
     directory: &Path,
     progress: &mut Progress,
 ) -> io::Result<Value> {
-    let basis = load_basis(&job.runfile.basis.name, progress)?;
     let geometry = Geometry::from_source(GEOMETRY, &job.xyz)
         .map_err(|error| io::Error::other(format!("Invalid geometry: {error}")))?;
+    let basis = load_basis(&job.runfile.basis.name, &geometry, progress)?;
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(job.threads)
@@ -1518,7 +1519,7 @@ fn write_molden(data: &mut RustiQData, hf: &HfOutcome, path: &Path) -> Result<()
 // ---------------------------------------------------------------------------------------------
 
 /// A basis set from the local store, downloaded from the Basis Set Exchange the first time.
-fn load_basis(name: &str, progress: &mut Progress) -> io::Result<BasisFile> {
+fn load_basis(name: &str, geometry: &Geometry, progress: &mut Progress) -> io::Result<BasisFile> {
     let name = name.trim();
     let id = BasisId::new(name).map_err(|error| io::Error::other(error.to_string()))?;
     let directory = require_data_root()?.join("rustiq").join("basis");
@@ -1526,14 +1527,14 @@ fn load_basis(name: &str, progress: &mut Progress) -> io::Result<BasisFile> {
 
     if path.is_file() {
         progress.line(format!("Basis set: {name}, from {}", path.display()));
-        return read_basis(&fs::read(&path)?, name);
+        return read_basis(&fs::read(&path)?, name, geometry);
     }
 
     progress
         .control
         .set_note(format!("Downloading the {name} basis set"));
     let bytes = download_basis(name)?;
-    let basis = read_basis(&bytes, name)?;
+    let basis = read_basis(&bytes, name, geometry)?;
 
     fs::create_dir_all(&directory)?;
     let partial = path.with_extension("json.part");
@@ -1547,10 +1548,35 @@ fn load_basis(name: &str, progress: &mut Progress) -> io::Result<BasisFile> {
     Ok(basis)
 }
 
-fn read_basis(bytes: &[u8], name: &str) -> io::Result<BasisFile> {
-    BasisFile::from_reader(bytes).map_err(|error| {
-        io::Error::other(format!("RustiQ can't read the {name} basis set: {error}"))
-    })
+fn read_basis(bytes: &[u8], name: &str, geometry: &Geometry) -> io::Result<BasisFile> {
+    let invalid =
+        |error| io::Error::other(format!("RustiQ can't read the {name} basis set: {error}"));
+
+    let mut basis: Value = serde_json::from_slice(bytes).map_err(invalid)?;
+    if let Some(elements) = basis.get_mut("elements").and_then(Value::as_object_mut) {
+        let used: HashSet<_> = geometry
+            .atoms
+            .iter()
+            .map(|atom| atom.element.atomic_number().to_string())
+            .collect();
+
+        // BSE's nested ECP coefficients cannot be deserialized by RustiQ.
+        elements.retain(|number, _| used.contains(number));
+        for (number, element) in elements {
+            let core_electrons = element["ecp_electrons"].as_u64().unwrap_or_default();
+            let has_potentials = element["ecp_potentials"]
+                .as_array()
+                .is_some_and(|potentials| !potentials.is_empty());
+            if core_electrons != 0 || has_potentials {
+                return Err(io::Error::other(format!(
+                    "The {name} basis set uses an effective core potential for element Z={number}. \
+                     RustiQ requires an all-electron basis for that element."
+                )));
+            }
+        }
+    }
+
+    serde_json::from_value(basis).map_err(invalid)
 }
 
 fn download_basis(name: &str) -> io::Result<Vec<u8>> {
