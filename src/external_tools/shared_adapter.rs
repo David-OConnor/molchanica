@@ -182,6 +182,8 @@ pub fn run_prepared(
         .arg(&request)
         .arg(&response)
         .env("BIO_TOOLS_EXECUTABLE_ROOT", &executables)
+        // Keep the run log, which holds the tool's actual output files, with this run.
+        .env("BIO_TOOLS_RUN_LOG_DIR", directory.join("run_logs"))
         .current_dir(&directory);
     if let Some(environment) = spec.venv_root() {
         command.env("BIO_TOOLS_ADAPTER_ENVIRONMENT", environment);

@@ -150,19 +150,6 @@ pub(super) fn window(
     let mut tool = prev_tool;
 
     ui.horizontal(|ui| {
-        ui.label("Backend");
-        ui.add_enabled_ui(!busy, |ui| {
-            ComboBox::from_id_salt("qc_backend")
-                .selected_text(tool.spec().name())
-                .show_ui(ui, |ui| {
-                    for backend in BACKENDS {
-                        ui.selectable_value(&mut tool, backend, backend.spec().name())
-                            .on_hover_text(backend.spec().summary());
-                    }
-                });
-        });
-
-        ui.add_space(COL_SPACING);
         recent_runs(state.ui.tool_windows.quantum_chem(), ui);
         state
             .ui
@@ -177,7 +164,22 @@ pub(super) fn window(
             "Run on this computer. Install the selected backend first.",
         );
     });
-    ui.horizontal(|ui| tool_links(tool, ui));
+    ui.horizontal(|ui| {
+        ui.label("Backend");
+        ui.add_enabled_ui(!busy, |ui| {
+            ComboBox::from_id_salt("qc_backend")
+                .selected_text(tool.spec().name())
+                .show_ui(ui, |ui| {
+                    for backend in BACKENDS {
+                        ui.selectable_value(&mut tool, backend, backend.spec().name())
+                            .on_hover_text(backend.spec().summary());
+                    }
+                });
+        });
+
+        ui.add_space(COL_SPACING);
+        tool_links(tool, ui);
+    });
     state.ui.tool_windows.quantum_chem().set_tool(tool);
     if tool != prev_tool {
         state.to_save.quantum_backend = Some(tool);
