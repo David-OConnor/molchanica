@@ -2,7 +2,7 @@
 //!
 //! The site runs the same `bio_tools` adapters, so it takes the payload the local adapter would.
 //! Its raw results are downloaded and unpacked into a fresh local results directory, beside a
-//! `result.json` envelope like a local run's, so the result browser and "Open saved run…" treat
+//! `result.json` envelope like a local run's, so the result browser and "Open saved run" treat
 //! both alike. Any tool can run remotely, whatever this machine's OS and GPU.
 
 use std::{

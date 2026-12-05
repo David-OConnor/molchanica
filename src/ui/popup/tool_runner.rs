@@ -1398,7 +1398,7 @@ impl ToolWindow {
                     )
                     .clicked();
             }
-            if ui.button("Open saved run…").clicked() {
+            if ui.button("Open saved run").clicked() {
                 self.file_action = Some(FileAction::LoadRun(tool));
                 self.dialog.pick_file();
             }
@@ -1739,7 +1739,7 @@ impl ToolWindow {
             // The quantum chemistry window has this in its top row; see `saved_run_btns`.
             if kind != ToolWindowKind::QuantumChemistry
                 && ui
-                    .button("Open saved run…")
+                    .button("Open saved run")
                     .on_hover_text("Choose result.json from a saved run folder.")
                     .clicked()
             {
@@ -2221,7 +2221,7 @@ impl ToolWindow {
         let runs = crate::quantum_chem::runs::folder(tool);
 
         if ui
-            .button("Open saved run…")
+            .button("Open saved run")
             .on_hover_text("Choose result.json from a saved run folder.")
             .clicked()
         {
