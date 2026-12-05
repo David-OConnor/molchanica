@@ -486,7 +486,7 @@ pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, u
                     ui.label(RichText::new(value).color(Color32::WHITE));
                     ui.end_row();
                 };
-                let energy = |key: &str| details[key].as_f64().map(|e| format!("{e:.10} Eₕ"));
+                let energy = |key: &str| details[key].as_f64().map(|e| format!("{e:.10} E_h"));
 
                 for (label, key) in [
                     ("SCF energy", "scf_energy_hartree"),
@@ -515,7 +515,7 @@ pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, u
                 if let Some(frequency) = details["ts_imaginary_cm1"].as_f64() {
                     row(
                         "Imaginary frequency",
-                        format!("{:.2}i cm⁻¹", frequency.abs()),
+                        format!("{:.2}i cm^-1", frequency.abs()),
                     );
                 }
                 if let Some(s2) = details["s_squared"].as_f64() {

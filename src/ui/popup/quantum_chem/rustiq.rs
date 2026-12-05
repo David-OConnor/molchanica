@@ -430,7 +430,7 @@ fn setup_sections_ui(params: &mut RustiqParams, ui: &mut Ui) {
                 ui.add(DragValue::new(&mut params.max_iterations).range(1..=10_000));
                 ui.add_space(8.);
                 ui.label("Convergence").on_hover_text(
-                    "Both the energy change, in Eₕ, and the orbital gradient must fall below this.",
+                    "Both the energy change, in E_h, and the orbital gradient must fall below this.",
                 );
                 exponent_field(ui, &mut params.convergence, -14..=-3);
             });
@@ -554,13 +554,13 @@ pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, u
                 };
 
                 if let Some(energy) = details["hf_energy_hartree"].as_f64() {
-                    row("HF energy", format!("{energy:.10} Eₕ"));
+                    row("HF energy", format!("{energy:.10} E_h"));
                 }
                 if let Some(energy) = details["mp2_correlation_hartree"].as_f64() {
-                    row("MP2 correlation energy", format!("{energy:.10} Eₕ"));
+                    row("MP2 correlation energy", format!("{energy:.10} E_h"));
                 }
                 if let Some(energy) = details["nuclear_repulsion_hartree"].as_f64() {
-                    row("Nuclear repulsion", format!("{energy:.10} Eₕ"));
+                    row("Nuclear repulsion", format!("{energy:.10} E_h"));
                 }
                 if let Some(iterations) = details["scf_iterations"].as_u64() {
                     let state = match details["converged"].as_bool() {
@@ -618,7 +618,7 @@ pub(in crate::ui::popup) fn orbital_energies_ui(
                         ui.strong("Spin");
                     }
                     ui.strong("Occupation");
-                    ui.strong("Energy (Eₕ)");
+                    ui.strong("Energy (E_h)");
                     ui.strong("Energy (eV)");
                     ui.end_row();
 

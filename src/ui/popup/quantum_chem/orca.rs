@@ -1333,18 +1333,18 @@ pub(in crate::ui::popup) fn summary_ui(
         };
 
         if let Some(energy) = details["energy_hartree"].as_f64() {
-            row("Final energy", format!("{energy:.10} Eₕ"));
+            row("Final energy", format!("{energy:.10} E_h"));
         }
         if let Some(h) = details["enthalpy_hartree"].as_f64() {
-            row("Enthalpy", format!("{h:.10} Eₕ"));
+            row("Enthalpy", format!("{h:.10} E_h"));
         }
         if let Some(g) = details["gibbs_hartree"].as_f64() {
-            row("Gibbs free energy", format!("{g:.10} Eₕ"));
+            row("Gibbs free energy", format!("{g:.10} E_h"));
         }
         if let Some(g) = details["solvation_hartree"].as_f64() {
             row(
                 "Solvation free energy",
-                format!("{g:.6} Eₕ · {:.2} kcal/mol", g * KCAL_PER_HARTREE),
+                format!("{g:.6} E_h · {:.2} kcal/mol", g * KCAL_PER_HARTREE),
             );
         }
         if let (Some(homo), Some(lumo)) = (details["homo_ev"].as_f64(), details["lumo_ev"].as_f64())
@@ -1513,7 +1513,7 @@ pub(in crate::ui::popup) fn summary_ui(
             .show(ui, |ui| {
                 lists.show(ui, "orca_modes", 150.0, |ui| {
                     Grid::new("orca_modes_grid").striped(true).show(ui, |ui| {
-                        for heading in ["Mode", "Frequency (cm⁻¹)", "IR intensity (km/mol)"] {
+                        for heading in ["Mode", "Frequency (cm^-1)", "IR intensity (km/mol)"] {
                             ui.strong(heading);
                         }
                         ui.end_row();
@@ -1581,7 +1581,7 @@ fn scan_results_ui(rows: &[Value], names: &Value, lists: &mut PageLists, ui: &mu
                             .map_or_else(|| format!("Coordinate {}", i + 1), str::to_owned);
                         ui.strong(name);
                     }
-                    ui.strong("Energy (Eₕ)");
+                    ui.strong("Energy (E_h)");
                     ui.strong("Relative (kcal/mol)");
                     ui.end_row();
 
