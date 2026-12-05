@@ -10,7 +10,10 @@ use crate::{
         trajectory::MAX_AUTO_LOAD_GB_DEFAULT,
     },
     prefs::{DEFAULT_FLOOR_GRID_SPACING, Graphics},
-    state::{LabelSizes, MsaaSetting, OperatingMode, State},
+    state::{
+        LABEL_MAX_DIST_DEFAULT, LABEL_MAX_DIST_MAX, LABEL_MAX_DIST_MIN, LabelSizes, MsaaSetting,
+        OperatingMode, State,
+    },
     ui::{COL_SPACING, ROW_SPACING, misc::section_box},
     util::RedrawFlags,
 };
@@ -59,8 +62,8 @@ pub(in crate::ui) fn settings(
 
     ui.add_space(ROW_SPACING);
 
-    section(ui, "Label font sizes", |ui| {
-        label_sizes(state, ui, redraw);
+    section(ui, "Labels", |ui| {
+        label_settings(state, ui, redraw);
     });
 
     ui.add_space(ROW_SPACING);
@@ -408,8 +411,9 @@ fn md_settings(state: &mut State, ui: &mut Ui) {
     }
 }
 
-/// Font sizes of the text labels drawn over the 3D view. These redraw live, as the sliders move.
-fn label_sizes(state: &mut State, ui: &mut Ui, redraw: &mut RedrawFlags) {
+/// Font sizes of the text labels drawn over the 3D view, and the distance cutoff of atom and bond
+/// labels. These redraw live, as the sliders move.
+fn label_settings(state: &mut State, ui: &mut Ui, redraw: &mut RedrawFlags) {
     // Small molecules, lipids, and nucleic acids.
     let mut redraw_small = false;
     let mut redraw_peptide = false;
@@ -465,10 +469,26 @@ fn label_sizes(state: &mut State, ui: &mut Ui, redraw: &mut RedrawFlags) {
         redraw_small |= resp.changed();
         redraw_peptide |= resp.changed();
         save |= interaction_finished(&resp);
+
+        let resp = slider_row(
+            ui,
+            "Atom/bond label max dist (Å):",
+            "Hide atom numbers, bond orders, pharmacophore feature numbers, and measurements when             the camera is farther than this from them. Molecule, protein, chain, and residue             labels are unaffected.",
+            Slider::new(
+                &mut state.ui.label_max_dist,
+                LABEL_MAX_DIST_MIN..=LABEL_MAX_DIST_MAX,
+            )
+            .integer()
+            .logarithmic(true),
+        );
+        redraw_small |= resp.changed();
+        redraw_peptide |= resp.changed();
+        save |= interaction_finished(&resp);
     });
 
-    if reset_button(ui, "Reset label sizes") {
+    if reset_button(ui, "Reset labels") {
         *sizes = Default::default();
+        state.ui.label_max_dist = LABEL_MAX_DIST_DEFAULT;
 
         redraw_small = true;
         redraw_peptide = true;

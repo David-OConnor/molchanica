@@ -149,6 +149,7 @@ fn ribbon_text_overlay_entities(
                 size: ui.label_sizes.protein,
                 color,
                 font_family: FontFamily::Proportional,
+                max_dist: None,
             });
 
             ent.class = EntityClass::Protein as u32;
@@ -180,6 +181,7 @@ fn ribbon_text_overlay_entities(
                 size: ui.label_sizes.chain,
                 color: LABEL_COLOR_ATOM,
                 font_family: FontFamily::Proportional,
+                max_dist: None,
             });
             ent.class = EntityClass::Protein as u32;
             result.push(ent);
@@ -254,6 +256,7 @@ fn residue_text_overlay_entities(
             size: ui.label_sizes.residue,
             color: LABEL_COLOR_ATOM,
             font_family: FontFamily::Monospace,
+            max_dist: None,
         });
         entity.opacity = 0.;
         entity.class = EntityClass::Protein as u32;
@@ -1160,7 +1163,7 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
             neighbor_posit,
             false,
             to_hydrogen,
-            ui.visibility.labels.bond_order,
+            ui.visibility.labels.bond_order.then_some(ui.label_max_dist),
         );
 
         if !matches!(view, MoleculeView::BallAndStick | MoleculeView::SpaceFill) {

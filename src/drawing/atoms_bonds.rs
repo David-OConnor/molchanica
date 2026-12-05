@@ -419,7 +419,8 @@ pub fn bond_entities(
     neighbor: (Vec3, bool),
     mol_active: bool,  // i.e. selected
     to_hydrogen: bool, // A covalent bond to H
-    order_label: bool, // Label non-integer bonds with their order.
+    // Label non-integer bonds with their order, hidden beyond this camera distance, in Å.
+    order_label: Option<f32>,
 ) -> Vec<Entity> {
     let mut result = Vec::new();
 
@@ -574,7 +575,7 @@ pub fn bond_entities(
         }
     }
 
-    if order_label
+    if let Some(max_dist) = order_label
         && bond.bond_type == BondType::NonInteger
         && let Some(order) = bond
             .non_integer_bond_order
@@ -594,6 +595,7 @@ pub fn bond_entities(
             text: format!("{order:.2}"),
             size: 24.,
             color: (255, 221, 143, 255),
+            max_dist: Some(max_dist),
             ..Default::default()
         });
         result.push(label);
