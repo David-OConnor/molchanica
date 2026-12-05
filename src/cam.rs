@@ -214,7 +214,7 @@ pub fn cam_reset_controls(
 
 /// Owned camera framing data lets callers finish borrowing the molecule before updating state.
 pub struct MolCameraTarget {
-    molecule: (MolType, usize),
+    molecule: Option<(MolType, usize)>,
     center: Vec3,
     distance: f32,
 }
@@ -222,11 +222,32 @@ pub struct MolCameraTarget {
 impl MolCameraTarget {
     pub fn new(mol: &MoleculeCommon, molecule: (MolType, usize)) -> Self {
         Self {
-            molecule,
+            molecule: Some(molecule),
             center: mol.centroid().into(),
             // A rough framing heuristic; a future version could incorporate the FOV.
             distance: (mol.atoms.len() as f32).cbrt() * 7.5,
         }
+    }
+
+    pub(crate) fn from_atom_positions(
+        positions: impl Iterator<Item = Vec3> + Clone,
+        camera: &Camera,
+    ) -> Option<Self> {
+        const ATOM_PADDING: f32 = 2.;
+
+        positions.clone().next()?;
+
+        let center = mean_position(positions.clone());
+        let radius = positions
+            .map(|p| (p - center).magnitude_squared())
+            .fold(0., f32::max)
+            .sqrt();
+
+        Some(Self {
+            molecule: None,
+            center,
+            distance: frame_dist(camera, radius + ATOM_PADDING),
+        })
     }
 }
 
@@ -250,7 +271,7 @@ pub fn move_cam_to_mol(
     set_flashlight(scene);
     engine_updates.lighting = true;
 
-    *orbit_center = Some(target.molecule);
+    *orbit_center = target.molecule;
     if let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme {
         *center = target.center;
     }
@@ -295,8 +316,17 @@ pub fn move_cam_to_mol_front(
     };
 
     let target = MolCameraTarget::new(mol.common(), molecule);
+    move_cam_to_target_front(state, scene, target, engine_updates);
+}
+
+pub(crate) fn move_cam_to_target_front(
+    state: &mut State,
+    scene: &mut Scene,
+    target: MolCameraTarget,
+    engine_updates: &mut EngineUpdates,
+) {
     let forward: lin_alg::f64::Vec3 = VIEW_DIR_FRONT.into();
-    let alignment = mol.common().centroid() + forward;
+    let alignment = lin_alg::f64::Vec3::from(target.center) + forward;
 
     move_cam_to_mol(
         target,
