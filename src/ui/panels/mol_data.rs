@@ -1114,8 +1114,8 @@ pub(in crate::ui) fn display_mol_data(
                         "Quick elec ρ",
                         COLOR_ACTION,
                         "Calculate and open the total electron density at the current geometry, \
-                        from a GFN2-xTB single point: with xTB if installed, else the built-in \
-                        axtb. Minimal valence basis, so core electrons aren't included.\n\n\
+                        from a GFN2-xTB single point with the built-in axtb. Minimal valence \
+                        basis, so core electrons aren't included.\n\n\
                         Neutral charge."
                     )
                     .clicked();

@@ -56,7 +56,7 @@ use crate::{
         hartree_qc::HartreeJob,
         orca::{Choice, MolTarget, OrcaJob, overridden, read_xyz_positions, xyz_rows},
         rustiq::RustiqJob,
-        xtb_qc::{XtbJob, XtbMethod, XtbParams, XtbTask},
+        xtb_qc::XtbJob,
     },
     state::State,
     ui::{COL_SPACING, COLOR_AMBER, misc::resizable_text_edit},
@@ -352,13 +352,9 @@ fn geometry(state: &State, from: GeometryFrom) -> Result<Geometry, &'static str>
     })
 }
 
-/// Runs GFN2-xTB: with xTB if installed, else with the built-in axtb.
+/// Runs a GFN2-xTB single point with the built-in axtb.
 pub(in crate::ui) fn start_quick_density(state: &mut State, ui: &Ui) {
-    let tool = if external_tools::is_installed(Tool::Xtb) {
-        Tool::Xtb
-    } else {
-        Tool::Axtb
-    };
+    let tool = Tool::Axtb;
 
     if state.ui.tool_windows.quantum_chem().busy() {
         handle_err(
@@ -394,38 +390,21 @@ pub(in crate::ui) fn start_quick_density(state: &mut State, ui: &Ui) {
         activity,
         name,
         JobAction::QuickDensity,
-        move |control| run_quick_density(tool, geometry, threads, control),
+        move |control| run_quick_density(geometry, threads, control),
     );
 }
 
-/// GFN2-xTB with `tool`: xTB, or axtb.
+/// A GFN2-xTB single point with axtb.
 fn run_quick_density(
-    tool: Tool,
     geometry: Geometry,
     threads: u32,
     control: &RunControl,
 ) -> io::Result<AdapterResult> {
-    let rows = xyz_rows(&geometry.atoms);
-
-    if tool == Tool::Xtb {
-        let params = XtbParams {
-            method: XtbMethod::Gfn2,
-            task: XtbTask::SinglePoint,
-            threads,
-            molden: true,
-            geometry: rows,
-            ..Default::default()
-        };
-        let job = XtbJob::new(&params, &geometry.name, geometry.target)?;
-
-        return crate::quantum_chem::xtb_qc::run(job, control);
-    }
-
     let params = AxtbParams {
         task: AxtbTask::SinglePoint,
         threads,
         molden: true,
-        geometry: rows,
+        geometry: xyz_rows(&geometry.atoms),
         ..Default::default()
     };
     let job = AxtbJob::new(&params, &geometry.name, geometry.target)?;
