@@ -1,5 +1,5 @@
-//! Finding recent quantum chemistry runs on disk, for the quantum chemistry window's
-//! "Recent runs" dropdown. Each run is kept in
+//! Finding quantum chemistry runs on disk, for the quantum chemistry window's "Recent runs"
+//! dropdown and "Open saved run" dialog. Each run is kept in
 //! `<process_executables>/results/<backend slug>/<timestamp>-<pid>`, with its `result.json`.
 
 use std::{
@@ -23,9 +23,28 @@ pub struct RecentRun {
     pub label: String,
 }
 
+fn root() -> Option<PathBuf> {
+    process_executables_dir()
+        .ok()
+        .map(|dir| dir.join("results"))
+}
+
+/// The folder holding `tool`'s runs, or every backend's if it has none yet. `None` if neither
+/// exists.
+pub fn folder(tool: Tool) -> Option<PathBuf> {
+    let root = root()?;
+    let folder = root.join(tool.spec().catalog_slug);
+
+    if folder.is_dir() {
+        return Some(folder);
+    }
+
+    root.is_dir().then_some(root)
+}
+
 /// The newest finished runs of `tools`, newest first. Failed and cancelled runs are left out.
 pub fn recent(tools: &[Tool]) -> Vec<RecentRun> {
-    let Ok(root) = process_executables_dir().map(|dir| dir.join("results")) else {
+    let Some(root) = root() else {
         return Vec::new();
     };
 
