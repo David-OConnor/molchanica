@@ -57,6 +57,7 @@ Allows one-click installation of external tools. Click the **Tools button** in t
 - ORCA
 - Psi4
 - xTB
+- PySCF
 
 
 ### Others:

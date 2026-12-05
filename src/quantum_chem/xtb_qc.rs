@@ -62,15 +62,15 @@ keyword_enum! {
 keyword_enum! {
     /// Optimization convergence. The keyword is `--opt`'s value.
     OptLevel {
-        Crude => ("Crude", "crude", "ΔE 5×10⁻⁴ Eₕ, gradient 1×10⁻² Eₕ/a₀."),
-        Sloppy => ("Sloppy", "sloppy", "ΔE 1×10⁻⁴ Eₕ, gradient 6×10⁻³ Eₕ/a₀."),
-        Loose => ("Loose", "loose", "ΔE 5×10⁻⁵ Eₕ, gradient 4×10⁻³ Eₕ/a₀."),
-        Lax => ("Lax", "lax", "ΔE 2×10⁻⁵ Eₕ, gradient 2.5×10⁻³ Eₕ/a₀."),
+        Crude => ("Crude", "crude", "ΔE 5e-4 E_h, gradient 1e-2 E_h/a₀."),
+        Sloppy => ("Sloppy", "sloppy", "ΔE 1e-4 E_h, gradient 6e-3 E_h/a₀."),
+        Loose => ("Loose", "loose", "ΔE 5e-5 E_h, gradient 4e-3 E_h/a₀."),
+        Lax => ("Lax", "lax", "ΔE 2e-5 E_h, gradient 2.5e-3 E_h/a₀."),
         #[default]
-        Normal => ("Normal", "normal", "ΔE 5×10⁻⁶ Eₕ, gradient 1×10⁻³ Eₕ/a₀."),
-        Tight => ("Tight", "tight", "ΔE 1×10⁻⁶ Eₕ, gradient 8×10⁻⁴ Eₕ/a₀. For frequencies."),
-        VeryTight => ("Very tight", "vtight", "ΔE 1×10⁻⁷ Eₕ, gradient 2×10⁻⁴ Eₕ/a₀."),
-        Extreme => ("Extreme", "extreme", "ΔE 5×10⁻⁸ Eₕ, gradient 5×10⁻⁵ Eₕ/a₀."),
+        Normal => ("Normal", "normal", "ΔE 5e-6 E_h, gradient 1e-3 E_h/a₀."),
+        Tight => ("Tight", "tight", "ΔE 1e-6 E_h, gradient 8e-4 E_h/a₀. For frequencies."),
+        VeryTight => ("Very tight", "vtight", "ΔE 1e-7 E_h, gradient 2e-4 E_h/a₀."),
+        Extreme => ("Extreme", "extreme", "ΔE 5e-8 E_h, gradient 5e-5 E_h/a₀."),
     }
 }
 

@@ -598,7 +598,7 @@ fn compute(
 
             log.line(format!(
                 "
-Imaginary mode at {lowest:.0} cm⁻¹: stepping along it, then optimizing again."
+Imaginary mode at {lowest:.0} cm^-1: stepping along it, then optimizing again."
             ));
             for (position, d) in positions.iter_mut().zip(&vib.normal_modes[0]) {
                 for k in 0..3 {
@@ -772,9 +772,9 @@ fn report(
 
     log.line("");
     for term in &sp.terms {
-        log.line(format!("{:<22}{:>22.12} Eₕ", term.name, term.value));
+        log.line(format!("{:<22}{:>22.12} E_h", term.name, term.value));
     }
-    log.line(format!("{:<22}{:>22.12} Eₕ", "Total energy", sp.energy));
+    log.line(format!("{:<22}{:>22.12} E_h", "Total energy", sp.energy));
 
     let [x, y, z] = sp.dipole;
     let dipole = (x * x + y * y + z * z).sqrt() * AU_DIPOLE_TO_DEBYE;
@@ -891,7 +891,7 @@ fn frequencies(analysis: &VibAnalysis, energy: f64, details: &mut Value, log: &m
     details["vibrational_modes"] = Value::Array(modes);
 
     log.line(format!(
-        "Frequencies (cm⁻¹): {}",
+        "Frequencies (cm^-1): {}",
         analysis
             .frequencies
             .iter()
@@ -908,7 +908,7 @@ fn frequencies(analysis: &VibAnalysis, energy: f64, details: &mut Value, log: &m
         details["point_group"] = json!(thermo.point_group);
 
         log.line(format!(
-            "Point group {} · ZPE {:.8} Eₕ · H({:.2} K) {:.10} Eₕ · G(RRHO) {:.10} Eₕ",
+            "Point group {} · ZPE {:.8} E_h · H({:.2} K) {:.10} E_h · G(RRHO) {:.10} E_h",
             thermo.point_group,
             thermo.zpve,
             point.temperature,
@@ -969,7 +969,7 @@ fn fukui(
 fn write_steps(log: &mut Log, steps: &[OptStep]) {
     log.line(format!(
         "{:>5}  {:>20}  {:>10}  {:>10}",
-        "Step", "Energy (Eₕ)", "Max force", "Max step"
+        "Step", "Energy (E_h)", "Max force", "Max step"
     ));
     for step in steps {
         log.line(format!(

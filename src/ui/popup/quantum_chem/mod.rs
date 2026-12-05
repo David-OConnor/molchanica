@@ -1427,7 +1427,7 @@ pub(in crate::ui::popup) fn scan_peak_ui(
 
     ui.strong("Highest scan energy");
     ui.label(format!(
-        "{energy:.10} Eₕ · {relative:+.2} kcal/mol from step 1 · Step {step} of {points}"
+        "{energy:.10} E_h · {relative:+.2} kcal/mol from step 1 · Step {step} of {points}"
     ));
     if step == 1 || step == points {
         ui.colored_label(COLOR_AMBER, "The highest energy is at a scan endpoint.");
@@ -1463,10 +1463,10 @@ pub(super) fn pyscf_summary_ui(details: &Value, lists: &mut PageLists, ui: &mut 
     ui.strong("PySCF calculation");
     if let Some(energy) = details["energy_hartree"].as_f64() {
         let device = details["device"].as_str().unwrap_or("").to_uppercase();
-        ui.label(format!("Total energy  {energy:.12} Eₕ   {device}"));
+        ui.label(format!("Total energy  {energy:.12} E_h   {device}"));
     }
     if let Some(modes) = details["frequencies_cm1"].as_array() {
-        CollapsingHeader::new("Harmonic frequencies (cm⁻¹)").show(ui, |ui| {
+        CollapsingHeader::new("Harmonic frequencies (cm^-1)").show(ui, |ui| {
             lists.show(ui, "pyscf_frequencies", 150.0, |ui| {
                 for (i, mode) in modes.iter().enumerate() {
                     ui.label(format!("{}    {}", i + 1, number(mode, 2)));
@@ -1505,7 +1505,7 @@ pub(super) fn summary_ui(details: &Value, lists: &mut PageLists, ui: &mut Ui) {
 
     if let Some(energy) = details["energy_hartree"].as_f64() {
         ui.label(format!("Current energy"));
-        ui.label(RichText::new(format!("{energy:.12} Eₕ")).color(Color32::WHITE));
+        ui.label(RichText::new(format!("{energy:.12} E_h")).color(Color32::WHITE));
     }
 
     if let Some(modes) = details["vibrational_modes"].as_array() {
@@ -1520,7 +1520,7 @@ pub(super) fn summary_ui(details: &Value, lists: &mut PageLists, ui: &mut Ui) {
                             for heading in [
                                 "Mode",
                                 "Symmetry",
-                                "Frequency (cm⁻¹)",
+                                "Frequency (cm^-1)",
                                 "IR intensity (km/mol)",
                             ] {
                                 ui.strong(heading);

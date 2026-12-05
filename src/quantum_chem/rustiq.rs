@@ -1016,19 +1016,19 @@ impl Progress<'_> {
                 if !self.iterating {
                     self.iterating = true;
                     self.line(format!(
-                        "\n{:>5}  {:>22}  {:>12}  {:>12}",
-                        "Iter", "Electronic energy (Eₕ)", "ΔE", "Residual"
+                        "\n{:>5}  {:>23}  {:>12}  {:>12}",
+                        "Iter", "Electronic energy (E_h)", "ΔE", "Residual"
                     ));
                 }
                 self.line(format!(
-                    "{:>5}  {:>22.12}  {:>12.3e}  {:>12.3e}",
+                    "{:>5}  {:>23.12}  {:>12.3e}  {:>12.3e}",
                     iteration.iteration,
                     iteration.electronic_energy,
                     iteration.delta_energy,
                     iteration.residual_norm
                 ));
                 self.control.set_note(format!(
-                    "SCF iteration {} · ΔE {:.1e} Eₕ",
+                    "SCF iteration {} · ΔE {:.1e} E_h",
                     iteration.iteration, iteration.delta_energy
                 ));
             }
@@ -1040,7 +1040,7 @@ impl Progress<'_> {
                     "didn't converge"
                 };
                 self.line(format!(
-                    "\nSCF {state} in {} iterations ({:.2} s)\nHF energy: {:.12} Eₕ",
+                    "\nSCF {state} in {} iterations ({:.2} s)\nHF energy: {:.12} E_h",
                     scf.iterations,
                     scf.timings.total.as_secs_f64(),
                     scf.total_energy
@@ -1048,7 +1048,7 @@ impl Progress<'_> {
             }
             CalculationEvent::Mp2Planned(_) => self.control.set_note("MP2"),
             CalculationEvent::Mp2Completed { result, .. } => self.line(format!(
-                "MP2 correlation energy: {:.12} Eₕ",
+                "MP2 correlation energy: {:.12} E_h",
                 result.correlation_energy
             )),
             _ => {}
@@ -1251,7 +1251,7 @@ fn calculate(
     });
     if let Some(correlation) = correlation {
         details["mp2_correlation_hartree"] = json!(correlation);
-        progress.line(format!("MP2 total energy: {energy:.12} Eₕ"));
+        progress.line(format!("MP2 total energy: {energy:.12} E_h"));
     }
     if let Some(spin) = &scf.spin {
         details["s_squared"] = json!(spin.s_squared);

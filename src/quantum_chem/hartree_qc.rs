@@ -899,7 +899,7 @@ fn compute(job: &HartreeJob, directory: &Path, progress: &mut Progress) -> io::R
                 .and_then(|verification| verification.imaginary_frequency_cm1)
             {
                 details["ts_imaginary_cm1"] = json!(frequency);
-                progress.line(format!("Imaginary frequency: {frequency:.2}i cm⁻¹"));
+                progress.line(format!("Imaginary frequency: {frequency:.2}i cm^-1"));
             }
             if !ts.converged() {
                 let reason = ts.diagnostic.as_deref().unwrap_or_default();
@@ -1040,9 +1040,9 @@ fn report(
 
     progress.line("");
     for (label, value) in terms {
-        progress.line(format!("{label:<22}{value:>22.12} Eₕ"));
+        progress.line(format!("{label:<22}{value:>22.12} E_h"));
     }
-    progress.line(format!("{:<22}{energy:>22.12} Eₕ", "Final energy"));
+    progress.line(format!("{:<22}{energy:>22.12} E_h", "Final energy"));
 
     let channels = channels(scf);
     if let Some((homo, lumo)) = frontier_orbitals(&channels) {
@@ -1136,7 +1136,7 @@ fn report(
             .collect();
 
         progress.line(format!(
-            "\nFrequencies (cm⁻¹): {}",
+            "\nFrequencies (cm^-1): {}",
             all.iter()
                 .filter(|frequency| !frequency.is_nan())
                 .map(|frequency| format!("{frequency:.1}"))
@@ -1144,7 +1144,7 @@ fn report(
                 .join(", ")
         ));
         progress.line(format!(
-            "ZPE {:.8} Eₕ · H(298 K) {:.10} Eₕ · G(298 K, quasi-RRHO) {:.10} Eₕ",
+            "ZPE {:.8} E_h · H(298 K) {:.10} E_h · G(298 K, quasi-RRHO) {:.10} E_h",
             thermo.zpe, thermo.enthalpy, thermo.gibbs_qrrho
         ));
         details["vibrational_modes"] = json!(modes);
@@ -1179,7 +1179,7 @@ fn molecule_xyz(molecule: &Molecule, title: &str) -> String {
 fn write_scf(progress: &mut Progress, scf: &ScfResult) {
     progress.line(format!(
         "\n{:>5}  {:>22}  {:>12}",
-        "Iter", "Energy (Eₕ)", "Error"
+        "Iter", "Energy (E_h)", "Error"
     ));
     for step in &scf.history {
         progress.line(format!(
@@ -1202,7 +1202,7 @@ fn write_scf(progress: &mut Progress, scf: &ScfResult) {
 fn write_steps(progress: &mut Progress, steps: &[hartree::opt::OptStep]) {
     progress.line(format!(
         "\n{:>5}  {:>20}  {:>10}  {:>10}",
-        "Step", "Energy (Eₕ)", "Max force", "Max step"
+        "Step", "Energy (E_h)", "Max force", "Max step"
     ));
     for step in steps {
         progress.line(format!(

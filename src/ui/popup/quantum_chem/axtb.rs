@@ -402,10 +402,10 @@ pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, u
                     } else {
                         name.to_owned()
                     };
-                    row(&label, format!("{value:.10} Eₕ"));
+                    row(&label, format!("{value:.10} E_h"));
                 }
                 if let Some(zpe) = details["zpe_hartree"].as_f64() {
-                    row("Zero-point energy", format!("{zpe:.10} Eₕ"));
+                    row("Zero-point energy", format!("{zpe:.10} E_h"));
                 }
                 if let Some(group) = details["point_group"].as_str() {
                     row("Point group", group.to_owned());

@@ -202,7 +202,7 @@ const HARTREE: LibraryInfo = LibraryInfo {
 
 const AXTB: LibraryInfo = LibraryInfo {
     name: "axtb (GFN2-xTB)",
-    summary: "GFN2-xTB, in Rust. Built in; no xTB install.",
+    summary: "GFN2-xTB in native rust; does not require installing xTB.",
     links: &[
         ("API", "https://docs.rs/axtb"),
         ("Source", "https://github.com/atomsforhumanity/axtb"),

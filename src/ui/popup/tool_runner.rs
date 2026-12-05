@@ -3255,13 +3255,18 @@ fn fields_ui(
 }
 
 /// How many of `groups`, in order, go in the left column so the two come out about as tall.
-/// Heights are guessed in rows: one per heading and field, plus a text box's rows. `None` when
-/// there's only one group.
+/// Heights are guessed in rows: one per heading and field, plus a text box's rows. "Calculation"
+/// stays on the left, under the molecule, as in the other backends. `None` when there's only one
+/// group, or none would be on the right.
 fn column_split(
     groups: &[(&str, Option<&FieldGroup>, Vec<&FormField>)],
     task: &str,
 ) -> Option<usize> {
-    if groups.len() < 2 {
+    let min_left = groups
+        .iter()
+        .position(|(label, _, _)| *label == "Calculation")
+        .map_or(1, |index| index + 1);
+    if groups.len() <= min_left {
         return None;
     }
 
@@ -3280,7 +3285,7 @@ fn column_split(
         .collect();
     let total: usize = rows.iter().sum();
 
-    // The rows left of each split, from one group on the left to all but one.
+    // The rows left of each split, from `min_left` groups on the left to all but one.
     rows.iter()
         .scan(0, |left, rows| {
             *left += rows;
@@ -3288,6 +3293,7 @@ fn column_split(
         })
         .take(groups.len() - 1)
         .enumerate()
+        .skip(min_left - 1)
         .min_by_key(|(_, left)| left.abs_diff(total - left))
         .map(|(index, _)| index + 1)
 }
