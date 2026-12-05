@@ -54,6 +54,7 @@ Cargo.lock
 /process_executables
 /datasets
 /molecule_diagrams/
+/rustiq
 
 ## New below; old above
 *.cfa

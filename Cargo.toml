@@ -53,7 +53,6 @@ hartree = "0.2.3"
 # Native Hartree–Fock and MP2, for the quantum chemistry window. Pre-release, so pinned.
 rustiq-chem-core = "=0.1.0-beta.2"
 # axtb: GFN2-xTB, for the quantum chemistry window. Alternative to calling the `xTB` executable.
-# No features needed: its only one, `bench-internals`, is for its own benchmarks.
 axtb = "0.2"
 
 # todo: Consider also tblite??
