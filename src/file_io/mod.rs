@@ -73,6 +73,14 @@ pub mod ff_params;
 pub(crate) mod managed_mols;
 pub mod sequence;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MolLoad {
+    Open,
+    InPlace,
+    Restore,
+    MdFrame,
+}
+
 fn complete_small_molecule_hydrogens(mol: &mut MoleculeCommon) {
     if mol
         .bonds
@@ -1260,7 +1268,7 @@ impl State {
         updates: &mut EngineUpdates,
         path: Option<&Path>,
     ) {
-        self.load_mol_to_state_inner(mol, scene, updates, path, true, false);
+        self.load_mol_to_state_inner(mol, scene, updates, path, MolLoad::Open);
     }
 
     /// Like [`Self::load_mol_to_state`], but leaves a small molecule where it is instead of moving
@@ -1271,7 +1279,28 @@ impl State {
         scene: &mut Scene,
         updates: &mut EngineUpdates,
     ) {
-        self.load_mol_to_state_inner(mol, scene, updates, None, true, true);
+        self.load_mol_to_state_inner(mol, scene, updates, None, MolLoad::InPlace);
+    }
+
+    pub(crate) fn load_md_frame_to_state(
+        &mut self,
+        mol: MoleculeCommon,
+        scene: &mut Scene,
+        updates: &mut EngineUpdates,
+    ) {
+        let mut molecule = MoleculeSmall {
+            common: mol,
+            ..Default::default()
+        };
+        molecule.update_characterization();
+
+        self.load_mol_to_state_inner(
+            MoleculeGeneric::Small(molecule),
+            scene,
+            updates,
+            None,
+            MolLoad::MdFrame,
+        );
     }
 
     /// Add a molecule parsed by the startup worker without repeatedly rebuilding all render
@@ -1284,7 +1313,7 @@ impl State {
         updates: &mut EngineUpdates,
         path: &Path,
     ) {
-        self.load_mol_to_state_inner(mol, scene, updates, Some(path), false, false);
+        self.load_mol_to_state_inner(mol, scene, updates, Some(path), MolLoad::Restore);
     }
 
     fn load_mol_to_state_inner(
@@ -1293,9 +1322,10 @@ impl State {
         scene: &mut Scene,
         updates: &mut EngineUpdates,
         path: Option<&Path>,
-        draw_now: bool,
-        keep_posit: bool,
+        mode: MolLoad,
     ) {
+        let draw_now = mode != MolLoad::Restore;
+
         if let Some(path) = path {
             mol.common_mut().update_path(path);
         }
@@ -1321,49 +1351,51 @@ impl State {
                 load_peptide(self, scene, m, updates, draw_now)
             }
             MoleculeGeneric::Small(mut mol) => {
-                // Before adding hydrogens: they're placed in 3D, even around flat atoms.
-                mol.common.is_2d = mol.common.posits_are_2d();
-                complete_small_molecule_hydrogens(&mut mol.common);
+                if mode != MolLoad::MdFrame {
+                    // Before adding hydrogens: they're placed in 3D, even around flat atoms.
+                    mol.common.is_2d = mol.common.posits_are_2d();
+                    complete_small_molecule_hydrogens(&mut mol.common);
 
-                if !keep_posit {
-                    place_mol_in_view(&mut mol.common, self, &scene.camera);
-                }
-
-                if let Some(p) = &self.ff_param_set.amber().unwrap().small_mol {
-                    if self.force_fields.family == dynamics::ForceFieldFamily::Amber {
-                        mol.update_ff_related(&mut self.mol_specific_params, p, false);
+                    if mode != MolLoad::InPlace {
+                        place_mol_in_view(&mut mol.common, self, &scene.camera);
                     }
 
-                    mol.update_aux(
-                        &self.to_save.pubchem_properties_map,
-                        &mut self.volatile.thread_receivers.pubchem_properties_avail,
-                        self.ff_param_set
-                            .amber()
-                            .unwrap()
-                            .small_mol
-                            .as_ref()
-                            .unwrap(),
-                    );
+                    if let Some(p) = &self.ff_param_set.amber().unwrap().small_mol {
+                        if self.force_fields.family == dynamics::ForceFieldFamily::Amber {
+                            mol.update_ff_related(&mut self.mol_specific_params, p, false);
+                        }
 
-                    #[cfg(feature = "adme")]
-                    spawn_therapeutic_inference(
-                        &mol,
-                        &mut self.volatile.inference_models,
-                        self.ff_param_set
-                            .amber()
-                            .unwrap()
-                            .small_mol
-                            .as_ref()
-                            .unwrap(),
-                        &mut self.volatile.thread_receivers.therapeutic_properties_avail,
-                        mol_i,
-                    );
-                } else {
-                    handle_err(
-                        &mut self.ui,
-                        "Error: Unable to update a molecule's params due to missing GAFF2."
-                            .to_string(),
-                    )
+                        mol.update_aux(
+                            &self.to_save.pubchem_properties_map,
+                            &mut self.volatile.thread_receivers.pubchem_properties_avail,
+                            self.ff_param_set
+                                .amber()
+                                .unwrap()
+                                .small_mol
+                                .as_ref()
+                                .unwrap(),
+                        );
+
+                        #[cfg(feature = "adme")]
+                        spawn_therapeutic_inference(
+                            &mol,
+                            &mut self.volatile.inference_models,
+                            self.ff_param_set
+                                .amber()
+                                .unwrap()
+                                .small_mol
+                                .as_ref()
+                                .unwrap(),
+                            &mut self.volatile.thread_receivers.therapeutic_properties_avail,
+                            mol_i,
+                        );
+                    } else {
+                        handle_err(
+                            &mut self.ui,
+                            "Error: Unable to update a molecule's params due to missing GAFF2."
+                                .to_string(),
+                        )
+                    }
                 }
 
                 let centroid = mol.common.centroid();
@@ -1460,7 +1492,7 @@ impl State {
 
         // Show the new molecule. Not for one split off in place, which is already in view, or
         // for session restoration, which frames the whole session once done.
-        if draw_now && !keep_posit {
+        if draw_now && mode != MolLoad::InPlace {
             cam::frame_mol(self, scene, (mol_type, mol_i), updates);
         }
 

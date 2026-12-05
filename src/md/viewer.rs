@@ -45,6 +45,65 @@ pub struct ViewerMolecule {
     pub range: (usize, usize),
 }
 
+impl ViewerMolecule {
+    pub fn can_extract(&self) -> bool {
+        let ident = self.mol.ident.trim();
+        let atoms = &self.mol.atoms;
+        let sodium = matches!(atoms.as_slice(), [atom] if atom.element == Element::Sodium
+            || ["NA", "NA+", "SOD"].iter().any(|name| ident.eq_ignore_ascii_case(name)));
+        let solvent = ["SOL", "Solvent", "Water", "octan"]
+            .iter()
+            .any(|name| ident.eq_ignore_ascii_case(name));
+
+        !atoms.is_empty()
+            && self.mol_type != MolType::Water
+            && !solvent
+            && !sodium
+            && !(atoms.len() <= 5 && is_water(&self.mol))
+    }
+
+    pub fn at_frame(&self, snap: &Snapshot) -> io::Result<MoleculeCommon> {
+        if !self.can_extract() {
+            return Err(io::Error::other("This molecule cannot be extracted"));
+        }
+
+        let positions = snap
+            .atom_posits
+            .get(self.range.0..self.range.1)
+            .filter(|posits| posits.len() == self.mol.atoms.len())
+            .ok_or_else(|| {
+                io::Error::other("The frame does not match the molecule's atom range")
+            })?;
+        if positions
+            .iter()
+            .any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite())
+        {
+            return Err(io::Error::other(
+                "The frame contains invalid atom coordinates",
+            ));
+        }
+
+        let mut mol = self.mol.clone();
+        mol.atom_posits = positions.iter().copied().map(Into::into).collect();
+        for (atom, &posit) in mol.atoms.iter_mut().zip(&mol.atom_posits) {
+            atom.posit = posit;
+            atom.residue = None;
+            atom.chain = None;
+        }
+
+        mol.path = None;
+        mol.filename.clear();
+        mol.copy_for_md = None;
+        mol.selected_for_md = None;
+        mol.entity_i_range = None;
+        mol.visibility = Default::default();
+        mol.is_2d = mol.posits_are_2d();
+        mol.update_next_sn();
+
+        Ok(mol)
+    }
+}
+
 /// Groups molecules by type. For example, all instances of a given molecule identifier
 /// will be grouped together. This allows us to color each molecule type differently,
 /// and hide ones as required.
@@ -75,6 +134,7 @@ pub struct ViewerMolSet {
 #[derive(Clone, Debug)]
 pub struct ViewerGroupDisplay {
     pub group_i: usize,
+    pub extractable_mol_i: Option<usize>,
     pub ident: String,
     pub mol_count: usize,
     pub atom_count: usize,
@@ -195,8 +255,12 @@ impl ViewerMolSet {
     }
 
     pub fn groups_display(&self) -> Vec<ViewerGroupDisplay> {
-        let mol_by_range: HashMap<(usize, usize), &ViewerMolecule> =
-            self.mols.iter().map(|mol| (mol.range, mol)).collect();
+        let mol_by_range: HashMap<_, _> = self
+            .mols
+            .iter()
+            .enumerate()
+            .map(|(i, mol)| (mol.range, (i, mol)))
+            .collect();
 
         let mut result = Vec::new();
 
@@ -204,12 +268,16 @@ impl ViewerMolSet {
             let mut atom_count = 0;
             let mut range_start = usize::MAX;
             let mut range_end = 0;
+            let mut extractable_mol_i = None;
 
             for range in &group.ranges {
-                let Some(mol) = mol_by_range.get(range) else {
+                let Some(&(i, mol)) = mol_by_range.get(range) else {
                     continue;
                 };
 
+                if extractable_mol_i.is_none() && mol.can_extract() {
+                    extractable_mol_i = Some(i);
+                }
                 atom_count += mol.mol.atoms.len();
                 range_start = range_start.min(range.0);
                 range_end = range_end.max(range.1);
@@ -221,6 +289,7 @@ impl ViewerMolSet {
 
             result.push(ViewerGroupDisplay {
                 group_i,
+                extractable_mol_i,
                 ident: group.ident.clone(),
                 mol_count: group.ranges.len(),
                 atom_count,

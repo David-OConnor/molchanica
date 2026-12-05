@@ -284,6 +284,10 @@ pub struct Trajectory {
     /// Estimated memory per loaded frame, in bytes.
     pub frame_bytes: usize,
     pub frames_open: Option<FrameSlice>,
+    /// Stride when source frames were already subsampled before being stored in memory.
+    pub source_frame_step: usize,
+    /// Indices within the slice if frames without coordinates were discarded.
+    retained_frame_indices: Vec<usize>,
     /// This is an odd place for UI input box items, but it will do for now.
     /// Integers are OK directly, but we need an intermediate String for floats.
     pub ui_start_i: usize,
@@ -326,6 +330,8 @@ impl Trajectory {
             end_time: 0.,
             frame_bytes: 0,
             frames_open: None,
+            source_frame_step: 1,
+            retained_frame_indices: Vec::new(),
             ui_start_i: 0,
             ui_end_i: 0,
             ui_step: 1,
@@ -429,6 +435,8 @@ impl Trajectory {
             end_time,
             frame_bytes,
             frames_open: None,
+            source_frame_step: 1,
+            retained_frame_indices: Vec::new(),
             ui_start_i: 0,
             ui_end_i: num_frames.saturating_sub(1),
             ui_step: 1,
@@ -444,12 +452,15 @@ impl Trajectory {
         self.num_frames < 2 || self.dt != 0.
     }
 
-    /// The file frame index of loaded frame `i`.
+    /// The source frame index of loaded frame `i`.
     pub fn frame_index(&self, i: usize) -> usize {
-        match self.frames_open {
+        let i = self.retained_frame_indices.get(i).copied().unwrap_or(i);
+        let source_i = match self.frames_open {
             Some(FrameSlice::Index { start, step, .. }) => start.unwrap_or(0) + i * step.max(1),
             _ => i,
-        }
+        };
+
+        source_i * self.source_frame_step
     }
 
     /// Number of frames the UI range and step select.
@@ -539,8 +550,20 @@ impl Trajectory {
             }
         };
         let mut snaps = result?;
-        if self.run_mol_set_path.is_some() || !self.energies.is_empty() {
-            snaps.retain(|snap| !snap.atom_posits.is_empty());
+        self.retained_frame_indices.clear();
+        if (self.run_mol_set_path.is_some() || !self.energies.is_empty())
+            && snaps.iter().any(|snap| snap.atom_posits.is_empty())
+        {
+            let mut i = 0;
+            snaps.retain(|snap| {
+                let keep = !snap.atom_posits.is_empty();
+                if keep {
+                    self.retained_frame_indices.push(i);
+                }
+                i += 1;
+
+                keep
+            });
         }
         for snap in &mut snaps {
             let index = self
@@ -612,6 +635,7 @@ pub fn set_viewed(trajectories: &mut [Trajectory], i: Option<usize>) {
 
         if !traj.ui_active {
             traj.frames_open = None;
+            traj.retained_frame_indices.clear();
         }
     }
 }
@@ -631,6 +655,7 @@ pub fn unload_traj(
 
     let showing_frames = traj.ui_active;
     traj.frames_open = None;
+    traj.retained_frame_indices.clear();
     traj.ui_active = false;
 
     if showing_frames {
