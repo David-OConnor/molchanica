@@ -6,7 +6,7 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-use graphics::{EngineUpdates, Entity, EntityUpdate, Mesh, Scene};
+use graphics::{EngineUpdates, Entity, EntityUpdate, Mesh, Scene, UP_VEC};
 use lin_alg::f32::{Quaternion, Vec3};
 use mol_defs::{
     molecules::{MolGenericRef, MolType},
@@ -18,11 +18,11 @@ use crate::{
     drawing::{
         ATOM_SHININESS, BALL_STICK_RADIUS, COLOR_SELECTED, EntityClass, MESH_BALL_STICK_SPHERE,
         MESH_SPACEFILL_SPHERE, MoleculeView,
-        atoms_bonds::{bond_entities, bond_extent_radius, bond_mesh_type},
+        atoms_bonds::{BOND_RADIUS_BASE, bond_entities, bond_extent_radius, bond_mesh_type},
         ribbon_mesh::build_ribbon_mesh,
     },
     inspection::AtomRef,
-    render::{Color, MESH_POCKET_START},
+    render::{Color, MESH_BOND, MESH_POCKET_START},
     selection::{
         Selection, ViewSelLevel,
         expression::{self, object_key},
@@ -63,8 +63,10 @@ impl Representation {
     }
 }
 
-/// Atoms picked for a pending measurement; distinct from `COLOR_SELECTED`.
+/// Atoms and bonds picked for a pending measurement; distinct from `COLOR_SELECTED`.
 const COLOR_MEASURE_PICK: Color = (0.1, 0.45, 1.);
+/// Encloses drawn bonds, including double and triple ones.
+const MEASURE_PICK_BOND_RADIUS: f32 = 0.2;
 
 #[derive(Default)]
 pub struct RepresentationCache {
@@ -72,6 +74,7 @@ pub struct RepresentationCache {
     mesh_slots: Vec<usize>,
     selection: Selection,
     measure_picks: Vec<AtomRef>,
+    measure_bonds: Vec<[AtomRef; 2]>,
     pub errors: Vec<String>,
 }
 
@@ -825,6 +828,7 @@ pub fn update(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates)
     if !geometry_changed {
         if cache.selection != state.ui.selection
             || cache.measure_picks != state.ui.inspection.pending
+            || cache.measure_bonds != state.ui.inspection.pending_bonds
         {
             update_highlight(state, scene, updates, enabled);
         }
@@ -930,10 +934,38 @@ fn update_highlight(
             entity.class = EntityClass::SelectionHighlight as u32;
             scene.entities.push(entity);
         }
+
+        for [a, b] in &state.ui.inspection.pending_bonds {
+            let (Some(p0), Some(p1)) = (a.position(state), b.position(state)) else {
+                continue;
+            };
+            let (p0, p1): (Vec3, Vec3) = (p0.into(), p1.into());
+            let diff = p1 - p0;
+            let len = diff.magnitude();
+            if len < 1e-6 {
+                continue;
+            }
+
+            // The cylinder mesh has unit length, and the base bond radius.
+            let radius = MEASURE_PICK_BOND_RADIUS / BOND_RADIUS_BASE;
+            let mut entity = Entity::new(
+                MESH_BOND,
+                (p0 + p1) / 2.,
+                Quaternion::from_unit_vecs(UP_VEC, diff / len),
+                1.,
+                COLOR_MEASURE_PICK,
+                ATOM_SHININESS,
+            );
+            entity.scale_partial = Some(Vec3::new(radius, len, radius));
+            entity.class = EntityClass::SelectionHighlight as u32;
+            scene.entities.push(entity);
+        }
     }
 
-    state.volatile.representations.selection = state.ui.selection.clone();
-    state.volatile.representations.measure_picks = state.ui.inspection.pending.clone();
+    let cache = &mut state.volatile.representations;
+    cache.selection = state.ui.selection.clone();
+    cache.measure_picks = state.ui.inspection.pending.clone();
+    cache.measure_bonds = state.ui.inspection.pending_bonds.clone();
     clear_mol_entity_indices(state, None);
     updates.entities = EntityUpdate::All;
 }

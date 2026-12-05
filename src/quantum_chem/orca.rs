@@ -24,6 +24,7 @@ use na_seq::Element;
 use regex::Regex;
 use serde_json::{Value, json};
 
+use super::ScanPeak;
 use crate::external_tools::{
     RunControl, Tool, find_executable, paths::find_on_path, process::run_tool_with_io,
     process_executables_dir, run_tool_logged, shared_adapter::AdapterResult,
@@ -649,6 +650,7 @@ pub struct OrcaParams {
     pub md_steps: u32,
     pub md_temp_k: f32,
     pub md_thermostat: MdThermostat,
+    /// Set from the saved prefs, or the cores, when the quantum chemistry window first opens.
     pub nprocs: u32,
     /// MB per core. 0 for ORCA's default.
     pub maxcore_mb: u32,
@@ -1426,20 +1428,16 @@ fn orca_program(orca: &Path, stem: &str) -> PathBuf {
     program
 }
 
-/// Parallel ORCA launches `*_mpi` programs through MPI. Without them, ORCA fails at startup with
-/// an obscure error.
-fn check_mpi(orca: &Path, input: &str) -> io::Result<()> {
-    if requested_procs(input) <= 1 {
-        return Ok(());
-    }
-
+/// Why ORCA can't run in parallel, if it can't. Parallel ORCA launches `*_mpi` programs through
+/// MPI.
+fn mpi_problem(orca: &Path) -> Option<String> {
     let startup = orca_program(orca, "orca_startup_mpi");
     if !startup.is_file() {
-        return Err(io::Error::other(format!(
+        return Some(format!(
             "This ORCA build can't run in parallel: {} is missing. Install ORCA's MPI build, or \
              set CPU cores to 1.",
             startup.display()
-        )));
+        ));
     }
 
     let (program, install) = if cfg!(windows) {
@@ -1451,13 +1449,30 @@ fn check_mpi(orca: &Path, input: &str) -> io::Result<()> {
         ("mpirun", "Install Open MPI")
     };
     if find_on_path(program).is_some() {
+        return None;
+    }
+
+    Some(format!(
+        "ORCA needs MPI to use more than one core, but `{program}` isn't on PATH. \
+         {install} and restart Molchanica, or set CPU cores to 1."
+    ))
+}
+
+/// Without MPI, parallel ORCA fails at startup with an obscure error.
+fn check_mpi(orca: &Path, input: &str) -> io::Result<()> {
+    if requested_procs(input) <= 1 {
         return Ok(());
     }
 
-    Err(io::Error::other(format!(
-        "ORCA needs MPI to use more than one core, but `{program}` isn't on PATH. \
-         {install} and restart Molchanica, or set CPU cores to 1."
-    )))
+    match mpi_problem(orca) {
+        Some(problem) => Err(io::Error::other(problem)),
+        None => Ok(()),
+    }
+}
+
+/// Whether ORCA is installed, and can run in parallel.
+pub fn parallel_ready() -> bool {
+    find_executable(Tool::Orca).is_ok_and(|orca| mpi_problem(&orca).is_none())
 }
 
 /// Run ORCA to completion, keeping its files. Blocking; call it from a worker thread.
@@ -1505,12 +1520,7 @@ pub fn run(job: OrcaJob, control: &RunControl) -> io::Result<AdapterResult> {
     }
 
     let mut details = parse_output(&text);
-    if let Ok(scan) = fs::read_to_string(directory.join(format!("{BASE}.relaxscanact.dat"))) {
-        let rows = scan_rows(&scan);
-        if !rows.is_empty() {
-            details["scan"] = json!(rows);
-        }
-    }
+    read_scan_results(&directory, &text, &mut details);
 
     let molden = directory.join(format!("{BASE}.molden.input"));
     let nonempty = |path: &Path| fs::metadata(path).is_ok_and(|m| m.len() > 0);
@@ -1745,16 +1755,52 @@ pub fn parse_output(text: &str) -> Value {
     details
 }
 
+/// Read the corrected scan energies and the geometry at their maximum.
+pub(crate) fn read_scan_results(directory: &Path, output: &str, details: &mut Value) {
+    let rows = fs::read_to_string(directory.join(format!("{BASE}.relaxscanact.dat")))
+        .ok()
+        .and_then(|scan| scan_rows(scan.lines()))
+        .or_else(|| {
+            let (_, summary) = output.rsplit_once("RELAXED SURFACE SCAN RESULTS")?;
+            let (_, table) =
+                summary.split_once("The Calculated Surface using the 'Actual Energy'")?;
+
+            let lines = table
+                .trim_start()
+                .lines()
+                .take_while(|line| !line.trim().is_empty());
+
+            scan_rows(lines)
+        });
+    let Some(rows) = rows else {
+        return;
+    };
+
+    let energy_column = rows[0].len() - 1;
+    let peak = ScanPeak::from_energies(rows.iter().map(|row| row[energy_column])).unwrap();
+    let filename = format!("{BASE}.{:03}.xyz", peak.step);
+    let xyz = fs::read_to_string(directory.join(&filename))
+        .ok()
+        .filter(|text| !text.trim().is_empty());
+
+    details["scan_peak"] = peak.details(&filename, xyz);
+    details["scan"] = json!(rows);
+}
+
 /// A relaxed scan's points: each coordinate's value, then the energy in Eₕ.
-fn scan_rows(text: &str) -> Vec<Vec<f64>> {
-    text.lines()
-        .filter_map(|line| {
+fn scan_rows<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Vec<Vec<f64>>> {
+    // Reject invalid rows so the numbering still matches the XYZ filenames.
+    let rows = lines
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
             line.split_whitespace()
-                .map(|word| word.parse().ok())
-                .collect::<Option<Vec<f64>>>()
+                .map(|word| word.parse::<f64>().ok().filter(|value| value.is_finite()))
+                .collect::<Option<Vec<_>>>()
         })
-        .filter(|row| row.len() >= 2)
-        .collect()
+        .collect::<Option<Vec<_>>>()?;
+    let columns = rows.first()?.len();
+
+    (columns >= 2 && rows.iter().all(|row| row.len() == columns)).then_some(rows)
 }
 
 fn mayer_bond_orders(text: &str) -> Vec<(usize, usize, f32)> {

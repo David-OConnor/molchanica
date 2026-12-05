@@ -11,6 +11,7 @@ use serde_json::Value;
 use super::{
     GeometryFrom, InputPreview, TWO_COLUMN_MIN_WIDTH, choice_override, input_preview_ui,
     orca::{GeometryInfo, GeometrySource, GeometrySources, heading, keyword_combo, molecule_ui},
+    zero_is_default,
 };
 use crate::{
     quantum_chem::{
@@ -245,7 +246,11 @@ fn system_sections_ui(
                         ui.add_space(8.);
                         ui.label("Max steps")
                             .on_hover_text("Maximum optimization cycles. 0 for xTB's choice.");
-                        ui.add(DragValue::new(&mut params.opt_cycles).range(0..=10_000));
+                        ui.add(
+                            DragValue::new(&mut params.opt_cycles)
+                                .range(0..=10_000)
+                                .custom_formatter(zero_is_default),
+                        );
                     });
                 });
             }
@@ -407,6 +412,7 @@ pub(in crate::ui::popup) fn output_name(path: &Path) -> Option<&'static str> {
         "geometry.xyz" => "Calculation geometry (XYZ)",
         "xtbopt.xyz" => "Final geometry (XYZ)",
         "xtbopt.log" => "Optimization trajectory (XYZ)",
+        "xtbscan.log" => "Scan trajectory (XYZ)",
         "xtbout.json" => "Results (JSON)",
         "charges" => "Partial charges",
         "wbo" => "Wiberg bond orders",

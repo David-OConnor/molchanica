@@ -625,7 +625,7 @@ fn handle_mouse_button(
                 OperatingMode::Primary => {
                     if state.ui.inspection.picking {
                         if let Some(cursor) = state.ui.cursor_pos {
-                            crate::inspection::pick_atom(state, scene, cursor);
+                            crate::inspection::pick(state, scene, cursor);
                         }
                     } else {
                         selection::handle_selection_attempt(state, scene, redraw);
@@ -848,8 +848,7 @@ fn handle_physical_key(
                 }
                 KeyCode::Escape => {
                     if state.ui.inspection.picking {
-                        state.ui.inspection.picking = false;
-                        state.ui.inspection.pending.clear();
+                        state.ui.inspection.stop_picking();
 
                         return true;
                     }

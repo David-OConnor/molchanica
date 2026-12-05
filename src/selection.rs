@@ -4,18 +4,21 @@
 pub mod expression;
 pub mod pick;
 
-use std::{fmt, fmt::Display, str::FromStr};
+use std::{collections::HashSet, fmt, fmt::Display, str::FromStr};
 
 use bincode::{Decode, Encode};
 use bio_files::ResidueType;
 use graphics::{ControlScheme, EngineUpdates, Scene};
 use mol_defs::molecules::{
-    Atom, AtomRole, Bond, Chain, MolType, common::MoleculeCommon, peptide::MoleculePeptide,
+    Atom, AtomRole, Bond, Chain, MolType, Residue, common::MoleculeCommon, peptide::MoleculePeptide,
 };
 use na_seq::{AminoAcid, Element::Hydrogen};
 
 use crate::{
-    drawing::{MoleculeView, atoms_bonds::BALL_RADIUS_WATER_O, peptide::water_shown},
+    drawing::{
+        MoleculeView, active_site_view, active_site_view_bond, atoms_bonds::BALL_RADIUS_WATER_O,
+        peptide::water_shown,
+    },
     mol_editor::sync_md,
     mol_manip,
     mol_manip::{ManipMode, ManipTarget},
@@ -171,8 +174,13 @@ fn is_lig_atom(atom: &Atom) -> bool {
     atom.hetero && atom.role != Some(AtomRole::Water)
 }
 
-/// Pick radius for a peptide atom, per the view it's drawn with.
-fn pep_atom_radius(ui: &StateUi, atom: &Atom) -> Option<f32> {
+/// Pick radius for a peptide atom, per the view it's drawn with. `active_view` is from
+/// `active_site_view`.
+fn pep_atom_radius(ui: &StateUi, atom: &Atom, active_view: Option<MoleculeView>) -> Option<f32> {
+    if let Some(view) = active_view {
+        return pick::atom_radius(view, atom);
+    }
+
     if is_lig_atom(atom) {
         return pick::atom_radius(ui.mol_view.non_peptide_or_default(), atom);
     }
@@ -191,17 +199,24 @@ fn pep_atom_radius(ui: &StateUi, atom: &Atom) -> Option<f32> {
     pick::atom_radius(ui.mol_view_peptide, atom)
 }
 
-/// Pick radius for a peptide bond, per the view it's drawn with.
-fn pep_bond_radius(ui: &StateUi, bond: &Bond, atom_0: &Atom, atom_1: &Atom) -> Option<f32> {
+/// Pick radius for a peptide bond, per the view it's drawn with. `active_view` is from
+/// `active_site_view_bond`.
+fn pep_bond_radius(
+    ui: &StateUi,
+    bond: &Bond,
+    atom_0: &Atom,
+    atom_1: &Atom,
+    active_view: Option<MoleculeView>,
+) -> Option<f32> {
     let water = atom_0.role == Some(AtomRole::Water) || atom_1.role == Some(AtomRole::Water);
-    if water && !water_shown(ui.mol_view_peptide, &ui.visibility) {
+    if water && active_view.is_none() && !water_shown(ui.mol_view_peptide, &ui.visibility) {
         return None;
     }
 
-    let view = if is_lig_atom(atom_0) || is_lig_atom(atom_1) {
-        ui.mol_view.non_peptide_or_default()
-    } else {
-        ui.mol_view_peptide
+    let view = match active_view {
+        Some(v) => v,
+        None if is_lig_atom(atom_0) || is_lig_atom(atom_1) => ui.mol_view.non_peptide_or_default(),
+        None => ui.mol_view_peptide,
     };
 
     pick::bond_radius(
@@ -242,7 +257,7 @@ pub fn find_sel_from_cursor_ray(
     items_lipid_along_ray: &[(usize, usize, PickScore)],
     items_pocket_along_ray: &[(usize, usize, PickScore)],
     atoms_pep: &[Vec<Atom>],
-    // ress: &[Residue],
+    res_pep: &[&[Residue]],
     atoms_lig: &[Vec<Atom>],
     atoms_na: &[Vec<Atom>],
     atoms_lipid: &[Vec<Atom>],
@@ -328,7 +343,23 @@ pub fn find_sel_from_cursor_ray(
         // small-molecule view, so stay selectable.
         let lig_atom = is_lig_atom(atom);
 
+        // Active-site residues with their own view ignore the sidechain and peptide toggles.
+        let residues = res_pep.get(*i_mol).copied().unwrap_or_default();
+        let active = if bond_mode {
+            let bond = &bonds_this[*i_atom];
+            active_site_view_bond(
+                ui.mol_view_active_site,
+                residues,
+                &atoms_this[bond.atom_0],
+                &atoms_this[bond.atom_1],
+            )
+        } else {
+            active_site_view(ui.mol_view_active_site, residues, atom)
+        }
+        .is_some();
+
         if !lig_atom
+            && !active
             && (ui.visibility.hide_sidechains
                 || matches!(ui.mol_view_peptide, MoleculeView::Backbone))
             && let Some(role) = atom.role
@@ -338,7 +369,8 @@ pub fn find_sel_from_cursor_ray(
         }
 
         if let Some(role) = atom.role {
-            if !lig_atom && ui.visibility.hide_sidechains && role == AtomRole::Sidechain {
+            if !lig_atom && !active && ui.visibility.hide_sidechains && role == AtomRole::Sidechain
+            {
                 continue;
             }
             if role == AtomRole::Water && !water_shown(ui.mol_view_peptide, &ui.visibility) {
@@ -351,11 +383,12 @@ pub fn find_sel_from_cursor_ray(
         }
 
         // Water toggles separately from hetero.
-        if ui.visibility.hide_hetero && atom.hetero && atom.role != Some(AtomRole::Water) {
+        if !active && ui.visibility.hide_hetero && atom.hetero && atom.role != Some(AtomRole::Water)
+        {
             continue;
         }
 
-        if ui.visibility.hide_protein && !atom.hetero {
+        if !active && ui.visibility.hide_protein && !atom.hetero {
             continue;
         }
 
@@ -556,17 +589,18 @@ pub fn find_sel_from_cursor_ray(
 }
 
 /// Atoms the ray hits or nearly hits, as (mol i, atom i, score). `radius` gives each atom's pick
-/// radius, or None if it isn't drawn.
+/// radius from its mol index and itself, or None if it isn't drawn.
 fn points_along_ray_atom(
     ray: &PickRay,
     atoms: &[Vec<Atom>],
-    radius: impl Fn(&Atom) -> Option<f32>,
+    radius: impl Fn(usize, &Atom) -> Option<f32>,
 ) -> Vec<(usize, usize, PickScore)> {
     let mut result = Vec::new();
 
     for (i_mol, atoms_) in atoms.iter().enumerate() {
         for (i, atom) in atoms_.iter().enumerate() {
-            if let Some(score) = radius(atom).and_then(|r| ray.sphere(atom.posit.into(), r)) {
+            if let Some(score) = radius(i_mol, atom).and_then(|r| ray.sphere(atom.posit.into(), r))
+            {
                 result.push((i_mol, i, score));
             }
         }
@@ -582,7 +616,7 @@ pub fn points_along_ray_bond(
     bonds: &[Vec<Bond>],
     // We need atoms to get positions
     atoms: &[Vec<Atom>],
-    radius: impl Fn(&Bond, &Atom, &Atom) -> Option<f32>,
+    radius: impl Fn(usize, &Bond, &Atom, &Atom) -> Option<f32>,
 ) -> Vec<(usize, usize, PickScore)> {
     let mut result = Vec::new();
 
@@ -591,8 +625,8 @@ pub fn points_along_ray_bond(
             let a0 = &atoms[i_mol][bond.atom_0];
             let a1 = &atoms[i_mol][bond.atom_1];
 
-            if let Some(score) =
-                radius(bond, a0, a1).and_then(|r| ray.capsule(a0.posit.into(), a1.posit.into(), r))
+            if let Some(score) = radius(i_mol, bond, a0, a1)
+                .and_then(|r| ray.capsule(a0.posit.into(), a1.posit.into(), r))
             {
                 result.push((i_mol, i, score));
             }
@@ -607,13 +641,13 @@ fn small_mol_radii(
     view: MoleculeView,
     mol_type: MolType,
 ) -> (
-    impl Fn(&Atom) -> Option<f32>,
-    impl Fn(&Bond, &Atom, &Atom) -> Option<f32>,
+    impl Fn(usize, &Atom) -> Option<f32>,
+    impl Fn(usize, &Bond, &Atom, &Atom) -> Option<f32>,
 ) {
     let view = view.non_peptide_or_default();
 
-    let atom = move |a: &Atom| pick::atom_radius(view, a);
-    let bond = move |b: &Bond, a0: &Atom, a1: &Atom| {
+    let atom = move |_: usize, a: &Atom| pick::atom_radius(view, a);
+    let bond = move |_: usize, b: &Bond, a0: &Atom, a1: &Atom| {
         let to_h = a0.element == Hydrogen || a1.element == Hydrogen;
         pick::bond_radius(
             view,
@@ -761,14 +795,17 @@ pub(crate) fn handle_selection_attempt(
         .iter()
         .map(|mol| mol.common.bonds.clone())
         .collect();
+    let pep_res: Vec<&[Residue]> = state.peptides.iter().map(|m| &m.residues[..]).collect();
 
     // Pick against each item's drawn size, so the front-most item under the cursor wins.
     let (sel_atoms, dist_atoms, atom_mol) = {
         let ui = &state.ui;
         let radius = |mol_type| small_mol_radii(ui.mol_view, mol_type).0;
 
-        let atoms_along_ray_pep =
-            points_along_ray_atom(&ray, &pep_atoms, |a| pep_atom_radius(ui, a));
+        let atoms_along_ray_pep = points_along_ray_atom(&ray, &pep_atoms, |mol_i, a| {
+            let active = active_site_view(ui.mol_view_active_site, pep_res[mol_i], a);
+            pep_atom_radius(ui, a, active)
+        });
 
         let atoms_along_ray_lig = points_along_ray_atom(&ray, &lig_atoms, radius(MolType::Ligand));
         let atoms_along_ray_na =
@@ -831,7 +868,7 @@ pub(crate) fn handle_selection_attempt(
             &atoms_along_ray_lipid,
             &atoms_along_ray_pocket,
             &pep_atoms,
-            // pep_res,
+            &pep_res,
             &lig_atoms,
             &na_atoms,
             &lipid_atoms,
@@ -873,8 +910,9 @@ pub(crate) fn handle_selection_attempt(
         let radius = |mol_type| small_mol_radii(ui.mol_view, mol_type).1;
 
         let atoms_along_ray_pep =
-            points_along_ray_bond(&ray, &pep_bonds, &pep_atoms, |b, a0, a1| {
-                pep_bond_radius(ui, b, a0, a1)
+            points_along_ray_bond(&ray, &pep_bonds, &pep_atoms, |mol_i, b, a0, a1| {
+                let active = active_site_view_bond(ui.mol_view_active_site, pep_res[mol_i], a0, a1);
+                pep_bond_radius(ui, b, a0, a1, active)
             });
         let atoms_along_ray_lig =
             points_along_ray_bond(&ray, &lig_bonds, &lig_atoms, radius(MolType::Ligand));
@@ -946,7 +984,7 @@ pub(crate) fn handle_selection_attempt(
             &atoms_along_ray_lipid,
             &atoms_along_ray_pocket,
             &pep_atoms,
-            // pep_res,
+            &pep_res,
             &lig_atoms,
             &na_atoms,
             &lipid_atoms,
@@ -1163,7 +1201,7 @@ pub fn handle_selection_attempt_mol_editor(
             &[],
             &[],
             &Vec::new(),
-            // &Vec::new(),
+            &[],
             std::slice::from_ref(&atoms),
             &[],
             &[],
@@ -1197,7 +1235,7 @@ pub fn handle_selection_attempt_mol_editor(
             &[],
             &[],
             &Vec::new(),
-            // &Vec::new(),
+            &[],
             &[atoms],
             &[],
             &[],
@@ -1591,15 +1629,13 @@ pub fn cycle_selected(state: &mut State, scene: &mut Scene, reverse: bool) {
     }
 }
 
-/// Select an atom or residue by serial number. Or select a residue by AA name.
-/// Return true if selected something.
-/// Depending on context, can search for residues, atoms, or other
-/// parts of the molecule from residue name, amino acid number, or atom/residue serial number. (View select mode
-/// determines which number is searched for.)
+/// Select what a Find query matches in the active molecule or sequence. Returns true if it selected
+/// something.
 ///
-/// A query can match more than one thing: e.g. a residue number in each chain, or each bond of an
-/// atom. If `advance`, and the selection is already one of the matches, move to the next one.
-pub fn select_from_search(state: &mut State, advance: bool) -> bool {
+/// Numbers are serial numbers; the view/select level determines of what. Also takes AA idents,
+/// hetero residue names, and e.g. "Arg90". Matching residues in several chains are selected together.
+/// Chains and residues hidden in Residue Management aren't searched.
+pub fn select_from_search(state: &mut State) -> bool {
     let query = state.ui.atom_res_search.trim().to_lowercase();
     if query.is_empty() {
         return false;
@@ -1607,81 +1643,52 @@ pub fn select_from_search(state: &mut State, advance: bool) -> bool {
 
     if state.volatile.active_seq.is_some() {
         let seq_text = &state.volatile.seq_text;
-        let hits: Vec<usize> =
-            if let Ok(pos) = query.strip_prefix('#').unwrap_or(&query).parse::<usize>() {
-                pos.checked_sub(1)
-                    .filter(|&i| i < seq_text.len())
-                    .into_iter()
-                    .collect()
-            } else {
-                seq_text
-                    .match_indices(&query.to_ascii_uppercase())
-                    .map(|(i, _)| i)
-                    .collect()
-            };
-        if hits.is_empty() {
-            return false;
-        }
-
-        let hit_i = state
-            .ui
-            .seq_selection
-            .first()
-            .and_then(|selected| hits.iter().position(|i| i == selected));
-        let hit_i = match hit_i {
-            Some(i) if advance => (i + 1) % hits.len(),
-            Some(i) => i,
-            None => 0,
+        let hit = if let Ok(pos) = query.strip_prefix('#').unwrap_or(&query).parse::<usize>() {
+            pos.checked_sub(1).filter(|&i| i < seq_text.len())
+        } else {
+            seq_text.find(&query.to_ascii_uppercase())
         };
-        state.ui.seq_selection = vec![hits[hit_i]];
+
+        let Some(hit) = hit else {
+            return false;
+        };
+        state.ui.seq_selection = vec![hit];
         return true;
     }
 
-    let (hits, preferred) = search_hits(state, &query);
-    if hits.is_empty() {
+    let Some(hit) = search_hit(state, &query) else {
         return false;
-    }
-
-    let hit_i = match hits.iter().position(|hit| *hit == state.ui.selection) {
-        Some(i) if advance => (i + 1) % hits.len(),
-        Some(i) => i,
-        None => preferred,
     };
+    state.ui.selection = hit;
 
-    state.ui.selection = hits[hit_i].clone();
     true
 }
 
-/// Everything in the active molecule matching a (trimmed, lowercase) search query, in the order
-/// they are cycled through, and the index of the one to select first.
-fn search_hits(state: &State, query: &str) -> (Vec<Selection>, usize) {
-    let none = (Vec::new(), 0);
+/// One residue, or several together.
+fn residues_sel(residues: Vec<usize>) -> Option<Selection> {
+    match residues.len() {
+        0 => None,
+        1 => Some(Selection::Residue(residues[0])),
+        _ => Some(Selection::Residues(residues)),
+    }
+}
 
-    let Some((mol_type, mol_i)) = state.volatile.active_mol else {
-        return none;
-    };
-    let Some(mol) = state.get_mol(mol_type, mol_i) else {
-        return none;
-    };
+/// What a (trimmed, lowercase) search query matches in the active molecule.
+fn search_hit(state: &State, query: &str) -> Option<Selection> {
+    let (mol_type, mol_i) = state.volatile.active_mol?;
+    let mol = state.get_mol(mol_type, mol_i)?;
+
     if state.ui.view_sel_level == ViewSelLevel::Residue
         && let mol_defs::molecules::MolGenericRef::NucleicAcid(mol) = &mol
         && !mol.residues.is_empty()
     {
         let serial = query.strip_prefix('#').unwrap_or(query).parse::<u32>();
-        let hits = mol
-            .residues
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| match serial {
-                Ok(sn) => r.serial_number == sn,
-                Err(_) => expression::residue_name(r).eq_ignore_ascii_case(query),
-            });
+        let res_i = mol.residues.iter().position(|r| match serial {
+            Ok(sn) => r.serial_number == sn,
+            Err(_) => expression::residue_name(r).eq_ignore_ascii_case(query),
+        })?;
 
-        return (
-            hits.map(|(i, _)| Selection::ResiduesNucleicAcid((mol_i, vec![i])))
-                .collect(),
-            0,
-        );
+        return Some(Selection::ResiduesNucleicAcid((mol_i, vec![res_i])));
     }
 
     let mol = mol.common();
@@ -1692,124 +1699,118 @@ fn search_hits(state: &State, query: &str) -> (Vec<Selection>, usize) {
         None
     };
 
-    // A number is a serial number; the view/select level determines of what. Match it exactly:
-    // "335" must not stop at residue 3 or 33.
-    if let Ok(sn) = query.strip_prefix('#').unwrap_or(query).parse::<u32>() {
-        let mut hits = Vec::new();
-        let mut preferred = 0;
+    let hidden = pep.map(hidden_atoms).unwrap_or_default();
+    let shown = |atom_i: usize| !hidden.contains(&atom_i);
 
-        let atom_hits = |hits: &mut Vec<Selection>| {
-            for (i, atom) in mol.atoms.iter().enumerate() {
-                if atom.serial_number == sn {
-                    hits.push(Selection::from_atom(mol_type, mol_i, i));
-                }
+    // Residues of the peptide matching a predicate, in visible chains.
+    let residues = |pep: &MoleculePeptide, matches: &dyn Fn(&Residue) -> bool| -> Vec<usize> {
+        pep.residues
+            .iter()
+            .enumerate()
+            .filter(|(_, res)| matches(res) && res.atoms.iter().any(|&i| shown(i)))
+            .map(|(i, _)| i)
+            .collect()
+    };
+
+    let atom_hit = |sn: u32| {
+        mol.atoms
+            .iter()
+            .enumerate()
+            .find(|(i, atom)| atom.serial_number == sn && shown(*i))
+            .map(|(i, _)| Selection::from_atom(mol_type, mol_i, i))
+    };
+
+    // Match numbers exactly: "335" must not stop at residue 3 or 33.
+    if let Ok(sn) = query.strip_prefix('#').unwrap_or(query).parse::<u32>() {
+        let hit = match (state.ui.view_sel_level, pep) {
+            (ViewSelLevel::Residue, Some(pep)) => {
+                residues_sel(residues(pep, &|res| res.serial_number == sn))
             }
+            // Non-peptide molecules have no residues; fall back to atoms.
+            _ => atom_hit(sn),
         };
 
-        match state.ui.view_sel_level {
-            ViewSelLevel::AtomBond => {
-                // Start with the atom, then let Enter cycle through its connected bonds.
-                atom_hits(&mut hits);
-
-                for (i, bond) in mol.bonds.iter().enumerate() {
-                    if bond.atom_0_sn == sn || bond.atom_1_sn == sn {
-                        hits.push(Selection::from_bond(mol_type, mol_i, i));
-                    }
-                }
-            }
-            ViewSelLevel::Residue => match pep {
-                Some(pep) => {
-                    for (i, res) in pep.residues.iter().enumerate() {
-                        if res.serial_number == sn {
-                            hits.push(Selection::Residue(i));
-                        }
-                    }
-
-                    // Residue serial numbers are only unique within a chain. Start on the chain
-                    // the selection is already on.
-                    if let Some(chain) = selected_chain(pep, &state.ui.selection) {
-                        preferred = hits
-                            .iter()
-                            .position(|hit| match hit {
-                                Selection::Residue(i) => res_chain(pep, *i) == Some(chain),
-                                _ => false,
-                            })
-                            .unwrap_or(0);
-                    }
-                }
-                // Non-peptide molecules have no residues; fall back to atoms.
-                None => atom_hits(&mut hits),
-            },
-        }
-
-        if !hits.is_empty() {
-            return (hits, preferred);
+        if hit.is_some() {
+            return hit;
         }
     }
 
     // The rest are residue names, which only peptides have.
-    let Some(pep) = pep else {
-        return none;
-    };
+    let pep = pep?;
 
-    // A 1 or 3-letter AA ident: select all residues of that AA, together.
+    // E.g. "arg90" or "r90". This names a residue, so select it at either view/select level.
+    if let Some((aa, sn)) = parse_aa_res(query)
+        && let Some(hit) = residues_sel(residues(pep, &|res| aa_res_matches(res, aa, sn)))
+    {
+        return Some(hit);
+    }
+
+    // A 1 or 3-letter AA ident: all residues of that AA.
     if (query.len() == 1 || query.len() == 3)
         && let Ok(aa) = AminoAcid::from_str(query)
     {
-        let residues: Vec<_> = pep
-            .residues
-            .iter()
-            .enumerate()
-            .filter(|(_, res)| matches!(res.res_type, ResidueType::AminoAcid(aa_) if aa_ == aa))
-            .map(|(i, _)| i)
-            .collect();
-
-        if residues.is_empty() {
-            return none;
-        }
-        return (vec![Selection::Residues(residues)], 0);
+        return residues_sel(residues(
+            pep,
+            &|res| matches!(res.res_type, ResidueType::AminoAcid(a) if a == aa),
+        ));
     }
 
     // A hetero residue name, e.g. a ligand, or an ion such as "ZN" or "CL". Prefer exact name
-    // matches, so "CL" doesn't land on e.g. "CLR" first. This is independent of the view/select
-    // level, so you don't have to be in residue mode to use it.
-    let hetero_hits = |matches: &dyn Fn(&str) -> bool| -> Vec<Selection> {
-        pep.residues
-            .iter()
-            .enumerate()
-            .filter(|(_, res)| match &res.res_type {
-                ResidueType::Other(name) => matches(&name.to_lowercase()),
-                _ => false,
-            })
-            .map(|(i, _)| Selection::Residue(i))
-            .collect()
+    // matches, so "CL" doesn't land on e.g. "CLR". This is independent of the view/select level, so
+    // you don't have to be in residue mode to use it.
+    let hetero = |matches: &dyn Fn(&str) -> bool| {
+        residues(pep, &|res| match &res.res_type {
+            ResidueType::Other(name) => matches(&name.to_lowercase()),
+            _ => false,
+        })
     };
 
-    let mut hits = hetero_hits(&|name| name == query);
+    let mut hits = hetero(&|name| name == query);
 
     // Substring matches only for text: A numeric query that didn't match a serial number above
     // would otherwise jump to any ligand with those digits in its name.
     if hits.is_empty() && query.len() >= 2 && query.parse::<u32>().is_err() {
-        hits = hetero_hits(&|name| name.contains(query));
+        hits = hetero(&|name| name.contains(query));
     }
 
-    (hits, 0)
+    residues_sel(hits)
 }
 
-/// The index of the chain a peptide residue is on, from its atoms.
-fn res_chain(pep: &MoleculePeptide, res_i: usize) -> Option<usize> {
-    let atom_i = *pep.residues.get(res_i)?.atoms.first()?;
-    pep.common.atoms.get(atom_i)?.chain
-}
+/// Parses residue notation: "arg90", "arg 90" or "r90", case-insensitive. A 1-letter code takes no
+/// space, as "a 90" may mean chain A.
+pub fn parse_aa_res(query: &str) -> Option<(AminoAcid, u32)> {
+    let digits_i = query.find(|c: char| c.is_ascii_digit())?;
+    let (letters, digits) = query.split_at(digits_i);
+    let code = letters.trim_end();
 
-/// The index of the chain the current peptide selection is on, if any.
-fn selected_chain(pep: &MoleculePeptide, sel: &Selection) -> Option<usize> {
-    match sel {
-        Selection::Residue(i) => res_chain(pep, *i),
-        Selection::Residues(is) => res_chain(pep, *is.first()?),
-        Selection::AtomPeptide(i) => pep.common.atoms.get(*i)?.chain,
-        _ => None,
+    let len_ok = code.len() == 3 || (code.len() == 1 && letters.len() == 1);
+    if !len_ok || !code.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
     }
+
+    let aa = AminoAcid::from_str(code).ok()?;
+    let sn = digits.parse().ok()?;
+
+    Some((aa, sn))
+}
+
+/// Whether a residue is this amino acid, with this serial number.
+pub fn aa_res_matches(res: &Residue, aa: AminoAcid, sn: u32) -> bool {
+    res.serial_number == sn && matches!(res.res_type, ResidueType::AminoAcid(a) if a == aa)
+}
+
+/// Atoms of the chains and residues hidden in Residue Management.
+fn hidden_atoms(pep: &MoleculePeptide) -> HashSet<usize> {
+    let chains = pep.chains.iter().filter(|c| !c.visible);
+    let residues = pep
+        .hidden_residues
+        .iter()
+        .filter_map(|&i| pep.residues.get(i));
+
+    chains
+        .flat_map(|c| c.atoms.iter().copied())
+        .chain(residues.flat_map(|r| r.atoms.iter().copied()))
+        .collect()
 }
 
 impl State {

@@ -53,6 +53,8 @@ const ORBITAL_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x05";
 const NAMED_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x06";
 /// Adds the project name and sidebar molecule order.
 const META_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x07";
+/// Adds active-site residues.
+const ACTIVE_SITE_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x08";
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// The open project: last opened or saved.
@@ -79,7 +81,7 @@ impl Project {
     }
 }
 
-/// Trails the other sections, in `META_MAGIC` files.
+/// Follows the other sections, in `META_MAGIC` and later files.
 #[derive(Encode, Decode)]
 struct SavedMeta {
     name: String,
@@ -446,6 +448,7 @@ impl SavedResidue {
             end: *ends
                 .get(self.end as usize)
                 .ok_or_else(|| invalid("Invalid residue end"))?,
+            active_site: false,
         })
     }
 }
@@ -650,14 +653,23 @@ impl Molecule {
         }
     }
 
-    fn restore(self, mols: &mut RestoredMols) -> io::Result<()> {
+    /// `active_site` holds the indices of residues to mark as part of the active site.
+    fn restore(self, mols: &mut RestoredMols, active_site: &[usize]) -> io::Result<()> {
         let kind = kind_from(self.kind)?;
         let common = self.common.restore()?;
-        let residues = self
+        let mut residues = self
             .residues
             .into_iter()
             .map(|r| r.restore(&common.atoms, kind))
             .collect::<io::Result<Vec<_>>>()?;
+
+        for &i in active_site {
+            residues
+                .get_mut(i)
+                .ok_or_else(|| invalid("Invalid active-site residue"))?
+                .active_site = true;
+        }
+
         if matches!(
             kind,
             MolType::Peptide | MolType::NucleicAcid | MolType::Lipid
@@ -1147,7 +1159,7 @@ impl MdInputs {
 
         let mut mols = RestoredMols::default();
         for molecule in saved.molecules {
-            molecule.restore(&mut mols)?;
+            molecule.restore(&mut mols, &[])?;
         }
         let parameters = saved
             .parameters
@@ -1359,10 +1371,26 @@ pub fn save(state: &mut State, scene: &Scene, path: &Path) -> io::Result<()> {
         params.save_dat(&file.0, "Molchanica project parameters")?;
         parameters.push((name.clone(), fs::read_to_string(&file.0)?));
     }
+    let objects = expression::objects(state);
+    // Per molecule saved: indices of its active-site residues.
+    let active_sites: Vec<Vec<usize>> = objects
+        .iter()
+        .map(|(_, _, m)| match m {
+            MolGenericRef::Peptide(p) => p
+                .residues
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.active_site)
+                .map(|(i, _)| i)
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+
     let project = SavedProject {
         sequences: state.sequences.iter().map(SavedSequence::capture).collect(),
         parameters,
-        molecules: expression::objects(state)
+        molecules: objects
             .iter()
             .map(|(_, _, m)| Molecule::capture(m, true))
             .collect(),
@@ -1415,6 +1443,7 @@ pub fn save(state: &mut State, scene: &Scene, path: &Path) -> io::Result<()> {
     bytes.extend(bincode::encode_to_vec(orbitals, cfg).map_err(invalid)?);
     bytes.extend(bincode::encode_to_vec(names, cfg).map_err(invalid)?);
     bytes.extend(bincode::encode_to_vec(&meta, cfg).map_err(invalid)?);
+    bytes.extend(bincode::encode_to_vec(&active_sites, cfg).map_err(invalid)?);
 
     if bytes.len() as u64 > MAX_BYTES {
         return Err(invalid("Project exceeds 1 GiB"));
@@ -1425,7 +1454,7 @@ pub fn save(state: &mut State, scene: &Scene, path: &Path) -> io::Result<()> {
             .write(true)
             .create_new(true)
             .open(&temporary)?;
-        file.write_all(META_MAGIC)?;
+        file.write_all(ACTIVE_SITE_MAGIC)?;
         let mut encoder = GzEncoder::new(file, Compression::default());
         encoder.write_all(&bytes)?;
         encoder.finish()?.sync_all()?;
@@ -1508,6 +1537,7 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
         ORBITAL_MAGIC,
         NAMED_MAGIC,
         META_MAGIC,
+        ACTIVE_SITE_MAGIC,
     ]
     .contains(&magic.as_slice())
     {
@@ -1525,7 +1555,8 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
         bincode::config::standard().with_limit::<1073741824>(),
     )
     .map_err(invalid)?;
-    let has_meta = magic == META_MAGIC;
+    let has_active_site = magic == ACTIVE_SITE_MAGIC;
+    let has_meta = magic == META_MAGIC || has_active_site;
     let named = magic == NAMED_MAGIC || has_meta;
     let has_orbitals = magic == ORBITAL_MAGIC || named;
     let has_density = magic == DENSITY_MAGIC || has_orbitals;
@@ -1601,8 +1632,23 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
     } else {
         (None, 0)
     };
-    if offset + meta_bytes != bytes.len() {
+    let offset = offset + meta_bytes;
+
+    // Per molecule: indices of its active-site residues.
+    let (active_sites, active_site_bytes): (Vec<Vec<usize>>, _) = if has_active_site {
+        bincode::decode_from_slice(
+            &bytes[offset..],
+            bincode::config::standard().with_limit::<1073741824>(),
+        )
+        .map_err(invalid)?
+    } else {
+        (vec![Vec::new(); project.molecules.len()], 0)
+    };
+    if offset + active_site_bytes != bytes.len() {
         return Err(invalid("Trailing project data"));
+    }
+    if active_sites.len() != project.molecules.len() {
+        return Err(invalid("Invalid active-site residues"));
     }
 
     let volumes = crate::volume::Volumes::restore(volumes, volume_names, active_volume)?;
@@ -1616,8 +1662,8 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
         }
     }
     let mut restored = RestoredMols::default();
-    for molecule in project.molecules {
-        molecule.restore(&mut restored)?;
+    for (molecule, active_site) in project.molecules.into_iter().zip(&active_sites) {
+        molecule.restore(&mut restored, active_site)?;
     }
     for mut view in std::mem::take(&mut restored.legacy_density_maps) {
         view.display.surface = !project.appearance.visibility.hide_density_surface;
@@ -1791,8 +1837,7 @@ pub(crate) fn apply(
     });
 
     state.ui.cam_snapshot = None;
-    state.ui.inspection.pending.clear();
-    state.ui.inspection.picking = false;
+    state.ui.inspection.stop_picking();
     scene.entities.clear();
     scene.camera.position = camera.position;
     scene.camera.orientation = camera.orientation;

@@ -5,14 +5,18 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use bincode::{Decode, Encode};
 use graphics::{ControlScheme, EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
-use mol_defs::molecules::{MolGenericRef, MolType, peptide::MoleculePeptide};
+use mol_defs::molecules::{
+    MolGenericRef, MolType, common::MoleculeCommon, peptide::MoleculePeptide,
+};
 
 use crate::{
     drawing::{MoleculeView, representations::Representation},
+    md::viewer::{ViewerMolSet, ViewerMolecule},
     prefs::DepthMode,
     selection::{
         Selection, ViewSelLevel,
         expression::{self, NamedSelection},
+        pick::{PickRay, PickScore},
     },
     state::{LabelSizes, ResColoring, State, Visibility},
 };
@@ -786,6 +790,31 @@ pub(crate) fn add_colors(
     Ok(())
 }
 
+/// Shown when picked bonds can't be measured; cleared on the next bond pick.
+const BOND_CHAIN_ERR: &str = "Picked bonds must form a connected, unbranched chain";
+
+/// Pick radius for bonds, before the ray's pixel tolerance.
+const BOND_PICK_RADIUS: f32 = 0.15;
+
+/// Adds a measurement of the picked atoms, and ends picking.
+fn add_measurement(state: &mut State, atoms: Vec<AtomRef>) {
+    let kind = state.ui.inspection.kind;
+    state.to_save.inspection.measurements.push(Measurement {
+        name: format!(
+            "{} {}",
+            kind.name(),
+            state.to_save.inspection.measurements.len() + 1
+        ),
+        kind,
+        atoms,
+        visible: true,
+        color: [255, 220, 80],
+    });
+
+    state.ui.inspection.stop_picking();
+    state.to_save.save_flag = true;
+}
+
 /// Adds an atom to the pending measurement, or removes it if already picked. Doesn't touch the
 /// selection.
 fn toggle_pick(state: &mut State, reference: AtomRef) {
@@ -801,22 +830,229 @@ fn toggle_pick(state: &mut State, reference: AtomRef) {
     }
 
     pending.push(reference);
-    if state.ui.inspection.pending.len() == state.ui.inspection.kind.count() {
-        let atoms = std::mem::take(&mut state.ui.inspection.pending);
-        let kind = state.ui.inspection.kind;
-        state.to_save.inspection.measurements.push(Measurement {
-            name: format!(
-                "{} {}",
-                kind.name(),
-                state.to_save.inspection.measurements.len() + 1
-            ),
-            kind,
-            atoms,
-            visible: true,
-            color: [255, 220, 80],
-        });
-        state.ui.inspection.picking = false;
-        state.to_save.save_flag = true;
+    if pending.len() == state.ui.inspection.kind.count() {
+        let atoms = std::mem::take(pending);
+        add_measurement(state, atoms);
+    }
+}
+
+/// Adds a bond to the pending measurement, or removes it if already picked. Once there are enough,
+/// the measurement uses the atoms of their chain, in order.
+fn toggle_bond_pick(state: &mut State, bond: [AtomRef; 2]) {
+    if !state.ui.inspection.picking {
+        return;
+    }
+
+    if state.ui.inspection.message == BOND_CHAIN_ERR {
+        state.ui.inspection.message.clear();
+    }
+
+    let pending = &mut state.ui.inspection.pending_bonds;
+    let reversed = [bond[1].clone(), bond[0].clone()];
+    if let Some(i) = pending.iter().position(|b| *b == bond || *b == reversed) {
+        pending.remove(i);
+
+        return;
+    }
+
+    pending.push(bond);
+    if pending.len() < state.ui.inspection.kind.count() - 1 {
+        return;
+    }
+
+    match chain_atoms(pending) {
+        Some(atoms) => add_measurement(state, atoms),
+        None => {
+            pending.pop();
+            state.ui.inspection.message = BOND_CHAIN_ERR.into();
+        }
+    }
+}
+
+/// Atoms of bonds forming an unbranched chain, in order; from an end of the first bond if it has
+/// one. None if they don't form a single chain.
+fn chain_atoms(bonds: &[[AtomRef; 2]]) -> Option<Vec<AtomRef>> {
+    let mut degrees: Vec<(&AtomRef, usize)> = Vec::new();
+    for atom in bonds.iter().flatten() {
+        match degrees.iter_mut().find(|(a, _)| *a == atom) {
+            Some((_, n)) => *n += 1,
+            None => degrees.push((atom, 1)),
+        }
+    }
+
+    if degrees.len() != bonds.len() + 1 || degrees.iter().any(|(_, n)| *n > 2) {
+        return None;
+    }
+
+    let is_end = |atom: &AtomRef| degrees.iter().any(|(a, n)| *a == atom && *n == 1);
+    let start = bonds
+        .first()?
+        .iter()
+        .find(|a| is_end(a))
+        .or_else(|| degrees.iter().find(|(_, n)| *n == 1).map(|(a, _)| *a))?;
+
+    // Walking from an end reaches every atom only if the bonds form one chain.
+    let mut result = vec![start.clone()];
+    let mut used = vec![false; bonds.len()];
+    while result.len() < degrees.len() {
+        let current = result.last()?;
+        let (i, bond) = bonds
+            .iter()
+            .enumerate()
+            .find(|(i, b)| !used[*i] && b.contains(current))?;
+        used[i] = true;
+
+        let next = if bond[0] == *current {
+            &bond[1]
+        } else {
+            &bond[0]
+        };
+        result.push(next.clone());
+    }
+
+    Some(result)
+}
+
+/// Whether measurement picking can hit this molecule, per the visibility settings.
+fn mol_pickable(state: &State, kind: MolType, mol: &MolGenericRef) -> bool {
+    mol.common().visible()
+        && !(kind == MolType::Peptide && state.ui.visibility.hide_protein)
+        && !(kind == MolType::Ligand && state.ui.visibility.hide_ligand)
+}
+
+/// Whether measurement picking can hit this atom, per the visibility settings.
+fn atom_pickable(state: &State, mol: &MolGenericRef, i: usize) -> bool {
+    let atom = &mol.common().atoms[i];
+    if state.ui.visibility.hide_hydrogen && atom.element == na_seq::Element::Hydrogen {
+        return false;
+    }
+
+    let MolGenericRef::Peptide(p) = mol else {
+        return true;
+    };
+
+    let chain_hidden = atom
+        .chain
+        .and_then(|c| p.chains.get(c))
+        .is_some_and(|c| !c.visible);
+    let water_hidden =
+        state.ui.visibility.hide_water && atom.role == Some(mol_defs::molecules::AtomRole::Water);
+
+    !chain_hidden && !water_hidden && !p.atom_hidden(i)
+}
+
+fn trajectory_mol_visible(set: &ViewerMolSet, mol: &ViewerMolecule) -> bool {
+    mol.mol.visible()
+        && set
+            .groups
+            .iter()
+            .any(|g| g.visible && g.ranges.contains(&mol.range))
+}
+
+fn trajectory_key(set_i: usize, mol_i: usize) -> String {
+    format!("trajectory:{set_i}:{mol_i}")
+}
+
+fn bond_refs(mol: &MoleculeCommon, bond: usize, object: String, trajectory: bool) -> [AtomRef; 2] {
+    let bond = &mol.bonds[bond];
+
+    [bond.atom_0, bond.atom_1].map(|a| AtomRef {
+        object: object.clone(),
+        serial: mol.atoms[a].serial_number,
+        trajectory,
+    })
+}
+
+/// The bond nearest the cursor ray, among those whose atoms are pickable.
+fn nearest_bond(
+    ray: &PickRay,
+    scene: &Scene,
+    mol: &MoleculeCommon,
+    pickable: impl Fn(usize) -> bool,
+) -> Option<(PickScore, usize)> {
+    let mut result: Option<(PickScore, usize)> = None;
+    for (i, bond) in mol.bonds.iter().enumerate() {
+        if !pickable(bond.atom_0) || !pickable(bond.atom_1) {
+            continue;
+        }
+
+        let (Some(&p0), Some(&p1)) = (
+            mol.atom_posits.get(bond.atom_0),
+            mol.atom_posits.get(bond.atom_1),
+        ) else {
+            continue;
+        };
+        if !scene.camera.in_view(((p0 + p1) / 2.).into()).0 {
+            continue;
+        }
+
+        let Some(score) = ray.capsule(p0.into(), p1.into(), BOND_PICK_RADIUS) else {
+            continue;
+        };
+        if result.is_none_or(|(best, _)| score < best) {
+            result = Some((score, i));
+        }
+    }
+
+    result
+}
+
+/// Picks the atom or bond under the cursor for the pending measurement.
+pub fn pick(state: &mut State, scene: &Scene, cursor: (f32, f32)) {
+    if state.ui.inspection.pick_bonds {
+        pick_bond(state, scene, cursor);
+    } else if state.volatile.md_local.draw_md_mols {
+        pick_trajectory(state, scene, cursor);
+    } else {
+        pick_atom(state, scene, cursor);
+    }
+}
+
+fn pick_bond(state: &mut State, scene: &Scene, cursor: (f32, f32)) {
+    let ray = PickRay::new(scene, scene.screen_to_render(cursor));
+    let mut hit: Option<(PickScore, [AtomRef; 2])> = None;
+
+    if state.volatile.md_local.draw_md_mols {
+        let viewer = &state.volatile.md_local.viewer;
+        let (Some(set), Some(set_i)) = (viewer.get_active_mol_set(), viewer.mol_set_active) else {
+            return;
+        };
+
+        for (i, mol) in set.mols.iter().enumerate() {
+            if !trajectory_mol_visible(set, mol) {
+                continue;
+            }
+
+            let Some((score, bond)) = nearest_bond(&ray, scene, &mol.mol, |_| true) else {
+                continue;
+            };
+            if hit.as_ref().is_none_or(|(best, _)| score < *best) {
+                hit = Some((
+                    score,
+                    bond_refs(&mol.mol, bond, trajectory_key(set_i, i), true),
+                ));
+            }
+        }
+    } else {
+        for (kind, _, mol) in expression::objects(state) {
+            if !mol_pickable(state, kind, &mol) {
+                continue;
+            }
+
+            let Some((score, bond)) =
+                nearest_bond(&ray, scene, mol.common(), |a| atom_pickable(state, &mol, a))
+            else {
+                continue;
+            };
+            if hit.as_ref().is_none_or(|(best, _)| score < *best) {
+                let object = expression::object_key(&mol);
+                hit = Some((score, bond_refs(mol.common(), bond, object, false)));
+            }
+        }
+    }
+
+    if let Some((_, bond)) = hit {
+        toggle_bond_pick(state, bond);
     }
 }
 
@@ -826,17 +1062,15 @@ pub fn pick_trajectory(state: &mut State, scene: &Scene, cursor: (f32, f32)) {
     let end: Vec3 = end.into();
     let direction = end - origin;
     let direction = direction.to_normalized();
-    let Some(set) = state.volatile.md_local.viewer.get_active_mol_set() else {
+
+    let viewer = &state.volatile.md_local.viewer;
+    let (Some(set), Some(set_i)) = (viewer.get_active_mol_set(), viewer.mol_set_active) else {
         return;
     };
+
     let mut hit = None;
     for (i, mol) in set.mols.iter().enumerate() {
-        if !mol.mol.visible()
-            || !set
-                .groups
-                .iter()
-                .any(|g| g.visible && g.ranges.contains(&mol.range))
-        {
+        if !trajectory_mol_visible(set, mol) {
             continue;
         }
         for (a, p) in mol.mol.atom_posits.iter().enumerate() {
@@ -847,10 +1081,7 @@ pub fn pick_trajectory(state: &mut State, scene: &Scene, cursor: (f32, f32)) {
                 hit = Some((
                     along,
                     AtomRef {
-                        object: format!(
-                            "trajectory:{}:{i}",
-                            state.volatile.md_local.viewer.mol_set_active.unwrap()
-                        ),
+                        object: trajectory_key(set_i, i),
                         serial: mol.mol.atoms[a].serial_number,
                         trajectory: true,
                     },
@@ -863,44 +1094,20 @@ pub fn pick_trajectory(state: &mut State, scene: &Scene, cursor: (f32, f32)) {
     }
 }
 
-pub fn pick_atom(state: &mut State, scene: &Scene, cursor: (f32, f32)) {
-    if state.volatile.md_local.draw_md_mols {
-        pick_trajectory(state, scene, cursor);
-        return;
-    }
+fn pick_atom(state: &mut State, scene: &Scene, cursor: (f32, f32)) {
     let (origin, end) = scene.screen_to_render(cursor);
     let origin: Vec3 = origin.into();
     let end: Vec3 = end.into();
     let direction = (end - origin).to_normalized();
+
     let mut hit = None;
     for (kind, index, mol) in expression::objects(state) {
-        if !mol.common().visible() {
+        if !mol_pickable(state, kind, &mol) {
             continue;
         }
-        if matches!(kind, MolType::Peptide) && state.ui.visibility.hide_protein {
-            continue;
-        }
-        if matches!(kind, MolType::Ligand) && state.ui.visibility.hide_ligand {
-            continue;
-        }
-        for (a, atom) in mol.common().atoms.iter().enumerate() {
-            if state.ui.visibility.hide_hydrogen && atom.element == na_seq::Element::Hydrogen {
+        for a in 0..mol.common().atoms.len() {
+            if !atom_pickable(state, &mol, a) {
                 continue;
-            }
-            if let MolGenericRef::Peptide(p) = &mol {
-                if atom
-                    .chain
-                    .and_then(|i| p.chains.get(i))
-                    .is_some_and(|c| !c.visible)
-                    || p.atom_hidden(a)
-                {
-                    continue;
-                }
-                if state.ui.visibility.hide_water
-                    && atom.role == Some(mol_defs::molecules::AtomRole::Water)
-                {
-                    continue;
-                }
             }
             let Some(&p) = mol.common().atom_posits.get(a) else {
                 continue;

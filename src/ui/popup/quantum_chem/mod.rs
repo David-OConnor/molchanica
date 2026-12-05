@@ -1,14 +1,18 @@
-//! The quantum chemistry window. Psi4 and PySCF run through the shared tool runner; ORCA and xTB
-//! through their own forms ([`orca`], [`xtb`]) and the same runner's progress, history, and results
-//! browser.
+//! The quantum chemistry window. Psi4 and PySCF run through the shared tool runner; ORCA, xTB,
+//! RustiQ, and Hartree through their own forms ([`orca`], [`xtb`], [`rustiq`], [`hartree`]) and
+//! the same runner's progress, history, and results browser.
 
 pub(super) mod bond_orders;
+pub(super) mod hartree;
 pub(super) mod orca;
+pub(super) mod rustiq;
 pub(super) mod xtb;
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     fs, io,
+    ops::RangeInclusive,
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
@@ -17,8 +21,8 @@ use std::{
 
 use bio_files::{orca::basis_sets::BasisSet, xyz::Xyz};
 use egui::{
-    CollapsingHeader, Color32, ComboBox, Grid, Id, RichText, TextBuffer, TextEdit, TextFormat,
-    TextStyle, Ui, text::LayoutJob,
+    CollapsingHeader, Color32, ComboBox, DragValue, Grid, Id, RichText, TextBuffer, TextEdit,
+    TextFormat, TextStyle, Ui, text::LayoutJob,
 };
 use egui_file_dialog::{FileDialogConfig, Filter};
 use graphics::{EngineUpdates, Scene};
@@ -46,11 +50,14 @@ use crate::{
         tool_form::{FieldOption, FormContract, FormField},
     },
     quantum_chem::{
+        KCAL_PER_HARTREE,
+        hartree_qc::HartreeJob,
         orca::{
             Choice, MolTarget, OrcaJob, OrcaParams, OrcaTask, overridden, read_xyz_positions,
             xyz_rows,
         },
-        xtb_qc::XtbJob,
+        rustiq::RustiqJob,
+        xtb_qc::{XtbJob, XtbMethod, XtbParams, XtbTask},
     },
     state::State,
     ui::{COL_SPACING, COLOR_AMBER, misc::resizable_text_edit},
@@ -58,7 +65,14 @@ use crate::{
 };
 
 /// The backends this window offers.
-const BACKENDS: [Tool; 4] = [Tool::Psi4, Tool::PyScf, Tool::Orca, Tool::Xtb];
+const BACKENDS: [Tool; 6] = [
+    Tool::Psi4,
+    Tool::PyScf,
+    Tool::Orca,
+    Tool::Xtb,
+    Tool::RustIq,
+    Tool::Hartree,
+];
 
 const NO_MD_MOLS: &str = "No molecules are selected for MD. Select them with MD in the sidebar.";
 
@@ -82,6 +96,12 @@ pub(super) enum QcRequest {
     /// Put these molecules' atoms in the xTB geometry.
     XtbGeometry(GeometryFrom),
     XtbRun,
+    /// Put these molecules' atoms in the RustiQ geometry.
+    RustiqGeometry(GeometryFrom),
+    RustiqRun,
+    /// Put these molecules' atoms in the Hartree geometry.
+    HartreeGeometry(GeometryFrom),
+    HartreeRun,
     Apply(QcApply),
     ApplyBondOrders {
         destination: bond_orders::Destination,
@@ -110,6 +130,15 @@ pub(super) fn window(
     redraw: &mut RedrawFlags,
     ui: &mut Ui,
 ) {
+    if state
+        .ui
+        .tool_windows
+        .quantum_chem()
+        .load_threads(&mut state.to_save.quantum_threads)
+    {
+        state.to_save.save_flag = true;
+    }
+
     let qc = state.ui.tool_windows.quantum_chem();
     let busy = qc.busy();
     let prev_tool = qc.tool();
@@ -145,7 +174,7 @@ pub(super) fn window(
     }
 
     if state.to_save.quantum_compute_target == ComputeTarget::Remote {
-        if matches!(tool, Tool::Orca | Tool::Xtb) {
+        if matches!(tool, Tool::Orca | Tool::Xtb | Tool::RustIq | Tool::Hartree) {
             ui.label(
                 RichText::new(format!(
                     "{tool} isn't available remotely. Set Compute to Local to run it."
@@ -169,6 +198,15 @@ pub(super) fn window(
     };
     state.ui.tool_windows.quantum_chem().sources = sources;
     tool_window(state, ToolWindowKind::QuantumChemistry, scene, updates, ui);
+
+    if state
+        .ui
+        .tool_windows
+        .quantum_chem()
+        .save_threads(&mut state.to_save.quantum_threads)
+    {
+        state.to_save.save_flag = true;
+    }
 
     if let Some(request) = state.ui.tool_windows.quantum_chem().take_request() {
         handle_request(state, request, redraw, scene, updates, ui);
@@ -308,14 +346,15 @@ fn geometry(state: &State, from: GeometryFrom) -> Result<Geometry, &'static str>
     })
 }
 
+/// Runs on the first installed backend, fastest first: xTB (GFN2), then Psi4 and ORCA (PBE0/def2-SVP).
 pub(in crate::ui) fn start_quick_density(state: &mut State, ui: &Ui) {
-    let Some(tool) = [Tool::Psi4, Tool::Orca]
+    let Some(tool) = [Tool::Xtb, Tool::Psi4, Tool::Orca]
         .into_iter()
         .find(|&tool| external_tools::is_installed(tool))
     else {
         handle_err(
             &mut state.ui,
-            "Install Psi4 or ORCA to create electron density".into(),
+            "Install xTB, Psi4, or ORCA to create electron density".into(),
         );
         return;
     };
@@ -336,6 +375,14 @@ pub(in crate::ui) fn start_quick_density(state: &mut State, ui: &Ui) {
         }
     };
 
+    // As the quantum chemistry window sets them.
+    let xtb_threads = state
+        .to_save
+        .quantum_threads
+        .get(&Tool::Xtb)
+        .copied()
+        .unwrap_or_else(|| crate::quantum_chem::default_threads().min(8));
+
     let activity = format!("Electron density for {}", geometry.name);
     let name = Some(geometry.name.clone());
     let window = state.ui.tool_windows.quantum_chem();
@@ -346,27 +393,45 @@ pub(in crate::ui) fn start_quick_density(state: &mut State, ui: &Ui) {
         activity,
         name,
         JobAction::QuickDensity,
-        move |control| run_quick_density(tool, geometry, control),
+        move |control| run_quick_density(tool, geometry, xtb_threads, control),
     );
 }
 
 fn run_quick_density(
     tool: Tool,
     geometry: Geometry,
+    xtb_threads: u32,
     control: &RunControl,
 ) -> io::Result<AdapterResult> {
     let rows = xyz_rows(&geometry.atoms);
-    if tool == Tool::Orca {
-        let params = OrcaParams {
-            task: OrcaTask::SinglePoint,
-            method: "PBE0".into(),
-            basis: BasisSet::Def2Svp,
-            geometry: rows,
-            ..Default::default()
-        };
-        let job = OrcaJob::from_params(&params, &geometry.name, geometry.target);
 
-        return crate::quantum_chem::orca::run(job, control);
+    match tool {
+        Tool::Xtb => {
+            let params = XtbParams {
+                method: XtbMethod::Gfn2,
+                task: XtbTask::SinglePoint,
+                threads: xtb_threads,
+                molden: true,
+                geometry: rows,
+                ..Default::default()
+            };
+            let job = XtbJob::new(&params, &geometry.name, geometry.target)?;
+
+            return crate::quantum_chem::xtb_qc::run(job, control);
+        }
+        Tool::Orca => {
+            let params = OrcaParams {
+                task: OrcaTask::SinglePoint,
+                method: "PBE0".into(),
+                basis: BasisSet::Def2Svp,
+                geometry: rows,
+                ..Default::default()
+            };
+            let job = OrcaJob::from_params(&params, &geometry.name, geometry.target);
+
+            return crate::quantum_chem::orca::run(job, control);
+        }
+        _ => {}
     }
 
     let mut values = FormContract::load("psi4")
@@ -396,7 +461,9 @@ fn handle_request(
     match request {
         QcRequest::FormGeometry(from)
         | QcRequest::OrcaGeometry(from)
-        | QcRequest::XtbGeometry(from) => {
+        | QcRequest::XtbGeometry(from)
+        | QcRequest::RustiqGeometry(from)
+        | QcRequest::HartreeGeometry(from) => {
             let geometry = geometry(state, from);
             let window = state.ui.tool_windows.quantum_chem();
 
@@ -414,6 +481,18 @@ fn handle_request(
                     window.set_form_geometry(rows, &geometry.name, geometry.target)
                 }
                 QcRequest::XtbGeometry(_) => window.xtb.set_geometry(
+                    rows,
+                    geometry.name,
+                    geometry.target,
+                    geometry.charge_sum,
+                ),
+                QcRequest::RustiqGeometry(_) => window.rustiq.set_geometry(
+                    rows,
+                    geometry.name,
+                    geometry.target,
+                    geometry.charge_sum,
+                ),
+                QcRequest::HartreeGeometry(_) => window.hartree.set_geometry(
                     rows,
                     geometry.name,
                     geometry.target,
@@ -481,6 +560,69 @@ fn handle_request(
                     name,
                     JobAction::Run,
                     move |control| crate::quantum_chem::xtb_qc::run(job, control),
+                ),
+                Err(error) => window.set_error(error.to_string()),
+            }
+        }
+        QcRequest::RustiqRun => {
+            let computations = &state.volatile.ongoing_computations;
+            let window = state.ui.tool_windows.quantum_chem();
+            let form = &mut window.rustiq;
+            form.refresh();
+
+            let name = match form.mode {
+                orca::InputMode::Parameters => form.source_name().map(str::to_owned),
+                _ => None,
+            };
+            let job = match form.mode {
+                orca::InputMode::Parameters => {
+                    RustiqJob::from_params(&form.params, form.title(), form.target())
+                }
+                orca::InputMode::Text => {
+                    RustiqJob::from_text(form.text.clone(), None, &form.params, "text")
+                }
+                orca::InputMode::Upload => {
+                    let path = Path::new(form.input_file.trim());
+                    fs::read_to_string(path)
+                        .map_err(|error| {
+                            io::Error::new(
+                                error.kind(),
+                                format!("Couldn't read the input file: {error}"),
+                            )
+                        })
+                        .and_then(|text| {
+                            RustiqJob::from_text(text, path.parent(), &form.params, "upload")
+                        })
+                }
+            };
+
+            match job {
+                Ok(job) => window.start_local_qc(
+                    ui,
+                    computations,
+                    job.activity.clone(),
+                    name,
+                    JobAction::Run,
+                    move |control| crate::quantum_chem::rustiq::run(job, control),
+                ),
+                Err(error) => window.set_error(error.to_string()),
+            }
+        }
+        QcRequest::HartreeRun => {
+            let computations = &state.volatile.ongoing_computations;
+            let window = state.ui.tool_windows.quantum_chem();
+            let form = &mut window.hartree;
+            form.refresh();
+
+            let name = form.source_name().map(str::to_owned);
+            match HartreeJob::new(&form.params, form.title(), form.target()) {
+                Ok(job) => window.start_local_qc(
+                    ui,
+                    computations,
+                    job.activity.clone(),
+                    name,
+                    JobAction::Run,
+                    move |control| crate::quantum_chem::hartree_qc::run(job, control),
                 ),
                 Err(error) => window.set_error(error.to_string()),
             }
@@ -986,6 +1128,108 @@ pub(super) fn combobox_field(
     response
 }
 
+/// A `number` field as a drag value, as the other backends have. `None` for one left as a text
+/// box: a tolerance such as 1e-8, or a value that isn't a number. A blank value, where allowed, is
+/// the backend's default; entering nothing or "Default" restores it.
+pub(super) fn number_field(
+    field: &FormField,
+    label: &str,
+    value: &mut String,
+    ui: &mut Ui,
+) -> Option<egui::Response> {
+    let step = field.step.as_f64();
+    let default = field.default.as_f64();
+    if step.is_none() && default.is_none() {
+        return None;
+    }
+
+    // Psi4 chooses the charge and multiplicity when both are blank.
+    let blank_ok = !field.required
+        && (field.default_text().trim().is_empty()
+            || matches!(field.name.as_str(), "charge" | "multiplicity"));
+    let blank = value.trim().is_empty();
+
+    let mut number = match value.trim().parse::<f64>() {
+        Ok(number) => number,
+        Err(_) if blank && blank_ok => default.or(field.minimum).unwrap_or(0.),
+        Err(_) => return None,
+    };
+
+    let integer = step.is_some_and(|step| step.fract() == 0.);
+    let min = field.minimum.unwrap_or(f64::NEG_INFINITY);
+    let max = field.maximum.unwrap_or(f64::INFINITY);
+    // Wide ranges, e.g. memory, drag faster.
+    let speed = step.unwrap_or(1.).max((max - min) / 20_000.);
+    // Typed: nothing or "Default", or a number. Either may leave the value as it was.
+    let cleared = Cell::new(false);
+    let entered = Cell::new(false);
+
+    let mut drag = DragValue::new(&mut number)
+        .range(min..=max)
+        .speed(speed)
+        // Each change remakes the input preview, so not on every keystroke.
+        .update_while_editing(false);
+    if integer {
+        drag = drag.max_decimals(0);
+    }
+    if blank_ok {
+        drag = drag.custom_parser(|text| {
+            let text = text.trim();
+            if text.is_empty() || text.eq_ignore_ascii_case("default") {
+                cleared.set(true);
+                return None;
+            }
+
+            let number = text.replace('−', "-").parse().ok();
+            entered.set(number.is_some());
+            number
+        });
+    }
+    if blank {
+        drag = drag.custom_formatter(|_, _| "Default".to_owned());
+    }
+
+    let row = ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add(drag).changed()
+    });
+
+    if cleared.get() {
+        value.clear();
+    } else if row.inner || entered.get() {
+        *value = if integer {
+            (number.round() as i64).to_string()
+        } else {
+            number.to_string()
+        };
+    }
+
+    Some(row.response)
+}
+
+/// Shows 0, where it means the backend's default, as "Default".
+pub(super) fn zero_is_default(value: f64, decimals: RangeInclusive<usize>) -> String {
+    if value == 0. {
+        return "Default".to_owned();
+    }
+
+    egui::emath::format_with_decimals_in_range(value, decimals)
+}
+
+/// A memory limit in GiB, where 0 is the backend's choice, shown as "Auto".
+pub(super) fn memory_gib(value: &mut f32) -> DragValue<'_> {
+    DragValue::new(value)
+        .range(0.0..=4096.0)
+        .speed(0.5)
+        .custom_formatter(|value, _| {
+            if value == 0. {
+                return "Auto".to_owned();
+            }
+
+            format!("{value:.1} GiB")
+        })
+}
+
 /// Psi4's properties field: the comma-separated names, and a dropdown to add or remove them.
 pub(super) fn psi4_properties_field(
     label: &str,
@@ -1151,6 +1395,53 @@ pub(super) fn output_name(path: &Path) -> Option<&'static str> {
         ("psi4", "output.dat") | (_, "psi4.out") => Some("Psi4 output"),
         _ => None,
     }
+}
+
+/// Show the highest-energy scan geometry and return its path when the user wants to save it.
+pub(in crate::ui::popup) fn scan_peak_ui(
+    peak: &Value,
+    directory: &Path,
+    lists: &mut PageLists,
+    ui: &mut Ui,
+) -> Option<PathBuf> {
+    let step = peak["step"].as_u64()?;
+    let points = peak["points"].as_u64()?;
+    let energy = peak["energy_hartree"].as_f64()?;
+    let relative = peak["relative_to_first_hartree"].as_f64()? * KCAL_PER_HARTREE;
+    let filename = peak["filename"].as_str()?;
+
+    ui.strong("Highest scan energy");
+    ui.label(format!(
+        "{energy:.10} Eₕ · {relative:+.2} kcal/mol from step 1 · Step {step} of {points}"
+    ));
+    if step == 1 || step == points {
+        ui.colored_label(COLOR_AMBER, "The highest energy is at a scan endpoint.");
+    }
+
+    let mut save = None;
+    if let Some(mut xyz) = peak["xyz"].as_str() {
+        ui.horizontal_wrapped(|ui| {
+            ui.monospace(filename);
+            if ui.button("Save XYZ…").clicked() {
+                save = Some(directory.join(filename));
+            }
+        });
+        lists.show(ui, "scan_peak_xyz", 145.0, |ui| {
+            ui.add(
+                TextEdit::multiline(&mut xyz)
+                    .font(TextStyle::Monospace)
+                    .desired_width(f32::INFINITY),
+            );
+        });
+    } else {
+        ui.colored_label(
+            COLOR_AMBER,
+            format!("Geometry file unavailable ({filename})"),
+        );
+    }
+    ui.separator();
+
+    save
 }
 
 pub(super) fn pyscf_summary_ui(details: &Value, lists: &mut PageLists, ui: &mut Ui) {

@@ -53,11 +53,46 @@ pub struct InspectionUi {
     pub charge_palette: Palette,
     pub kind: MeasureKind,
     pub pending: Vec<AtomRef>,
+    /// Covalent bonds picked for the pending measurement, when picking bonds.
+    pub pending_bonds: Vec<[AtomRef; 2]>,
     pub picking: bool,
+    /// Picks bonds instead of atoms.
+    pub pick_bonds: bool,
     pub message: String,
     pub csv: String,
     pub csv_name: String,
     pub import: egui_file_dialog::FileDialog,
+}
+
+impl InspectionUi {
+    pub fn clear_picks(&mut self) {
+        self.pending.clear();
+        self.pending_bonds.clear();
+    }
+
+    pub fn stop_picking(&mut self) {
+        self.clear_picks();
+        self.picking = false;
+    }
+
+    fn start_picking(&mut self, bonds: bool) {
+        self.clear_picks();
+        self.picking = true;
+        self.pick_bonds = bonds;
+    }
+
+    /// Picked items, and how many the measurement needs.
+    fn pick_progress(&self) -> (usize, usize) {
+        if self.pick_bonds {
+            (self.pending_bonds.len(), self.kind.count() - 1)
+        } else {
+            (self.pending.len(), self.kind.count())
+        }
+    }
+
+    fn pick_noun(&self) -> &'static str {
+        if self.pick_bonds { "bonds" } else { "atoms" }
+    }
 }
 
 pub fn paint_measurements(
@@ -223,7 +258,7 @@ fn controls(state: &mut State, ui: &mut Ui, ctx: &egui::Context) {
 
         if let Some(kind) = misc::selector(ui, state.ui.inspection.kind, &options) {
             state.ui.inspection.kind = kind;
-            state.ui.inspection.pending.clear();
+            state.ui.inspection.clear_picks();
         }
 
         ui.add_space(COL_SPACING);
@@ -236,22 +271,34 @@ fn controls(state: &mut State, ui: &mut Ui, ctx: &egui::Context) {
         )
         .clicked()
         {
-            state.ui.inspection.pending.clear();
-            state.ui.inspection.picking = true;
+            state.ui.inspection.start_picking(false);
+            state.ui.view_sel_level = ViewSelLevel::AtomBond;
+        }
+
+        if button!(
+            ui,
+            "Pick bonds",
+            COLOR_ACTION,
+            "Right-click covalent bonds to measure: 1 for a distance, 2 for an angle, and 3 for a \
+            dihedral. They must form a connected chain. Right-click a picked bond to unpick it. \
+            Doesn't change the selection."
+        )
+        .clicked()
+        {
+            state.ui.inspection.start_picking(true);
             state.ui.view_sel_level = ViewSelLevel::AtomBond;
         }
 
         if ui.button("Cancel").clicked() {
-            state.ui.inspection.pending.clear();
-            state.ui.inspection.picking = false;
+            state.ui.inspection.stop_picking();
         }
     });
 
     if state.ui.inspection.picking {
+        let (picked, needed) = state.ui.inspection.pick_progress();
         ui.label(format!(
-            "Right-click atoms in order: {} / {}",
-            state.ui.inspection.pending.len(),
-            state.ui.inspection.kind.count()
+            "Right-click {} in order: {picked} / {needed}",
+            state.ui.inspection.pick_noun()
         ));
     }
 
@@ -634,24 +681,26 @@ pub fn paint(state: &State, scene: &Scene, ctx: &egui::Context, reserved: (f32, 
         ))
         .with_clip_rect(viewport);
 
-    paint_measurements(
-        &state.to_save.inspection.measurements,
-        state,
-        &camera,
-        &painter,
-        viewport,
-        1.,
-    );
+    if state.ui.visibility.labels.measurements {
+        paint_measurements(
+            &state.to_save.inspection.measurements,
+            state,
+            &camera,
+            &painter,
+            viewport,
+            1.,
+        );
+    }
 
     if state.ui.inspection.picking {
+        let (picked, needed) = state.ui.inspection.pick_progress();
         painter.text(
             viewport.center_bottom() - egui::vec2(0., 30.),
             Align2::CENTER_BOTTOM,
             format!(
-                "{}: right-click atoms ({}/{}) · Esc cancels",
+                "{}: right-click {} ({picked}/{needed}) · Esc cancels",
                 state.ui.inspection.kind.name(),
-                state.ui.inspection.pending.len(),
-                state.ui.inspection.kind.count()
+                state.ui.inspection.pick_noun(),
             ),
             FontId::proportional(17.),
             Color32::from_rgb(255, 220, 80),

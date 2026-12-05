@@ -10,8 +10,10 @@ use std::{
 };
 
 use super::{
-    manage::managed_disk_usage, paths::find_executable, process::prepare_python_environment,
-    registry::Tool,
+    manage::managed_disk_usage,
+    paths::find_executable,
+    process::prepare_python_environment,
+    registry::{Tool, ToolKind},
 };
 
 /// How long a `--version`/`--help` style probe is given before it is killed.
@@ -99,6 +101,9 @@ pub enum ToolCheckUpdate {
 /// are for — but it does distinguish "installed" from "absent", which is what enabling or greying
 /// out a button needs.
 pub fn is_installed(tool: Tool) -> bool {
+    if tool.spec().kind == ToolKind::Library {
+        return true;
+    }
     if find_executable(tool).is_err() {
         return false;
     }
