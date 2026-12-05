@@ -164,6 +164,11 @@ pub(super) fn window(
 
         ui.add_space(COL_SPACING);
         recent_runs(state.ui.tool_windows.quantum_chem(), ui);
+        state
+            .ui
+            .tool_windows
+            .quantum_chem()
+            .saved_run_btns(tool, ui);
 
         ui.add_space(COL_SPACING);
         compute_selector(
@@ -171,10 +176,8 @@ pub(super) fn window(
             &mut state.to_save.quantum_compute_target,
             "Run on this computer. Install the selected backend first.",
         );
-
-        ui.add_space(COL_SPACING);
-        tool_links(tool, ui);
     });
+    ui.horizontal(|ui| tool_links(tool, ui));
     state.ui.tool_windows.quantum_chem().set_tool(tool);
     if tool != prev_tool {
         state.to_save.quantum_backend = Some(tool);

@@ -8,6 +8,7 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     fs, io,
     io::Read,
+    mem,
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
@@ -19,7 +20,7 @@ use egui::{
     Button, CollapsingHeader, Color32, ComboBox, DragValue, RichText, ScrollArea, TextEdit, Ui,
     UiBuilder,
 };
-use egui_file_dialog::{FileDialog, FileDialogConfig};
+use egui_file_dialog::{FileDialog, FileDialogConfig, OpeningMode};
 use graphics::{AdapterInfo, DeviceType, EngineUpdates, Scene};
 use mol_defs::molecules::peptide::MoleculePeptide;
 use na_seq::{SeqType, Sequence};
@@ -1035,6 +1036,7 @@ impl JobAction {
 
 /// A tool window: which tool is selected, each tool's form, the job running, and past results.
 pub(crate) struct ToolWindow {
+    kind: ToolWindowKind,
     tool: Tool,
     forms: HashMap<Tool, Form>,
     receiver: Option<mpsc::Receiver<JobResult>>,
@@ -1095,6 +1097,7 @@ impl ToolWindow {
             .unwrap_or(tools[0]);
 
         Self {
+            kind,
             tool,
             forms: HashMap::new(),
             receiver: None,
@@ -1732,13 +1735,13 @@ impl ToolWindow {
                 "Raw outputs are saved locally."
             };
             ui.label(RichText::new(note).small());
-            if ui
-                .add_enabled(
-                    !matches!(self.tool, Tool::Psi4 | Tool::PyScf) || !busy,
-                    Button::new("Open saved run…"),
-                )
-                .on_hover_text("Choose result.json from a saved run folder.")
-                .clicked()
+
+            // The quantum chemistry window has this in its top row; see `saved_run_btns`.
+            if kind != ToolWindowKind::QuantumChemistry
+                && ui
+                    .button("Open saved run…")
+                    .on_hover_text("Choose result.json from a saved run folder.")
+                    .clicked()
             {
                 self.file_action = Some(FileAction::LoadRun(self.tool));
                 self.dialog.config_mut().default_file_filter = None;
@@ -2007,8 +2010,8 @@ impl ToolWindow {
         }
     }
 
-    /// Run and Open saved run, for a backend that only runs locally, e.g. ORCA. `not_ready`: why
-    /// its form can't run, if it can't. Returns whether Run was clicked.
+    /// Run, for a backend that only runs locally, e.g. ORCA. `not_ready`: why its form can't run, if
+    /// it can't. Returns whether Run was clicked.
     fn local_footer(
         &mut self,
         remote: bool,
@@ -2049,16 +2052,6 @@ impl ToolWindow {
                 ui.label(RichText::new("Local only").small().color(COLOR_AMBER));
             } else {
                 ui.label(RichText::new("Runs locally on the CPU.").small());
-            }
-
-            if ui
-                .add_enabled(!busy, Button::new("Open saved run…"))
-                .on_hover_text("Choose result.json from a saved run folder.")
-                .clicked()
-            {
-                self.file_action = Some(FileAction::LoadRun(tool));
-                self.dialog.config_mut().default_file_filter = None;
-                self.dialog.pick_file();
             }
         });
 
@@ -2220,6 +2213,60 @@ impl ToolWindow {
         self.error = None;
         self.message = None;
         self.results_heading = Some("Saved run loaded");
+    }
+
+    /// Open saved run, starting in `tool`'s runs folder, and Open run folder: the selected
+    /// result's, or else that runs folder.
+    pub(super) fn saved_run_btns(&mut self, tool: Tool, ui: &mut Ui) {
+        let runs = crate::quantum_chem::runs::folder(tool);
+
+        if ui
+            .button("Open saved run…")
+            .on_hover_text("Choose result.json from a saved run folder.")
+            .clicked()
+        {
+            self.file_action = Some(FileAction::LoadRun(tool));
+
+            let config = self.dialog.config_mut();
+            config.default_file_filter = None;
+            let previous = runs.clone().map(|runs| {
+                (
+                    mem::replace(&mut config.opening_mode, OpeningMode::AlwaysInitialDir),
+                    mem::replace(&mut config.initial_directory, runs),
+                )
+            });
+
+            // Reads the config only as it opens.
+            self.dialog.pick_file();
+
+            if let Some((mode, directory)) = previous {
+                let config = self.dialog.config_mut();
+                config.opening_mode = mode;
+                config.initial_directory = directory;
+            }
+        }
+
+        let folder = self
+            .results
+            .get(self.selected_result)
+            .map(|(_, result, _)| result.directory.clone())
+            .or(runs);
+        let open = ui
+            .add_enabled(folder.is_some(), Button::new("Open run folder"))
+            .on_hover_text(
+                folder
+                    .as_ref()
+                    .map_or_else(String::new, |f| f.display().to_string()),
+            )
+            .on_disabled_hover_text("No saved runs yet.")
+            .clicked();
+
+        if open
+            && let Some(folder) = folder
+            && let Err(error) = open_dir(&folder)
+        {
+            self.error = Some(format!("Could not open the run folder: {error}"));
+        }
     }
 
     /// Route a file the dialog returned: into a form field, or as the destination of an export.
@@ -2554,7 +2601,9 @@ impl ToolWindow {
             if result.archive.is_file() && ui.button("Save raw results (.zip)…").clicked() {
                 export = Some(result.archive.clone());
             }
-            if ui.button("Open run folder").clicked()
+            // The quantum chemistry window has this in its top row; see `saved_run_btns`.
+            if self.kind != ToolWindowKind::QuantumChemistry
+                && ui.button("Open run folder").clicked()
                 && let Err(error) = open_dir(&result.directory)
             {
                 self.error = Some(error.to_string());
