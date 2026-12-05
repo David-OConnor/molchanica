@@ -88,6 +88,7 @@ Allows one-click installation of external tools. Click the **Tools button** in t
 - Screen molecules based on binding affinity and desired properties
 - Pharmacophore based modeling and screening
 
+![Pocket active site catalysis](screenshots/pocket_catalysis.png)
 
 ## File formats
 See [Bio Files](https://github.com/David-OConnor/bio_files) for details; we use it as a dependency, and keep it in sync.

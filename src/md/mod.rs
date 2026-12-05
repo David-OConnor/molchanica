@@ -203,26 +203,24 @@ fn run_worker(
     step: &AtomicUsize,
 ) -> RunResult {
     let start = Instant::now();
-    let mut stop_error = None;
-
     // Raw CUDA calls in `dynamics`, e.g. pinned host allocation, need the context current here.
     #[cfg(feature = "cuda")]
     if let ComputationDevice::Gpu(stream) = dev
         && let Err(error) = stream.context().bind_to_thread()
     {
-        stop_error = Some(format!(
-            "MD stopped: Unable to bind the CUDA context: {error:?}"
-        ));
+        md.force_error = Some(ParamError::new(&format!(
+            "Unable to bind the CUDA context: {error:?}"
+        )));
     }
 
-    while stop_error.is_none() && md.step_count < num_steps && !cancel.load(Ordering::Relaxed) {
+    while md.force_error.is_none() && md.step_count < num_steps && !cancel.load(Ordering::Relaxed) {
         md.step(dev, dt, None);
         step.store(md.step_count, Ordering::Relaxed);
-
-        if let Err(error) = md.check_force_error() {
-            stop_error = Some(format!("MD stopped: {error}"));
-        }
     }
+    let stop_error = md
+        .check_force_error()
+        .err()
+        .map(|error| format!("MD stopped: {error}"));
 
     if md.step_count >= num_steps
         && let Ok(time) = md.computation_time()
@@ -549,13 +547,13 @@ fn min_dist_sq_to_placed(
 /// available rotation is used and the energy minimiser resolves any remaining soft
 /// overlaps.
 ///
-/// For unbounded (`box_dims = None`): falls back to the original shell-expansion strategy
+/// For unbounded (`fixed_box = None`): falls back to the original shell-expansion strategy
 /// (bounding-sphere exclusion), which is fine for dilute / Pad-box placements.
 pub(crate) fn add_copies(
     mols: &mut Vec<MolDynamics>,
     mol: &MolDynamics,
     copies: usize,
-    box_dims: Option<(f32, f32, f32)>,
+    fixed_box: Option<(Vec3, Vec3)>,
 ) {
     // Preferred minimum atom-to-atom distance between copies.
     // Soft overlaps at this scale are resolved cleanly by the energy minimiser.
@@ -618,39 +616,40 @@ pub(crate) fn add_copies(
         }
     };
 
-    if let Some((bx, by, bz)) = box_dims {
+    if let Some((box_center, box_extent)) = fixed_box {
+        let Vec3 {
+            x: bx,
+            y: by,
+            z: bz,
+        } = box_extent;
         // ── Grid placement ────────────────────────────────────────────────────
         // Build a cubic grid with n³ ≥ copies cells. Use at least n=3 (27 cells)
         // so that even copies=1 has 27 candidates to choose from — preventing the
         // solute from being forced onto the same (0,0,0) cell as an existing molecule.
         let n = (copies as f64).cbrt().ceil() as usize;
         let n = n.max(3);
-        let (sx, sy, sz) = (
-            bx as f64 / n as f64,
-            by as f64 / n as f64,
-            bz as f64 / n as f64,
-        );
+        let (sx, sy, sz) = (bx / n as f64, by / n as f64, bz / n as f64);
 
         let mut grid: Vec<Vec3> = (0..n)
             .flat_map(|ix| {
                 (0..n).flat_map(move |iy| {
                     (0..n).map(move |iz| {
-                        Vec3::new(
-                            -bx as f64 / 2.0 + (ix as f64 + 0.5) * sx,
-                            -by as f64 / 2.0 + (iy as f64 + 0.5) * sy,
-                            -bz as f64 / 2.0 + (iz as f64 + 0.5) * sz,
-                        )
+                        box_center
+                            + Vec3::new(
+                                -bx / 2.0 + (ix as f64 + 0.5) * sx,
+                                -by / 2.0 + (iy as f64 + 0.5) * sy,
+                                -bz / 2.0 + (iz as f64 + 0.5) * sz,
+                            )
                     })
                 })
             })
             .collect();
 
         let (hx, hy, hz) = (
-            bx as f64 / 2.0 - WALL_MARGIN,
-            by as f64 / 2.0 - WALL_MARGIN,
-            bz as f64 / 2.0 - WALL_MARGIN,
+            bx / 2.0 - WALL_MARGIN,
+            by / 2.0 - WALL_MARGIN,
+            bz / 2.0 - WALL_MARGIN,
         );
-        let box_extent = Vec3::new(bx as f64, by as f64, bz as f64);
 
         // Greedy cell selection: for each copy, pick the available grid cell whose
         // centroid is furthest from all already-placed atom positions.  This ensures
@@ -659,12 +658,13 @@ pub(crate) fn add_copies(
         for copy_i in 0..copies {
             // Score remaining grid cells by min-distance of centroid to placed atoms.
             let best_cell_idx = if placed_atoms.is_empty() {
-                // Place first molecule at the cell closest to the box centre (origin).
+                // Place first molecule at the cell closest to the box center.
                 grid.iter()
                     .enumerate()
                     .min_by(|(_, a), (_, b)| {
-                        a.magnitude_squared()
-                            .partial_cmp(&b.magnitude_squared())
+                        (**a - box_center)
+                            .magnitude_squared()
+                            .partial_cmp(&(**b - box_center).magnitude_squared())
                             .unwrap_or(std::cmp::Ordering::Equal)
                     })
                     .map(|(i, _)| i)
@@ -702,10 +702,10 @@ pub(crate) fn add_copies(
                     .collect();
 
                 // Wall check: all atoms must stay inside the box.
-                if !new_posits
-                    .iter()
-                    .all(|p| p.x.abs() <= hx && p.y.abs() <= hy && p.z.abs() <= hz)
-                {
+                if !new_posits.iter().all(|&p| {
+                    let p = p - box_center;
+                    p.x.abs() <= hx && p.y.abs() <= hy && p.z.abs() <= hz
+                }) {
                     continue;
                 }
 
@@ -744,7 +744,10 @@ pub(crate) fn add_copies(
             // Keep that fallback inside the fixed box, and do not create hard overlaps
             // that can make MD initialization or minimization pathological.
             if best_posits.is_empty() {
-                best_posits = orig_local.iter().map(|&local| local + centroid).collect();
+                best_posits = orig_local
+                    .iter()
+                    .map(|&local| local + centroid - box_center)
+                    .collect();
                 let Some(shift) = shift_posits_into_centered_box(&mut best_posits, hx, hy, hz)
                 else {
                     eprintln!(
@@ -752,6 +755,9 @@ pub(crate) fn add_copies(
                     );
                     continue;
                 };
+                for posit in &mut best_posits {
+                    *posit += box_center;
+                }
                 placement_centroid += shift;
                 best_min_sq = min_dist_sq_to_placed(
                     &best_posits,
@@ -871,6 +877,7 @@ pub fn build_dynamics(
         near_lig_thresh,
         pep_atom_set,
         None,
+        false,
     )
 }
 
@@ -885,14 +892,22 @@ fn build_dynamics_with_residues(
     near_lig_thresh: Option<f64>,
     pep_atom_set: &mut HashSet<(usize, usize)>,
     peptide_residues: Option<&HashMap<String, PeptideMdResidues>>,
+    preserve_input_poses: bool,
 ) -> Result<(MdState, Vec<MolDynamics>), ParamError> {
     println!("Setting up dynamics...");
 
-    // Extract explicit box side-lengths so add_copies can keep molecules inside the boundary.
-    // Only meaningful for Fixed boxes; Pad boxes are sized after molecule placement so we skip them.
-    let box_dims = match &cfg.sim_box {
-        SimBoxInit::Fixed((lo, hi)) => Some((hi.x - lo.x, hi.y - lo.y, hi.z - lo.z)),
-        SimBoxInit::Pad(_) => None,
+    let placement = if preserve_input_poses {
+        let fixed_box = match cfg.sim_box {
+            SimBoxInit::Fixed((lo, hi)) => Some((Vec3::from((lo + hi) / 2.), Vec3::from(hi - lo))),
+            SimBoxInit::Pad(_) => None,
+        };
+        MdPlacement::PreserveInput(fixed_box)
+    } else {
+        let box_dims = match cfg.sim_box {
+            SimBoxInit::Fixed((lo, hi)) => Some((hi.x - lo.x, hi.y - lo.y, hi.z - lo.z)),
+            SimBoxInit::Pad(_) => None,
+        };
+        MdPlacement::Pack(box_dims)
     };
 
     let (mols, pep_set) = setup_mols_dyn_with_residues(
@@ -900,7 +915,7 @@ fn build_dynamics_with_residues(
         mol_specific_params,
         static_peptide,
         near_lig_thresh,
-        box_dims,
+        placement,
         peptide_residues,
         param_set.family,
     )?;
@@ -1062,6 +1077,7 @@ pub fn launch_md(state: &mut State, run: bool, fast_init: bool) {
         near_lig_thresh,
         &mut md_pep_sel,
         Some(&peptide_residues),
+        true,
     ) {
         Ok((mut md, custom_solvent)) => {
             let num_water = md.water.len();
@@ -1347,7 +1363,7 @@ pub fn launch_md_energy_computation(state: &State) -> Result<Snapshot, ParamErro
         &state.mol_specific_params,
         state.ui.md.peptide_static,
         peptide_only_near_lig,
-        None,
+        MdPlacement::Pack(None),
         Some(&residues),
         selected_params.family,
     )?;
@@ -1414,10 +1430,15 @@ pub(crate) fn setup_mols_dyn(
         mol_specific_params,
         static_peptide,
         near_lig_thresh,
-        box_dims,
+        MdPlacement::Pack(box_dims),
         None,
         ForceFieldFamily::Amber,
     )
+}
+
+pub(crate) enum MdPlacement {
+    Pack(Option<(f32, f32, f32)>),
+    PreserveInput(Option<(Vec3, Vec3)>),
 }
 
 pub(crate) fn setup_mols_dyn_with_residues(
@@ -1425,7 +1446,7 @@ pub(crate) fn setup_mols_dyn_with_residues(
     mol_specific_params: &HashMap<String, ForceFieldParams>,
     static_peptide: bool,
     near_lig_thresh: Option<f64>,
-    box_dims: Option<(f32, f32, f32)>,
+    placement: MdPlacement,
     peptide_residues: Option<&HashMap<String, PeptideMdResidues>>,
     ff_family: ForceFieldFamily,
 ) -> Result<(Vec<MolDynamics>, HashSet<(usize, usize)>), ParamError> {
@@ -1434,7 +1455,8 @@ pub(crate) fn setup_mols_dyn_with_residues(
         validate_gfnff_positions(mols)?;
     }
 
-    let mut res = Vec::new();
+    let mut templates = Vec::new();
+    let mut copies_requested = Vec::new();
     let mut pep_atom_set = HashSet::new();
     let mut peptide_i = 0;
     for (ff_mol_type, mol, copies) in mols {
@@ -1455,7 +1477,7 @@ pub(crate) fn setup_mols_dyn_with_residues(
                 mols,
                 near_lig_thresh,
             );
-            if gfnff {
+            if gfnff || matches!(placement, MdPlacement::PreserveInput(_)) {
                 let positions = mol
                     .atom_posits
                     .iter()
@@ -1538,10 +1560,65 @@ pub(crate) fn setup_mols_dyn_with_residues(
             }
         }
 
-        add_copies(&mut res, &dynamics_mol, copies, box_dims);
+        templates.push(dynamics_mol);
+        copies_requested.push((copies, mol.ident.as_str()));
     }
 
-    Ok((res, pep_atom_set))
+    let placed = match placement {
+        MdPlacement::Pack(box_dims) => {
+            let fixed_box = box_dims
+                .map(|(x, y, z)| (Vec3::new_zero(), Vec3::new(x.into(), y.into(), z.into())));
+            let mut placed = Vec::new();
+            for (mol, (copies, _)) in templates.into_iter().zip(copies_requested) {
+                add_copies(&mut placed, &mol, copies, fixed_box);
+            }
+
+            placed
+        }
+        MdPlacement::PreserveInput(fixed_box) => {
+            place_additional_copies(templates, &copies_requested, fixed_box)?
+        }
+    };
+
+    Ok((placed, pep_atom_set))
+}
+
+fn place_additional_copies(
+    mut placed: Vec<MolDynamics>,
+    copies_requested: &[(usize, &str)],
+    fixed_box: Option<(Vec3, Vec3)>,
+) -> Result<Vec<MolDynamics>, ParamError> {
+    // Reserve every input pose before packing any extra copies.
+    let template_count = placed.len();
+    for (i, &(copies, name)) in copies_requested.iter().enumerate() {
+        if copies <= 1 {
+            continue;
+        }
+
+        let mol = placed[i].clone();
+        let before = placed.len();
+        add_copies(&mut placed, &mol, copies - 1, fixed_box);
+        if placed.len() - before != copies - 1 {
+            return Err(ParamError::new(&format!(
+                "Could only place {} of {copies} copies of {name}.",
+                placed.len() - before + 1,
+            )));
+        }
+    }
+
+    if placed.len() == template_count {
+        return Ok(placed);
+    }
+
+    // Keep each input and its copies together for the viewer's atom ranges.
+    let mut extras = placed.split_off(template_count).into_iter();
+    let mut ordered = Vec::with_capacity(template_count + extras.len());
+    for (mol, &(copies, _)) in placed.into_iter().zip(copies_requested) {
+        ordered.push(mol);
+        ordered.extend(extras.by_ref().take(copies - 1));
+    }
+
+    Ok(ordered)
 }
 
 fn validate_gfnff_positions(

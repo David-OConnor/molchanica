@@ -117,7 +117,7 @@ fn prepare_input(state: &State) -> io::Result<PreparedInput> {
         &state.mol_specific_params,
         false,
         near_lig,
-        box_dims,
+        md::MdPlacement::Pack(box_dims),
         Some(&md::peptide_residue_map(state)),
         ForceFieldFamily::Gfnn,
     )
