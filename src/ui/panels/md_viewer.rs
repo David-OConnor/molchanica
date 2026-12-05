@@ -6,7 +6,10 @@ use na_seq::Element;
 
 use crate::{
     button,
-    cam::{VIEW_DIR_FRONT, move_cam_to_mol_front, reset_camera},
+    cam::{
+        MolCameraTarget, VIEW_DIR_FRONT, move_cam_to_mol_front, move_cam_to_target_front,
+        reset_camera,
+    },
     label,
     md::{trajectory::set_viewed, viewer, viewer::ViewerMolecule},
     state::State,
@@ -1006,42 +1009,38 @@ pub(in crate::ui) fn viewer_mol_set(
                 }
             });
 
-            let max_count = 5;
-            for group in sorted_groups_display.iter().take(max_count) {
-
-            ui.horizontal(|ui| {if button!(
-                ui,
-                "Set",
-                COLOR_ACTION,
-                "Load this set of molecules into the MD trajectory atoms. This affects \
+            ui.horizontal(|ui| {
+                if button!(
+                    ui,
+                    "Set",
+                    COLOR_ACTION,
+                    "Load this set of molecules into the MD trajectory atoms. This affects \
             how the atoms in the trajectory are visually mapped to molecules with covalent bonds, the correct element etc."
-            ).clicked() {
-                        state.volatile.md_local.viewer.mol_set_active = if active {
-                            None }
-                        else {
-                            Some(i)
-                        };
+                ).clicked() {
+                    state.volatile.md_local.viewer.mol_set_active = if active { None } else { Some(i) };
 
-                        set_clicked = true;
-                        handle_success(&mut state.ui, format!("Set {} as the active mol set", set_name));
-                    }
+                    set_clicked = true;
+                    handle_success(&mut state.ui, format!("Set {} as the active mol set", set_name));
+                }
 
-                    if button!(ui, "Save", COLOR_ACTION, "Save this mol set as a GRO file.").clicked() {
-                        let name = format!("{}.gro", set_name.replace(' ', "_"));
-                        state.volatile.dialogs.save_gro.config_mut().default_file_name = name;
-                        state.volatile.dialogs.save_gro_mol_set_i = Some(i);
-                        state.volatile.dialogs.save_gro.save_file();
-                    }
+                if button!(ui, "Save", COLOR_ACTION, "Save this mol set as a GRO file.").clicked() {
+                    let name = format!("{}.gro", set_name.replace(' ', "_"));
+                    state.volatile.dialogs.save_gro.config_mut().default_file_name = name;
+                    state.volatile.dialogs.save_gro_mol_set_i = Some(i);
+                    state.volatile.dialogs.save_gro.save_file();
+                }
 
-                    if ui
-                        .button(RichText::new("❌").color(COLOR_REMOVE))
-                        .on_hover_text("Close this molecule set.")
-                        .clicked()
-                    {
-                        close = Some(i);
-                    }
+                if ui
+                    .button(RichText::new("❌").color(COLOR_REMOVE))
+                    .on_hover_text("Close this molecule set.")
+                    .clicked()
+                {
+                    close = Some(i);
+                }
             });
 
+            let max_count = 5;
+            for group in sorted_groups_display.iter().take(max_count) {
                 ui.horizontal(|ui| {
                     let text = if group.mol_count > 1 {
                         format!(
@@ -1062,24 +1061,38 @@ pub(in crate::ui) fn viewer_mol_set(
                         )
                     };
 
-                    let mut visible = state.volatile.md_local.viewer.mol_sets[i].groups
-                        [group.group_i]
-                        .visible;
+                    let set = &mut state.volatile.md_local.viewer.mol_sets[i];
+                    let mol_group = &mut set.groups[group.group_i];
 
                     label!(
                         ui,
                         text,
-                        if visible {
+                        if mol_group.visible {
                             Color32::WHITE
                         } else {
                             Color32::GRAY
                         }
                     );
 
-                    if ui.checkbox(&mut visible, "vis").changed() {
-                        state.volatile.md_local.viewer.mol_sets[i].groups[group.group_i].visible =
-                            visible;
+                    let cam_clicked = ui
+                        .button("Cam")
+                        .on_hover_text("Frame this molecule group.")
+                        .clicked();
+                    if ui.checkbox(&mut mol_group.visible, "Vis").changed() {
                         redraw_active_set = active;
+                    }
+
+                    if cam_clicked {
+                        let positions = set
+                            .mols
+                            .iter()
+                            .filter(|mol| mol.mol.ident == mol_group.ident)
+                            .flat_map(|mol| mol.mol.atom_posits.iter().copied().map(Into::into));
+                        let target = MolCameraTarget::from_atom_positions(positions, &scene.camera);
+
+                        if let Some(target) = target {
+                            move_cam_to_target_front(state, scene, target, updates);
+                        }
                     }
                 });
             }
