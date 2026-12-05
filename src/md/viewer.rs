@@ -100,6 +100,17 @@ impl ViewerMolSet {
         result
     }
 
+    pub(super) fn for_gro(path: &Path, mols: Vec<ViewerMolecule>) -> Self {
+        Self::new(
+            Some(path.to_owned()),
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            mols,
+        )
+    }
+
     /// Tuple value: (type, Molecule, count)
     pub fn from_mols(name: String, mols: &[(MolType, MoleculeCommon, usize)]) -> Self {
         let mols_for_set = {
@@ -374,11 +385,14 @@ impl SnapshotViewer {
         Ok(())
     }
 
-    /// Opens a GROMACS gro file. We currently are adding it only for the purposes of MD playback.
-    /// This replaces all molecules in the viewer.
-    /// todo: Support more generally as a molecule format A/R, and possibly move this if so.
+    /// Open a GRO structure for MD playback, using run metadata when available.
     pub fn load_gro(&mut self, path: &Path) -> io::Result<()> {
-        self.load_gro_with_solute(path, &[])
+        let gro = Gro::load(path)?;
+        let set = super::runs::restore_gro_mol_set(path, &gro)
+            .unwrap_or_else(|| Self::infer_gro_mol_set(path, &gro, &[]));
+        self.add_gro_mol_set(set);
+
+        Ok(())
     }
 
     /// Like `load_gro`, but takes elements, bonds, and atom metadata for the leading GRO molecules
@@ -390,15 +404,17 @@ impl SnapshotViewer {
         path: &Path,
         solute: &[(FfMolType, MoleculeCommon)],
     ) -> io::Result<()> {
-        self.load_gro_data(path, Gro::load(path)?, solute)
+        let gro = Gro::load(path)?;
+        self.add_gro_mol_set(Self::infer_gro_mol_set(path, &gro, solute));
+
+        Ok(())
     }
 
-    pub(super) fn load_gro_data(
-        &mut self,
+    pub(super) fn infer_gro_mol_set(
         path: &Path,
-        gro: Gro,
+        gro: &Gro,
         solute: &[(FfMolType, MoleculeCommon)],
-    ) -> io::Result<()> {
+    ) -> ViewerMolSet {
         let groups = gro
             .atoms
             .chunk_by(|a, b| a.mol_id == b.mol_id && a.mol_name == b.mol_name);
@@ -494,20 +510,14 @@ impl SnapshotViewer {
             snap_atom_i += count;
         }
 
-        self.mol_sets.push(ViewerMolSet::new(
-            Some(path.to_owned()),
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_owned(),
-            mols,
-        ));
+        ViewerMolSet::for_gro(path, mols)
+    }
 
+    fn add_gro_mol_set(&mut self, set: ViewerMolSet) {
+        self.mol_sets.push(set);
         if self.mol_sets.len() == 1 {
-            self.mol_set_active = Some(0)
+            self.mol_set_active = Some(0);
         }
-
-        Ok(())
     }
 
     // todo: Removed for now. You will likely need to add something like this back.
