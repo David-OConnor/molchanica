@@ -86,7 +86,9 @@ fn entry(stamp: u64, tool: Tool, directory: PathBuf) -> Option<RecentRun> {
     let envelope: Value = serde_json::from_slice(&bytes).ok()?;
 
     // A failed run's envelope has an error instead.
-    let details = envelope.get("result").filter(|details| details.is_object())?;
+    let details = envelope
+        .get("result")
+        .filter(|details| details.is_object())?;
 
     // Psi4 and PySCF record their parameters only in the form submitted.
     let form: Value = fs::read(directory.join("submitted-form.json"))

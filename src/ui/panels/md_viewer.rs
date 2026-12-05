@@ -536,6 +536,8 @@ pub(in crate::ui) fn playback(
             state.volatile.md_local.draw_md_mols = true;
             viewer::draw_mols(state, scene, updates);
         }
+
+        crate::quantum_chem::trajectory::controls(state, ui);
     }
 }
 

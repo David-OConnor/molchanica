@@ -108,6 +108,7 @@ pub(in crate::ui) fn load_popups(
     redraw: &mut RedrawFlags,
     updates: &mut EngineUpdates,
 ) {
+    state.volatile.md_local.quantum_workflow.show_results(ui);
     external_tools::process_finished_jobs(state);
     move_to::show(state, scene, ui, redraw, updates);
 

@@ -724,10 +724,10 @@ fn load_topology_mol_set(path: &Path, gro: &Gro, top_path: Option<&Path>) -> Opt
                 .collect::<Option<Vec<_>>>()?;
             let mol =
                 MoleculeCommon::new(name.clone(), atoms, bonds.clone(), Default::default(), None);
-            let mol_type = if !template.settles.is_empty() || viewer::is_water(&mol) {
+            let mol_type = if !template.settles.is_empty() {
                 MolType::Water
             } else {
-                MolType::Ligand
+                viewer::gro_molecule_type(&gro.atoms[start..end], &mol)
             };
             mols.push(ViewerMolecule {
                 mol_type,
