@@ -1,7 +1,7 @@
 //! Session cache and background loading for the Rhea viewer, and M-CSA lookups.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
 };
@@ -10,10 +10,12 @@ use bio_apis::{
     mcsa, pdbe,
     rhea::{self, Reaction},
 };
-use mol_defs::molecules::{MolGenericRef, MolIdent, MolIdentType};
+use mol_defs::molecules::{MolGenericRef, MolIdent, MolIdentType, peptide::MoleculePeptide};
+use na_seq::AminoAcid;
 
 use crate::{
     file_io::download_mols::{DownloadedSmallMol, load_sdf_chebi},
+    selection::aa_res_matches,
     state::State,
     threads::start_all_idents_lookup,
 };
@@ -84,20 +86,18 @@ pub struct McsaHit {
     pub url: String,
     pub ecs: Vec<String>,
     pub matched: McsaMatch,
+    /// Sorted by chain and residue number.
+    pub residues: Vec<mcsa::CatalyticResidue>,
 }
 
 pub enum McsaEntry {
     Loading(Receiver<Result<Vec<McsaHit>, String>>),
-    Ready(Vec<McsaHit>),
+    /// Hits are sorted strongest match first; `selected` starts at the first.
+    Ready {
+        hits: Vec<McsaHit>,
+        selected: usize,
+    },
     Failed(String),
-}
-
-/// The hit to open directly: the only one in the strongest tier that matched.
-pub fn mcsa_single_best(hits: &[McsaHit]) -> Option<&McsaHit> {
-    let best = hits.first()?;
-    let tier_count = hits.iter().filter(|h| h.matched == best.matched).count();
-
-    (tier_count == 1).then_some(best)
 }
 
 pub struct Results {
@@ -142,8 +142,11 @@ pub struct ReactionsState {
     pub message: Option<String>,
     /// Keyed by the resolved query, i.e. UniProt accessions rather than a PDB ID.
     pub mcsa: HashMap<Query, McsaEntry>,
-    /// Open the single best M-CSA match in the browser when this lookup finishes.
-    mcsa_open_when_ready: Option<Query>,
+    /// Chain IDs unchecked beside the M-CSA catalytic residues. Marking the active site from
+    /// those skips residues in these chains.
+    pub mcsa_chains_excluded: HashSet<String>,
+    /// The protein this was opened for, if any. M-CSA catalytic residues map to its residues.
+    pub peptide_ident: Option<String>,
     pending_ligand: Option<PendingLigand>,
 }
 
@@ -204,28 +207,24 @@ impl ReactionsState {
         self.pubchem_cid = None;
         self.page = 0;
         self.pending_ligand = None;
+        self.peptide_ident = None;
         self.download_message = None;
         self.download_error = None;
         self.select(Query::Chebi(id));
     }
 
-    /// Search M-CSA for the Rhea results cached under `rhea_query`, then open the single best match
-    /// in the browser. Repeats the search if it failed.
+    /// Search M-CSA for the Rhea results cached under `rhea_query`. Repeats the search if it failed.
     pub fn search_mcsa(&mut self, rhea_query: &Query) {
         let Some(Entry::Ready(results)) = self.cache.get(rhea_query) else {
             return;
         };
         let query = results.query.clone();
 
-        match self.mcsa.get(&query) {
-            Some(McsaEntry::Ready(hits)) => {
-                if let Some(hit) = mcsa_single_best(hits) {
-                    open_url(&hit.url);
-                }
-                return;
-            }
-            Some(McsaEntry::Loading(_)) => return,
-            Some(McsaEntry::Failed(_)) | None => (),
+        if matches!(
+            self.mcsa.get(&query),
+            Some(McsaEntry::Ready { .. } | McsaEntry::Loading(_))
+        ) {
+            return;
         }
 
         let mut xref_ids: Vec<u32> = results
@@ -253,28 +252,19 @@ impl ReactionsState {
             let _ = tx.send(load_mcsa(&requested, &xref_ids, &ecs));
         });
 
-        self.mcsa.insert(query.clone(), McsaEntry::Loading(rx));
-        self.mcsa_open_when_ready = Some(query);
+        self.mcsa.insert(query, McsaEntry::Loading(rx));
     }
 
     pub fn poll(&mut self) -> bool {
         let mut pending = !self.downloads.is_empty();
 
-        for (query, entry) in &mut self.mcsa {
+        for entry in self.mcsa.values_mut() {
             let McsaEntry::Loading(rx) = entry else {
                 continue;
             };
 
             match rx.try_recv() {
-                Ok(Ok(hits)) => {
-                    if self.mcsa_open_when_ready.as_ref() == Some(query) {
-                        self.mcsa_open_when_ready = None;
-                        if let Some(hit) = mcsa_single_best(&hits) {
-                            open_url(&hit.url);
-                        }
-                    }
-                    *entry = McsaEntry::Ready(hits);
-                }
+                Ok(Ok(hits)) => *entry = McsaEntry::Ready { hits, selected: 0 },
                 Ok(Err(error)) => *entry = McsaEntry::Failed(error),
                 Err(TryRecvError::Disconnected) => {
                     *entry = McsaEntry::Failed(
@@ -363,6 +353,7 @@ fn load_mcsa(query: &Query, xref_ids: &[u32], ecs: &[String]) -> Result<Vec<Mcsa
                 name: entry.enzyme_name,
                 ecs: entry.all_ecs,
                 matched,
+                residues: entry.residues,
             });
         }
     }
@@ -394,10 +385,98 @@ fn load_mcsa(query: &Query, xref_ids: &[u32], ecs: &[String]) -> Result<Vec<Mcsa
 
     hits.sort_by_key(|h| (h.matched, h.id));
 
+    // Residues embedded in entries lack annotations; keep them only if this request fails.
+    let ids: Vec<u32> = hits.iter().map(|h| h.id).collect();
+    match mcsa::residues_from_entries(&ids) {
+        Ok(residues) => {
+            let mut by_entry: HashMap<u32, Vec<mcsa::CatalyticResidue>> = HashMap::new();
+            for residue in residues {
+                by_entry.entry(residue.mcsa_id).or_default().push(residue);
+            }
+            for hit in &mut hits {
+                if let Some(residues) = by_entry.remove(&hit.id) {
+                    hit.residues = residues;
+                }
+            }
+        }
+        Err(e) => eprintln!("Unable to load M-CSA residue annotations: {e:?}"),
+    }
+
+    for hit in &mut hits {
+        hit.residues.sort_by_cached_key(|r| {
+            let chain = r.reference_chain();
+            (
+                chain.map(|c| c.chain_name.clone()),
+                chain.and_then(|c| c.auth_resid.or(c.resid)),
+                r.function_location_abv.clone(),
+            )
+        });
+    }
+
     Ok(hits)
 }
 
-fn open_url(url: &str) {
+/// Indices of `mol`'s residues at an M-CSA catalytic residue. With SIFTS loaded, its UniProt
+/// position in each chain mapped to that accession. Otherwise, residues of the same amino acid,
+/// numbered as in UniProt, for the sequence from one of `accessions`.
+pub fn mcsa_residue_matches(
+    mol: &MoleculePeptide,
+    residue: &mcsa::CatalyticResidue,
+    accessions: &[String],
+) -> Vec<usize> {
+    let mut result = Vec::new();
+
+    if let Some(sifts) = mol.sifts_mapping.as_ref().filter(|s| !s.is_empty()) {
+        for seq in &residue.residue_sequences {
+            let Some(unp_resid) = seq.resid.and_then(|r| u32::try_from(r).ok()) else {
+                continue;
+            };
+
+            let segments = sifts
+                .iter()
+                .filter(|m| m.accession == seq.uniprot_id)
+                .flat_map(|m| &m.mappings)
+                .filter(|seg| (seg.unp_start..=seg.unp_end).contains(&unp_resid));
+
+            for seg in segments {
+                // SIFTS' residue number is the mmCIF label_seq_id, as our residue serial numbers are.
+                let sn = seg.start.residue_number as i64 + (unp_resid - seg.unp_start) as i64;
+                let Ok(sn) = u32::try_from(sn) else {
+                    continue;
+                };
+
+                for chain in mol.chains.iter().filter(|c| c.id == seg.struct_asym_id) {
+                    result.extend(
+                        chain.residues.iter().copied().filter(|&i| {
+                            mol.residues.get(i).is_some_and(|r| r.serial_number == sn)
+                        }),
+                    );
+                }
+            }
+        }
+    } else if let Some(seq) = residue
+        .residue_sequences
+        .iter()
+        .find(|s| accessions.contains(&s.uniprot_id))
+        && let Some(unp_resid) = seq.resid.and_then(|r| u32::try_from(r).ok())
+        && let Ok(aa) = seq.code.parse::<AminoAcid>()
+    {
+        result.extend(
+            mol.residues
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| aa_res_matches(r, aa, unp_resid))
+                .map(|(i, _)| i),
+        );
+    }
+
+    result.sort_unstable();
+    result.dedup();
+
+    result
+}
+
+pub fn open_url(url: &str) {
     if let Err(e) = webbrowser::open(url) {
         eprintln!("Unable to open {url} in the browser: {e}");
     }
@@ -446,9 +525,16 @@ pub fn open_for_active(state: &mut State) {
         _ => return,
     };
 
+    let peptide_ident = match mol {
+        MolGenericRef::Peptide(mol) => Some(mol.common.ident.clone()),
+        _ => None,
+    };
+
     let reactions = &mut state.ui.reactions;
     reactions.title = title;
     reactions.pubchem_cid = pubchem_cid;
+    reactions.peptide_ident = peptide_ident;
+    reactions.mcsa_chains_excluded.clear();
     reactions.page = 0;
     reactions.message = None;
     reactions.selected = None;

@@ -40,6 +40,16 @@ mol_defs = { version = "0.1.1", features = ["render"] }
 #adme = { path = "../adme", optional = true }
 #synthesis = { path = "../synthesis", optional = true }
 
+# Native Hartree–Fock and MP2, for the quantum chemistry window. Pre-release, so pinned.
+rustiq-chem-core = "=0.1.0-beta.2"
+# For RustiQ: its runfiles are TOML, its MP2 memory limit a byte size, and its basis sets are
+# downloaded from the Basis Set Exchange. All three are already in the dependency tree.
+toml = "1.1"
+bytesize = "2.7"
+ureq = "3.5"
+# Native HF, DFT, MP2, and coupled cluster, for the quantum chemistry window.
+hartree = "0.2.3"
+
 # Shared updater for the About popup, without the optional `gui` feature.
 software_manager = "0.1.2"
 

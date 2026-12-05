@@ -139,6 +139,13 @@ pub(in crate::ui) fn load_popups(
             .request_repaint_after(std::time::Duration::from_millis(100));
     }
     if state.ui.popup.reactions {
+        let peptide = state
+            .ui
+            .reactions
+            .peptide_ident
+            .as_ref()
+            .and_then(|ident| state.peptides.iter_mut().find(|p| &p.common.ident == ident));
+
         let open = show_popup(
             popup("Enzymatic reactions")
                 .default_width(920.0)
@@ -146,7 +153,15 @@ pub(in crate::ui) fn load_popups(
                 .default_height(800.0)
                 .max_height(1_600.0),
             ui.ctx(),
-            |ui| reactions::reactions_window(&mut state.ui.reactions, &mut state.to_save, ui),
+            |ui| {
+                reactions::reactions_window(
+                    &mut state.ui.reactions,
+                    &mut state.to_save,
+                    peptide,
+                    redraw,
+                    ui,
+                )
+            },
         );
         state.ui.popup.reactions &= open;
     }

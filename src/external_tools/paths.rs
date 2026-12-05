@@ -291,6 +291,7 @@ pub fn find_executable(tool: Tool) -> io::Result<PathBuf> {
                 .filter(|path| path.is_file())
         }
         ToolKind::Executable => find_native_executable(spec),
+        ToolKind::Library => None,
     };
 
     let found = found.or_else(|| {

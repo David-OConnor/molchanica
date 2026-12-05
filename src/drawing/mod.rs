@@ -13,7 +13,7 @@ use lin_alg::{
     map_linear,
 };
 use mol_defs::molecules::{
-    Atom, AtomRole, Bond, Chain, HydrogenBondTwoMols, MolGenericRef, MolType,
+    Atom, AtomRole, Bond, Chain, HydrogenBondTwoMols, MolGenericRef, MolType, Residue,
     peptide::MoleculePeptide, pocket::Pocket, small::MoleculeSmall,
 };
 use na_seq::Element;
@@ -592,6 +592,86 @@ impl Display for MoleculeView {
 
         write!(f, "{val}")
     }
+}
+
+/// How active-site residues are drawn. See `Residue::active_site`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ActiveSiteView {
+    SameAsPeptide,
+    Sticks,
+    SpaceFill,
+    #[default]
+    BallAndStick,
+}
+
+impl ActiveSiteView {
+    pub const OPTIONS: [Self; 4] = [
+        Self::SameAsPeptide,
+        Self::Sticks,
+        Self::SpaceFill,
+        Self::BallAndStick,
+    ];
+
+    /// None if drawn as the rest of the peptide is.
+    pub fn view(self) -> Option<MoleculeView> {
+        match self {
+            Self::SameAsPeptide => None,
+            Self::Sticks => Some(MoleculeView::Sticks),
+            Self::SpaceFill => Some(MoleculeView::SpaceFill),
+            Self::BallAndStick => Some(MoleculeView::BallAndStick),
+        }
+    }
+}
+
+impl Display for ActiveSiteView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.view() {
+            Some(view) => write!(f, "{view}"),
+            None => write!(f, "Same as Peptide"),
+        }
+    }
+}
+
+/// The view a peptide atom is drawn with if it's in an active-site residue, and those have their
+/// own view. This overrides the peptide view, and the Peptide, Hetero and Sidechains toggles.
+pub fn active_site_view(
+    view: ActiveSiteView,
+    residues: &[Residue],
+    atom: &Atom,
+) -> Option<MoleculeView> {
+    let res = residues.get(atom.residue?)?;
+    if !res.active_site {
+        return None;
+    }
+
+    view.view()
+}
+
+/// As `active_site_view`, for a bond: both its atoms must be in active-site residues.
+pub fn active_site_view_bond(
+    view: ActiveSiteView,
+    residues: &[Residue],
+    atom_0: &Atom,
+    atom_1: &Atom,
+) -> Option<MoleculeView> {
+    active_site_view(view, residues, atom_0).and(active_site_view(view, residues, atom_1))
+}
+
+/// If a visible peptide has an active-site residue that's in a visible chain, and not hidden.
+pub fn has_visible_active_site(state: &State) -> bool {
+    state.peptides.iter().any(|mol| {
+        mol.common.visible()
+            && mol.residues.iter().enumerate().any(|(i, res)| {
+                let chain_visible = res
+                    .atoms
+                    .first()
+                    .and_then(|&a| mol.common.atoms.get(a)?.chain)
+                    .and_then(|c| mol.chains.get(c))
+                    .is_none_or(|c| c.visible);
+
+                res.active_site && chain_visible && !mol.hidden_residues.contains(&i)
+            })
+    })
 }
 
 /// A linear color map using the viridis scheme. Uses a LUT.

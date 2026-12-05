@@ -5,8 +5,9 @@
 //!
 //! 1. Write inputs into a [`ToolWorkspace`] (or, for `bio_tools` adapter runs, a durable results
 //!    directory).
-//! 2. Build a [`Command`] and hand it to [`run_tool`], which streams the tool's output to the
-//!    terminal, honours an optional [`RunControl`], and folds the output into the error on failure.
+//! 2. Build a [`Command`] and hand it to [`run_tool`], which streams the head of the tool's output
+//!    to the terminal, honours an optional [`RunControl`], and folds the output into the error on
+//!    failure.
 //! 3. Read results back out of files the tool wrote. Nothing parses the tool's stdout.
 
 use std::{
@@ -177,12 +178,16 @@ const MAX_CAPTURED_BYTES: usize = 64 * 1024;
 /// Output included in an error message, per stream.
 const MAX_REPORTED_BYTES: usize = 16 * 1024;
 
+/// Output forwarded to Molchanica's terminal, per stream. Beyond this it is dropped, so a verbose
+/// tool can't flood the terminal, or stall the run on a slow console.
+const MAX_FORWARDED_BYTES: usize = 256 * 1024;
+
 /// Run a tool to completion.
 ///
-/// Both output streams are forwarded to Molchanica's own as the tool produces them, under a banner
-/// naming the workflow and the command, so a GUI-launched run is diagnosable from the terminal.
-/// Both pipes are read concurrently, which avoids the deadlock of waiting on one full pipe. On
-/// failure, the head of each stream is folded into the error.
+/// The head of each output stream is forwarded to Molchanica's own as the tool produces it, under
+/// a banner naming the workflow and the command, so a GUI-launched run is diagnosable from the
+/// terminal. Both pipes are read concurrently, which avoids the deadlock of waiting on one full
+/// pipe. On failure, the head of each stream is folded into the error.
 ///
 /// `control`, where given, kills the process tree as soon as cancellation is requested.
 pub fn run_tool(
@@ -194,8 +199,8 @@ pub fn run_tool(
     run_tool_logged(command, tool, workflow, control, None)
 }
 
-/// [`run_tool`], also writing the tool's whole stdout to `stdout_log`. For tools that report
-/// results on stdout, e.g. ORCA.
+/// [`run_tool`], writing the tool's whole stdout to `stdout_log` instead of the terminal. For tools
+/// that report results on stdout, e.g. ORCA.
 pub fn run_tool_logged(
     command: &mut Command,
     tool: Tool,
@@ -229,7 +234,7 @@ pub(crate) fn run_tool_with_io(
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let _banner = RunBanner::new(workflow, name, command);
+    let _banner = RunBanner::new(workflow, name, command, stdout_log);
 
     let mut child = command.spawn().map_err(|error| {
         io::Error::new(error.kind(), format!("unable to start {name}: {error}"))
@@ -313,25 +318,45 @@ struct Chunk {
 struct Captured {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    /// Bytes received: stdout, stderr.
+    received: [usize; 2],
     log: Option<fs::File>,
 }
 
 impl Captured {
-    /// Forward a chunk to Molchanica's corresponding stream, and keep it if there is room.
+    /// Keep a chunk if there is room, and forward it to Molchanica's corresponding stream until
+    /// [`MAX_FORWARDED_BYTES`]. Stdout going to the log is not forwarded.
     fn forward(&mut self, chunk: &Chunk) {
-        if let (Stream::Stdout, Some(log)) = (chunk.stream, &mut self.log) {
-            let _ = log.write_all(&chunk.bytes);
-        }
-
-        let (output, captured): (&mut dyn Write, &mut Vec<u8>) = match chunk.stream {
-            Stream::Stdout => (&mut io::stdout(), &mut self.stdout),
-            Stream::Stderr => (&mut io::stderr(), &mut self.stderr),
+        let len = chunk.bytes.len();
+        let logged = match (chunk.stream, &mut self.log) {
+            (Stream::Stdout, Some(log)) => {
+                let _ = log.write_all(&chunk.bytes);
+                true
+            }
+            _ => false,
         };
-        let _ = output.write_all(&chunk.bytes);
-        let _ = output.flush();
+
+        let (output, captured, received): (&mut dyn Write, &mut Vec<u8>, &mut usize) =
+            match chunk.stream {
+                Stream::Stdout => (&mut io::stdout(), &mut self.stdout, &mut self.received[0]),
+                Stream::Stderr => (&mut io::stderr(), &mut self.stderr, &mut self.received[1]),
+            };
 
         let remaining = MAX_CAPTURED_BYTES.saturating_sub(captured.len());
-        captured.extend_from_slice(&chunk.bytes[..chunk.bytes.len().min(remaining)]);
+        captured.extend_from_slice(&chunk.bytes[..len.min(remaining)]);
+
+        let before = *received;
+        *received += len;
+        if logged || before > MAX_FORWARDED_BYTES {
+            return;
+        }
+
+        let shown = len.min(MAX_FORWARDED_BYTES - before);
+        let _ = output.write_all(&chunk.bytes[..shown]);
+        if shown < len {
+            let _ = output.write_all(b"\n[Further output not shown]\n");
+        }
+        let _ = output.flush();
     }
 }
 
@@ -436,7 +461,7 @@ fn truncate_output(output: &str) -> &str {
 struct RunBanner;
 
 impl RunBanner {
-    fn new(workflow: &str, tool_name: &str, command: &Command) -> Self {
+    fn new(workflow: &str, tool_name: &str, command: &Command, stdout_log: Option<&Path>) -> Self {
         let mut output = io::stdout().lock();
         let _ = writeln!(
             output,
@@ -445,6 +470,9 @@ impl RunBanner {
         );
         if let Some(directory) = command.get_current_dir() {
             let _ = writeln!(output, "Working directory: {}", directory.display());
+        }
+        if let Some(log) = stdout_log {
+            let _ = writeln!(output, "Output: {}", log.display());
         }
         let _ = output.flush();
         Self

@@ -30,7 +30,9 @@ use super::{
     flex_lists::{self, PageLists},
     quantum_chem::{
         self, GeometryFrom, PythonPreview, QcRequest,
+        hartree::HartreeForm,
         orca::{GeometrySources, OrcaForm},
+        rustiq::RustiqForm,
         xtb::XtbForm,
     },
 };
@@ -185,7 +187,14 @@ impl ToolWindowKind {
             ],
             Self::SequenceDesign => &[Tool::ProteinMpnn, Tool::LigandMpnn],
             Self::BackboneDesign => &[Tool::RfDiffusion3],
-            Self::QuantumChemistry => &[Tool::Psi4, Tool::PyScf, Tool::Orca, Tool::Xtb],
+            Self::QuantumChemistry => &[
+                Tool::Psi4,
+                Tool::PyScf,
+                Tool::Orca,
+                Tool::Xtb,
+                Tool::RustIq,
+                Tool::Hartree,
+            ],
         }
     }
 }
@@ -377,12 +386,14 @@ impl Form {
 
     fn apply_preset(&mut self, tool: Tool, index: usize) {
         let working = self.mode.clone();
+        let threads = self.values.get("threads").cloned();
         self.projection_error = None;
         self.opened_protein = None;
         self.molecule = None;
         self.geometry_target = None;
         self.values = self.contract.defaults();
         self.values.extend(self.presets[index].form_values());
+        self.keep_threads(tool, threads);
         self.authoritative_mode = self
             .values
             .get("input_mode")
@@ -400,6 +411,15 @@ impl Form {
         } else {
             self.mode = working;
             self.project_mode();
+        }
+    }
+
+    /// Psi4's and PySCF's CPU threads are a saved preference, which examples and resets keep.
+    fn keep_threads(&mut self, tool: Tool, threads: Option<String>) {
+        if matches!(tool, Tool::Psi4 | Tool::PyScf)
+            && let Some(threads) = threads
+        {
+            self.values.insert("threads".into(), threads);
         }
     }
 
@@ -972,6 +992,7 @@ enum FileAction {
     Input(Tool, String),
     OrcaInput,
     OrcaHessian,
+    RustiqInput,
     Export(PathBuf),
     LoadRun(Tool),
 }
@@ -1019,7 +1040,8 @@ pub(crate) struct ToolWindow {
     started: Option<(Instant, JobAction)>,
     error: Option<String>,
     message: Option<String>,
-    results: Vec<(Tool, AdapterResult)>,
+    /// Each run's tool, result, and wall-clock time; `None` for saved runs loaded from disk.
+    results: Vec<(Tool, AdapterResult, Option<Duration>)>,
     /// The molecules the running job is for, for naming its results.
     job_name: Option<String>,
     /// Runs' output files, and the molecules the runs were for.
@@ -1044,12 +1066,17 @@ pub(crate) struct ToolWindow {
     pub(super) orca: OrcaForm,
     /// The xTB backend's form, for the quantum chemistry window.
     pub(super) xtb: XtbForm,
+    pub(super) rustiq: RustiqForm,
+    pub(super) hartree: HartreeForm,
     /// For the quantum chemistry window, which sets it each frame.
     pub(super) sources: GeometrySources,
     /// Work for the quantum chemistry window, which has the rest of the program's state.
     request: Option<QcRequest>,
     /// The generated quantum chemistry input, shown above it.
     python_preview: PythonPreview,
+    /// Each quantum chemistry backend's CPU threads, as the window first opened. Empty until then.
+    /// See [`Self::load_threads`].
+    threads: HashMap<Tool, u32>,
 }
 
 impl ToolWindow {
@@ -1089,10 +1116,75 @@ impl ToolWindow {
             footer_height: 0.,
             orca: OrcaForm::default(),
             xtb: XtbForm::default(),
+            rustiq: RustiqForm::default(),
+            hartree: HartreeForm::default(),
             sources: GeometrySources::default(),
             request: None,
             python_preview: PythonPreview::default(),
+            threads: HashMap::new(),
         }
+    }
+
+    /// Set each backend's CPU threads from `saved`, the first time the quantum chemistry window
+    /// opens. A backend without any gets a default, added to `saved`; only then are the cores
+    /// counted. Psi4's and PySCF's are set as their forms are made. Returns whether any were added.
+    pub(super) fn load_threads(&mut self, saved: &mut HashMap<Tool, u32>) -> bool {
+        fn default(tool: Tool) -> u32 {
+            match tool {
+                // ORCA runs in parallel only through MPI.
+                Tool::Orca if !crate::quantum_chem::orca::parallel_ready() => 1,
+                // Small molecules run fastest on few threads.
+                Tool::Xtb => crate::quantum_chem::default_threads().min(8),
+                _ => crate::quantum_chem::default_threads(),
+            }
+        }
+
+        if !self.threads.is_empty() {
+            return false;
+        }
+
+        let mut added = false;
+        for &tool in ToolWindowKind::QuantumChemistry.tools() {
+            let threads = *saved.entry(tool).or_insert_with(|| {
+                added = true;
+                default(tool)
+            });
+            self.threads.insert(tool, threads);
+        }
+
+        self.orca.params.nprocs = self.threads[&Tool::Orca];
+        self.xtb.params.threads = self.threads[&Tool::Xtb];
+        self.rustiq.params.threads = self.threads[&Tool::RustIq];
+        self.hartree.params.threads = self.threads[&Tool::Hartree];
+
+        added
+    }
+
+    /// Put each backend's CPU threads, as its form has them, in `saved`. Returns whether any
+    /// changed.
+    pub(super) fn save_threads(&self, saved: &mut HashMap<Tool, u32>) -> bool {
+        let mut current = vec![
+            (Tool::Orca, self.orca.params.nprocs),
+            (Tool::Xtb, self.xtb.params.threads),
+            (Tool::RustIq, self.rustiq.params.threads),
+            (Tool::Hartree, self.hartree.params.threads),
+        ];
+        for tool in [Tool::Psi4, Tool::PyScf] {
+            let threads = self
+                .forms
+                .get(&tool)
+                .and_then(|form| form.values.get("threads")?.trim().parse().ok());
+            if let Some(threads) = threads {
+                current.push((tool, threads));
+            }
+        }
+
+        let mut changed = false;
+        for (tool, threads) in current {
+            changed |= saved.insert(tool, threads) != Some(threads);
+        }
+
+        changed
     }
 
     pub(super) fn tool(&self) -> Tool {
@@ -1205,6 +1297,7 @@ impl ToolWindow {
         };
 
         let job_name = self.job_name.take();
+        let elapsed = self.started.map(|(started, _)| started.elapsed());
         match result {
             JobResult::Run(Ok(result)) => {
                 if let Some(name) = job_name {
@@ -1218,7 +1311,7 @@ impl ToolWindow {
                     "All raw results are retained on disk."
                 };
 
-                self.results.push((self.tool, result));
+                self.results.push((self.tool, result, elapsed));
                 self.selected_result = self.results.len() - 1;
                 self.preview = first.as_ref().map(|path| preview_text(path));
                 self.selected_file = first;
@@ -1425,12 +1518,23 @@ impl ToolWindow {
             self.draw_xtb(remote, ui);
             return None;
         }
+        if self.tool == Tool::RustIq {
+            self.draw_rustiq(remote, ui);
+            return None;
+        }
+        if self.tool == Tool::Hartree {
+            self.draw_hartree(remote, ui);
+            return None;
+        }
 
         let spec = self.tool.spec();
 
         if let Entry::Vacant(entry) = self.forms.entry(self.tool) {
             match Form::new(self.tool) {
-                Ok(form) => {
+                Ok(mut form) => {
+                    if let Some(threads) = self.threads.get(&self.tool) {
+                        form.values.insert("threads".into(), threads.to_string());
+                    }
                     entry.insert(form);
                 }
                 Err(error) => {
@@ -1536,6 +1640,7 @@ impl ToolWindow {
                 &mut pick_sequence,
                 &mut use_sequence,
                 &mut use_geometry,
+                &self.sources,
                 self.footer_height,
                 ui,
             );
@@ -1806,6 +1911,63 @@ impl ToolWindow {
         }
     }
 
+    /// The Hartree backend's form and controls.
+    fn draw_hartree(&mut self, remote: bool, ui: &mut Ui) {
+        let busy = self.busy();
+        self.progress_ui(ui);
+
+        ui.add_enabled_ui(!busy, |ui| {
+            let use_geometry = quantum_chem::hartree::form_ui(
+                &mut self.hartree,
+                &self.sources,
+                self.footer_height,
+                ui,
+            );
+            if let Some(from) = use_geometry {
+                self.request = Some(QcRequest::HartreeGeometry(from));
+            }
+        });
+
+        let not_ready = self.hartree.not_ready();
+        if self.local_footer(remote, busy, not_ready, ui) {
+            self.request = Some(QcRequest::HartreeRun);
+        }
+    }
+
+    /// The RustiQ backend's form and controls.
+    fn draw_rustiq(&mut self, remote: bool, ui: &mut Ui) {
+        let busy = self.busy();
+        self.progress_ui(ui);
+
+        let mut event = Default::default();
+        ui.add_enabled_ui(!busy, |ui| {
+            event = quantum_chem::rustiq::form_ui(
+                &mut self.rustiq,
+                &self.sources,
+                self.footer_height,
+                ui,
+            );
+        });
+        let quantum_chem::rustiq::FormEvent {
+            pick_file,
+            use_geometry,
+        } = event;
+
+        if pick_file {
+            quantum_chem::rustiq::filter_input_files(self.dialog.config_mut());
+            self.file_action = Some(FileAction::RustiqInput);
+            self.dialog.pick_file();
+        }
+        if let Some(from) = use_geometry {
+            self.request = Some(QcRequest::RustiqGeometry(from));
+        }
+
+        let not_ready = self.rustiq.not_ready();
+        if self.local_footer(remote, busy, not_ready, ui) {
+            self.request = Some(QcRequest::RustiqRun);
+        }
+    }
+
     /// Run and Open saved run, for a backend that only runs locally, e.g. ORCA. `not_ready`: why
     /// its form can't run, if it can't. Returns whether Run was clicked.
     fn local_footer(
@@ -1980,22 +2142,44 @@ impl ToolWindow {
             }
             Some(FileAction::OrcaInput) => self.orca.input_file = path.display().to_string(),
             Some(FileAction::OrcaHessian) => self.orca.params.irc_hessian = Some(path),
-            Some(FileAction::Export(source)) => match fs::copy(&source, &path) {
-                Ok(_) => self.message = Some(format!("Saved {}", path.display())),
-                Err(error) => self.error = Some(error.to_string()),
-            },
+            Some(FileAction::RustiqInput) => self.rustiq.input_file = path.display().to_string(),
+            Some(FileAction::Export(source)) => {
+                let same_path = source.canonicalize().is_ok_and(|source| {
+                    path.canonicalize()
+                        .is_ok_and(|destination| destination == source)
+                });
+                let saved = if same_path {
+                    Ok(())
+                } else {
+                    fs::copy(&source, &path).map(|_| ())
+                };
+
+                match saved {
+                    Ok(()) => self.message = Some(format!("Saved {}", path.display())),
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
             Some(FileAction::LoadRun(tool)) => {
                 match AdapterResult::load(path.parent().unwrap_or(Path::new(".")).to_owned()) {
-                    Ok(result) => {
+                    Ok(mut result) => {
                         let saved_slug = result.details.get("tool_slug").and_then(Value::as_str);
+                        // RustiQ and Hartree are built in, so not in `Tool::ALL`.
                         let tool = Tool::ALL
                             .into_iter()
+                            .chain([Tool::RustIq, Tool::Hartree])
                             .find(|candidate| Some(candidate.spec().catalog_slug) == saved_slug)
                             .unwrap_or(tool);
+                        if tool == Tool::Orca && result.details["scan_peak"].is_null() {
+                            crate::quantum_chem::orca::read_scan_results(
+                                &result.directory,
+                                "",
+                                &mut result.details,
+                            );
+                        }
                         self.selected_file = primary_file(tool, &result);
                         self.preview = self.selected_file.as_ref().map(|path| preview_text(path));
                         self.selected_result = self.results.len();
-                        self.results.push((tool, result));
+                        self.results.push((tool, result, None));
                         self.error = None;
                         self.message = None;
                         self.results_heading = Some("Saved run loaded");
@@ -2105,28 +2289,37 @@ impl ToolWindow {
         }
 
         let previous = self.selected_result;
-        ComboBox::from_id_salt("tool_result_history")
-            .selected_text(format!(
-                "Result {} · {}",
-                self.selected_result + 1,
-                self.results[self.selected_result].0.spec().name()
-            ))
-            .show_ui(ui, |ui| {
-                for (index, (tool, _)) in self.results.iter().enumerate() {
-                    ui.selectable_value(
-                        &mut self.selected_result,
-                        index,
-                        format!("Run {} · {}", index + 1, tool.spec().name()),
-                    );
-                }
-            });
+        ui.horizontal(|ui| {
+            ComboBox::from_id_salt("tool_result_history")
+                .selected_text(format!(
+                    "Result {} · {}",
+                    self.selected_result + 1,
+                    self.results[self.selected_result].0.spec().name()
+                ))
+                .show_ui(ui, |ui| {
+                    for (index, (tool, _, _)) in self.results.iter().enumerate() {
+                        ui.selectable_value(
+                            &mut self.selected_result,
+                            index,
+                            format!("Run {} · {}", index + 1, tool.spec().name()),
+                        );
+                    }
+                });
+
+            if let Some(elapsed) = self.results[self.selected_result].2 {
+                ui.label(format!("Run time {}", duration_label(elapsed)));
+            }
+        });
         if previous != self.selected_result {
-            let (tool, result) = &self.results[self.selected_result];
+            let (tool, result, _) = &self.results[self.selected_result];
             self.selected_file = primary_file(*tool, result);
             self.preview = self.selected_file.as_ref().map(|path| preview_text(path));
         }
 
-        let (tool, result) = &self.results[self.selected_result];
+        let (tool, result, _) = &self.results[self.selected_result];
+        let mut export =
+            quantum_chem::scan_peak_ui(&result.details["scan_peak"], &result.directory, lists, ui);
+
         if *tool == Tool::PyScf {
             quantum_chem::pyscf_summary_ui(&result.details, lists, ui);
         }
@@ -2177,6 +2370,25 @@ impl ToolWindow {
             if let Some(request) = quantum_chem::bond_orders::xtb_ui(&result.details, ui) {
                 self.request = Some(request);
             }
+        }
+        if *tool == Tool::RustIq {
+            if let Some(apply) =
+                quantum_chem::orca::summary_ui(&result.details, "RustiQ calculation", lists, ui)
+            {
+                self.request = Some(QcRequest::Apply(apply));
+            }
+            quantum_chem::rustiq::details_ui(&result.details, lists, ui);
+        }
+        if *tool == Tool::Hartree {
+            if let Some(apply) =
+                quantum_chem::orca::summary_ui(&result.details, "Hartree calculation", lists, ui)
+            {
+                self.request = Some(QcRequest::Apply(apply));
+            }
+            if let Some(request) = quantum_chem::bond_orders::orca_ui(&result.details, ui) {
+                self.request = Some(request);
+            }
+            quantum_chem::hartree::details_ui(&result.details, lists, ui);
         }
         if *tool == Tool::Boltz2 {
             let outputs = self
@@ -2239,7 +2451,6 @@ impl ToolWindow {
             ui.add_space(4.0);
         }
 
-        let mut export = None;
         ui.horizontal(|ui| {
             if let Some(path) = &self.selected_file
                 && ui.button("Save selected output…").clicked()
@@ -2459,6 +2670,19 @@ fn boltz_summary_ui(outputs: &[(String, Result<Value, String>)], ui: &mut Ui) {
 }
 
 /// The athanortools.com page of a run made there.
+/// E.g. "8.4 s", "3m 12s", "2h 05m".
+fn duration_label(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if secs < 60 {
+        return format!("{:.1} s", duration.as_secs_f32());
+    }
+    if secs < 3_600 {
+        return format!("{}m {:02}s", secs / 60, secs % 60);
+    }
+
+    format!("{}h {:02}m", secs / 3_600, secs % 3_600 / 60)
+}
+
 fn remote_results_url(result: &AdapterResult) -> Option<&str> {
     result.details["remote"]["results_url"].as_str()
 }
@@ -2523,6 +2747,8 @@ fn output_label(tool: Tool, result: &AdapterResult, path: &Path) -> String {
     let native_label = match tool {
         Tool::Orca => Some(quantum_chem::orca::output_name(path)),
         Tool::Xtb => Some(quantum_chem::xtb::output_name(path)),
+        Tool::RustIq => Some(quantum_chem::rustiq::output_name(path)),
+        Tool::Hartree => Some(quantum_chem::hartree::output_name(path)),
         _ => None,
     };
     if let Some(label) = native_label {
@@ -2589,6 +2815,12 @@ fn primary_file(tool: Tool, result: &AdapterResult) -> Option<PathBuf> {
     }
     if tool == Tool::Xtb {
         return quantum_chem::xtb::primary_file(&result.details, &result.files);
+    }
+    if tool == Tool::RustIq {
+        return quantum_chem::rustiq::primary_file(&result.files);
+    }
+    if tool == Tool::Hartree {
+        return quantum_chem::hartree::primary_file(&result.files);
     }
 
     if matches!(tool, Tool::Psi4 | Tool::PyScf)
@@ -2753,8 +2985,9 @@ fn preset_ui(tool: Tool, form: &mut Form, ui: &mut Ui) {
         }
 
         if ui.button("Reset fields").clicked()
-            && let Ok(fresh) = Form::new(tool)
+            && let Ok(mut fresh) = Form::new(tool)
         {
+            fresh.keep_threads(tool, form.values.get("threads").cloned());
             *form = fresh;
         }
     });
@@ -2842,6 +3075,7 @@ fn fields_ui(
     pick_sequence: &mut Option<SequenceTarget>,
     use_sequence: &mut Option<(SequenceTarget, usize)>,
     use_geometry: &mut Option<GeometryFrom>,
+    sources: &GeometrySources,
     footer_height: f32,
     ui: &mut Ui,
 ) {
@@ -2889,7 +3123,13 @@ fn fields_ui(
                     .default_open(index == 0 || matches!(tool, Tool::Psi4 | Tool::PyScf))
                     .show(ui, |ui| {
                         if let Some(url) = group.and_then(|group| group.docs_url.as_deref()) {
-                            ui.hyperlink_to("Parameter documentation", url);
+                            // As the other quantum chemistry backends' sections.
+                            let text = if window_kind == ToolWindowKind::QuantumChemistry {
+                                "Documentation"
+                            } else {
+                                "Parameter documentation"
+                            };
+                            ui.hyperlink_to(text, url);
                         }
 
                         let task = form.values.get("task").cloned().unwrap_or_default();
@@ -2910,6 +3150,7 @@ fn fields_ui(
                                     pick_sequence,
                                     use_sequence,
                                     use_geometry,
+                                    sources,
                                     height,
                                     ui,
                                 );
@@ -3018,6 +3259,7 @@ fn draw_field(
     pick_sequence: &mut Option<SequenceTarget>,
     use_sequence: &mut Option<(SequenceTarget, usize)>,
     use_geometry: &mut Option<GeometryFrom>,
+    sources: &GeometrySources,
     // The height of the form's scroll area.
     form_height: f32,
     ui: &mut Ui,
@@ -3041,6 +3283,8 @@ fn draw_field(
         Some(quantum_chem::psi4_properties_field(&label, value, ui))
     } else if field.kind() == FieldKind::Combobox {
         Some(quantum_chem::combobox_field(field, &label, value, ui))
+    } else if window_kind == ToolWindowKind::QuantumChemistry && field.kind() == FieldKind::Number {
+        quantum_chem::number_field(field, &label, value, ui)
     } else {
         None
     };
@@ -3061,20 +3305,35 @@ fn draw_field(
         FieldKind::Select => {
             ui.horizontal(|ui| {
                 ui.label(&label);
-                ComboBox::from_id_salt("choice")
-                    .selected_text(
-                        field
-                            .options
-                            .iter()
-                            .find(|option| &option.value == value)
-                            .map(|option| option.label.as_str())
-                            .unwrap_or(value),
-                    )
+
+                let current = field.options.iter().find(|option| &option.value == value);
+                let response = ComboBox::from_id_salt("choice")
+                    .selected_text(current.map_or(value.as_str(), |option| option.label.as_str()))
                     .show_ui(ui, |ui| {
+                        // Grouped as in `quantum_chem::choice_override`.
+                        let mut group = None;
                         for option in &field.options {
-                            ui.selectable_value(value, option.value.clone(), &option.label);
+                            if group != Some(&option.group) {
+                                if group.is_some() {
+                                    ui.separator();
+                                }
+                                if !option.group.is_empty() {
+                                    ui.strong(&option.group);
+                                }
+                                group = Some(&option.group);
+                            }
+
+                            let response =
+                                ui.selectable_value(value, option.value.clone(), &option.label);
+                            if !option.help.is_empty() {
+                                response.on_hover_text(&option.help);
+                            }
                         }
-                    });
+                    })
+                    .response;
+                if let Some(option) = current.filter(|option| !option.help.is_empty()) {
+                    response.on_hover_text(&option.help);
+                }
             })
             .response
         }
@@ -3082,22 +3341,8 @@ fn draw_field(
             if matches!(tool, Tool::Psi4 | Tool::PyScf) && field.name == "coordinates" {
                 ui.horizontal(|ui| {
                     ui.label(&label);
-                    if ui
-                        .button("Use active molecule")
-                        .on_hover_text("Replace the geometry with the active molecule's atoms.")
-                        .clicked()
-                    {
-                        *use_geometry = Some(GeometryFrom::Active);
-                    }
-                    if ui
-                        .button("Use mols selected for MD")
-                        .on_hover_text(
-                            "Replace the geometry with the atoms of every molecule selected for MD, \
-                            at their current positions. Each is used once, whatever its MD copy count.",
-                        )
-                        .clicked()
-                    {
-                        *use_geometry = Some(GeometryFrom::MdSelection);
+                    if let Some(from) = quantum_chem::orca::geometry_buttons(sources, ui) {
+                        *use_geometry = Some(from);
                     }
                 });
             } else {

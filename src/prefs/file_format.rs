@@ -40,7 +40,7 @@ use mol_defs::{
 
 use crate::{
     docking::DockingSite,
-    drawing::MoleculeView,
+    drawing::{ActiveSiteView, MoleculeView},
     external_tools::{Tool, remote::ComputeTarget},
     md::MdBackend,
     prefs::{
@@ -100,6 +100,7 @@ enum PacketType {
     CommandMacros = 13,
     RecentMdRuns = 14,
     RemoteCompute = 15,
+    QuantumThreads = 16,
 }
 
 impl PacketType {
@@ -121,6 +122,7 @@ impl PacketType {
             13 => Self::CommandMacros,
             14 => Self::RecentMdRuns,
             15 => Self::RemoteCompute,
+            16 => Self::QuantumThreads,
             _ => return None,
         })
     }
@@ -229,6 +231,8 @@ impl PrefsByte for Option<Tool> {
             Some(Tool::PyScf) => 2,
             Some(Tool::Orca) => 3,
             Some(Tool::Xtb) => 4,
+            Some(Tool::RustIq) => 5,
+            Some(Tool::Hartree) => 6,
             _ => 0,
         }
     }
@@ -239,6 +243,8 @@ impl PrefsByte for Option<Tool> {
             2 => Some(Tool::PyScf),
             3 => Some(Tool::Orca),
             4 => Some(Tool::Xtb),
+            5 => Some(Tool::RustIq),
+            6 => Some(Tool::Hartree),
             _ => None,
         }
     }
@@ -326,6 +332,26 @@ impl MoleculeView {
             4 => Self::Ribbon,
             5 => Self::Surface,
             6 => Self::Dots,
+            _ => Self::default(),
+        }
+    }
+}
+
+impl ActiveSiteView {
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::SameAsPeptide => 0,
+            Self::Sticks => 1,
+            Self::SpaceFill => 2,
+            Self::BallAndStick => 3,
+        }
+    }
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::SameAsPeptide,
+            1 => Self::Sticks,
+            2 => Self::SpaceFill,
+            3 => Self::BallAndStick,
             _ => Self::default(),
         }
     }
@@ -487,6 +513,7 @@ impl LabelVis {
             self.chain as u8,
             self.residue_letter as u8,
             self.bond_order as u8,
+            self.measurements as u8,
         ]
     }
     pub(crate) fn from_bytes(data: &[u8]) -> io::Result<Self> {
@@ -499,6 +526,7 @@ impl LabelVis {
             chain: data[5] != 0,
             residue_letter: data.get(6).is_some_and(|v| *v != 0),
             bond_order: data.get(7).is_none_or(|v| *v != 0),
+            measurements: data.get(8).is_none_or(|v| *v != 0),
         })
     }
 }
@@ -1371,6 +1399,7 @@ impl UiPrefs {
         }
         out.push(self.floor_visible as u8);
         out.push(self.floor_grid_spacing);
+        out.push(self.mol_view_active_site.to_u8());
 
         out
     }
@@ -1422,6 +1451,8 @@ impl UiPrefs {
         let mut label_sizes = LabelSizes::default();
         let mut floor_visible = false;
         let mut floor_grid_spacing = DEFAULT_FLOOR_GRID_SPACING;
+        // Absent in prefs files written before active-site residues had their own view.
+        let mut mol_view_active_site = ActiveSiteView::default();
         if i + 20 <= data.len() {
             let sizes = &mut label_sizes;
             for size in [
@@ -1445,6 +1476,10 @@ impl UiPrefs {
                 .copied()
                 .filter(|&spacing| spacing != 0)
                 .unwrap_or(DEFAULT_FLOOR_GRID_SPACING);
+
+            if let Some(&v) = data.get(i + 2) {
+                mol_view_active_site = ActiveSiteView::from_u8(v);
+            }
         }
 
         Ok(Self {
@@ -1452,6 +1487,7 @@ impl UiPrefs {
             cam_snapshots,
             mol_view: mol_view.non_peptide_or_default(),
             mol_view_peptide,
+            mol_view_active_site,
             view_sel_level,
             visibility,
             ui_visibility,
@@ -1604,6 +1640,16 @@ impl ToSave {
             packets.push((PacketType::RemoteCompute, out));
         }
 
+        // QuantumThreads: per backend, its code, then u32 threads.
+        {
+            let mut out = Vec::new();
+            for (&tool, &threads) in &self.quantum_threads {
+                out.push(Some(tool).to_u8());
+                out.extend_from_slice(&threads.to_le_bytes());
+            }
+            packets.push((PacketType::QuantumThreads, out));
+        }
+
         let mut out = McaHeader {
             num_packets: packets.len() as u8,
         }
@@ -1651,6 +1697,14 @@ impl ToSave {
             };
 
             match packet_type {
+                PacketType::QuantumThreads => {
+                    for entry in payload.chunks_exact(5) {
+                        if let Some(tool) = Option::<Tool>::from_u8(entry[0]) {
+                            let threads = parse_le!(entry, u32, 1..5);
+                            to_save.quantum_threads.insert(tool, threads.max(1));
+                        }
+                    }
+                }
                 PacketType::RemoteCompute => {
                     if let Some(&target) = payload.first() {
                         to_save.compute_target = ComputeTarget::from_u8(target);

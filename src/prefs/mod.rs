@@ -30,7 +30,7 @@ use mol_defs::{
 use crate::{
     cam::{VIEW_DEPTH_DEFAULT, VIEW_DEPTH_NEAR_MIN},
     docking::DockingSite,
-    drawing::MoleculeView,
+    drawing::{ActiveSiteView, MoleculeView},
     inputs::{MOVEMENT_SENS, ROTATE_SENS, SENS_MOL_MOVE_SCROLL},
     md::MdBackend,
     selection::{Selection, ViewSelLevel},
@@ -298,6 +298,7 @@ pub struct UiPrefs {
     pub cam_snapshots: Vec<CamSnapshot>,
     pub mol_view: MoleculeView,
     pub mol_view_peptide: MoleculeView,
+    pub mol_view_active_site: ActiveSiteView,
     pub view_sel_level: ViewSelLevel,
     pub visibility: Visibility,
     pub ui_visibility: UiVisibility,
@@ -316,6 +317,7 @@ impl Default for UiPrefs {
             cam_snapshots: Default::default(),
             mol_view: MoleculeView::DEFAULT_NON_PEPTIDE,
             mol_view_peptide: MoleculeView::default(),
+            mol_view_active_site: Default::default(),
             view_sel_level: Default::default(),
             dist_filter: Default::default(),
             // Matches the `State` default. (0 would hide everything once a filter is set)
@@ -374,6 +376,9 @@ pub struct ToSave {
     pub quantum_compute_target: crate::external_tools::remote::ComputeTarget,
     /// The quantum chemistry window's backend. `None` until one is picked.
     pub quantum_backend: Option<crate::external_tools::Tool>,
+    /// CPU threads per quantum chemistry backend; cores, for ORCA. Each is set from the cores the
+    /// first time the window opens without one.
+    pub quantum_threads: HashMap<crate::external_tools::Tool, u32>,
     /// For remote runs. Empty runs them anonymously.
     pub athanor_api_token: String,
 }
@@ -409,6 +414,7 @@ impl Default for ToSave {
             compute_target: Default::default(),
             quantum_compute_target: Default::default(),
             quantum_backend: None,
+            quantum_threads: HashMap::new(),
             athanor_api_token: String::new(),
         }
     }
@@ -692,6 +698,7 @@ impl State {
         self.to_save.ui_prefs.cam_snapshots = self.cam_snapshots.clone();
         self.to_save.ui_prefs.mol_view = self.ui.mol_view.non_peptide_or_default();
         self.to_save.ui_prefs.mol_view_peptide = self.ui.mol_view_peptide;
+        self.to_save.ui_prefs.mol_view_active_site = self.ui.mol_view_active_site;
         self.to_save.ui_prefs.view_sel_level = self.ui.view_sel_level;
         self.to_save.ui_prefs.dist_filter = self.ui.dist_filter;
         self.to_save.ui_prefs.nearby_dist_thresh = self.ui.nearby_dist_thresh;
@@ -742,6 +749,7 @@ impl State {
         self.cam_snapshots = self.to_save.ui_prefs.cam_snapshots.clone();
         self.ui.mol_view = self.to_save.ui_prefs.mol_view.non_peptide_or_default();
         self.ui.mol_view_peptide = self.to_save.ui_prefs.mol_view_peptide;
+        self.ui.mol_view_active_site = self.to_save.ui_prefs.mol_view_active_site;
         self.ui.view_sel_level = self.to_save.ui_prefs.view_sel_level;
         self.ui.dist_filter = self.to_save.ui_prefs.dist_filter;
         self.ui.nearby_dist_thresh = self.to_save.ui_prefs.nearby_dist_thresh;

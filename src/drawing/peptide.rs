@@ -24,7 +24,7 @@ use crate::{
         COLOR_SA_SURFACE, COLOR_SECONDARY_STRUCTURE, COLOR_SELECTED, COLOR_SFC_DOT, EntityClass,
         LABEL_COLOR_ATOM, LABEL_COLOR_MOL, LABEL_COLOR_MOL_SEL, MESH_BALL_STICK_SPHERE,
         MESH_SPACEFILL_SPHERE, MESH_SURFACE_DOT, MESH_WATER_SPHERE, MoleculeView, SAS_ISO_OPACITY,
-        SIZE_SFC_DOT, atoms_bonds,
+        SIZE_SFC_DOT, active_site_view, active_site_view_bond, atoms_bonds,
         atoms_bonds::{
             ATOM_SHININESS, BALL_RADIUS_WATER_O, BALL_STICK_RADIUS, BALL_STICK_RADIUS_H,
             draw_hydrogen_bond,
@@ -666,7 +666,12 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
     // Draw atoms.
     for (i_atom, atom) in mol.common.atoms.iter().enumerate() {
         let lig_atom = is_lig_atom(atom);
-        let view = if lig_atom { het_view } else { mol_view };
+        let active_view = active_site_view(ui.mol_view_active_site, &mol.residues, atom);
+        let view = match active_view {
+            Some(v) => v,
+            None if lig_atom => het_view,
+            None => mol_view,
+        };
 
         if !matches!(view, MoleculeView::BallAndStick | MoleculeView::SpaceFill) {
             continue;
@@ -694,6 +699,7 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
         if let Some(role) = atom.role {
             // Note: Ligand atoms have the sidechain role, from their atom names.
             if !lig_atom
+                && active_view.is_none()
                 && (state.ui.visibility.hide_sidechains || mol_view == MoleculeView::Backbone)
                 && matches!(role, AtomRole::Sidechain | AtomRole::H_Sidechain)
             {
@@ -706,8 +712,9 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
 
         // Water toggles separately from hetero.
         let water = atom.role == Some(AtomRole::Water);
-        if (state.ui.visibility.hide_hetero && atom.hetero && !water)
-            || (state.ui.visibility.hide_protein && !atom.hetero)
+        if active_view.is_none()
+            && ((state.ui.visibility.hide_hetero && atom.hetero && !water)
+                || (state.ui.visibility.hide_protein && !atom.hetero))
         {
             continue;
         }
@@ -881,11 +888,18 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
         let atom_0 = &mol.common.atoms[bond.atom_0];
         let atom_1 = &mol.common.atoms[bond.atom_1];
 
-        // Bonds to ligand atoms follow the small-molecule view, as those atoms do.
+        // Bonds to ligand atoms follow the small-molecule view, as those atoms do. Bonds within
+        // and between active-site residues follow theirs.
         let lig_bond = is_lig_atom(atom_0) || is_lig_atom(atom_1);
-        let view = if lig_bond { het_view } else { mol_view };
+        let active_view =
+            active_site_view_bond(ui.mol_view_active_site, &mol.residues, atom_0, atom_1);
+        let view = match active_view {
+            Some(v) => v,
+            None if lig_bond => het_view,
+            None => mol_view,
+        };
 
-        if lig_bond {
+        if lig_bond || active_view.is_some() {
             if view == MoleculeView::SpaceFill {
                 continue;
             }
@@ -939,6 +953,7 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
 
         // Assuming water won't be bonded to the main molecule.
         if !lig_bond
+            && active_view.is_none()
             && (state.ui.visibility.hide_sidechains || mol_view == MoleculeView::Backbone)
             && let Some(role_0) = atom_0.role
             && let Some(role_1) = atom_1.role
@@ -947,8 +962,9 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
             continue;
         }
 
-        if (state.ui.visibility.hide_hetero && atom_0.hetero && atom_1.hetero && !water_bond)
-            || (state.ui.visibility.hide_protein && !atom_0.hetero && !atom_1.hetero)
+        if active_view.is_none()
+            && ((state.ui.visibility.hide_hetero && atom_0.hetero && atom_1.hetero && !water_bond)
+                || (state.ui.visibility.hide_protein && !atom_0.hetero && !atom_1.hetero))
         {
             continue;
         }

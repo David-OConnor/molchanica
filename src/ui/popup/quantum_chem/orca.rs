@@ -15,12 +15,15 @@ use serde_json::Value;
 
 use super::{
     GeometryFrom, InputPreview, NO_MD_MOLS, QcApply, TWO_COLUMN_MIN_WIDTH, choice_override,
-    input_preview_ui, override_box,
+    input_preview_ui, override_box, zero_is_default,
 };
-use crate::ui::{
-    COLOR_ACTION, COLOR_AMBER, ROW_SPACING,
-    misc::{resizable_text_edit, selector_box, selector_option},
-    popup::flex_lists::PageLists,
+use crate::{
+    quantum_chem::KCAL_PER_HARTREE,
+    ui::{
+        COLOR_ACTION, COLOR_AMBER, ROW_SPACING,
+        misc::{resizable_text_edit, selector_box, selector_option},
+        popup::flex_lists::PageLists,
+    },
 };
 
 /// Where an ORCA run's input comes from.
@@ -33,9 +36,9 @@ pub(in crate::ui::popup) enum InputMode {
 }
 
 impl InputMode {
-    const ALL: [Self; 3] = [Self::Parameters, Self::Text, Self::Upload];
+    pub(super) const ALL: [Self; 3] = [Self::Parameters, Self::Text, Self::Upload];
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Parameters => "Set parameters here",
             Self::Text => "Enter input",
@@ -655,46 +658,15 @@ pub(super) fn molecule_ui(
     large_warning: Option<&str>,
     ui: &mut Ui,
 ) -> Option<GeometryFrom> {
-    let mut use_geometry = None;
     let atom_count = geometry.atom_count;
     let source = &geometry.source;
 
-    ui.horizontal(|ui| {
-        ui.label("Molecular geometry").on_hover_text(geometry_help);
-
-        let active = sources.active.as_ref();
-        let hover = active.map_or_else(String::new, |mol| {
-            format!(
-                "Replace the geometry with {}'s {} atoms.",
-                mol.name, mol.atom_count
-            )
-        });
-        if ui
-            .add_enabled(active.is_some(), Button::new("Use active molecule"))
-            .on_hover_text(hover)
-            .on_disabled_hover_text("No active molecule. Select one first.")
-            .clicked()
-        {
-            use_geometry = Some(GeometryFrom::Active);
-        }
-
-        let md = sources.md.as_ref();
-        let hover = md.map_or_else(String::new, |mols| {
-            format!(
-                "Replace the geometry with the molecules selected for MD ({}): {} atoms, at \
-                their current positions. Each is used once, whatever its MD copy count.",
-                mols.name, mols.atom_count
-            )
-        });
-        if ui
-            .add_enabled(md.is_some(), Button::new("Use mols selected for MD"))
-            .on_hover_text(hover)
-            .on_disabled_hover_text(NO_MD_MOLS)
-            .clicked()
-        {
-            use_geometry = Some(GeometryFrom::MdSelection);
-        }
-    });
+    let use_geometry = ui
+        .horizontal(|ui| {
+            ui.label("Molecular geometry").on_hover_text(geometry_help);
+            geometry_buttons(sources, ui)
+        })
+        .inner;
 
     ScrollArea::vertical()
         .id_salt("qc_geometry_scroll")
@@ -751,6 +723,50 @@ pub(super) fn molecule_ui(
             }
         }
     });
+
+    use_geometry
+}
+
+/// Buttons to replace a geometry with the active molecule's atoms, or those of the molecules
+/// selected for MD. Returns which was clicked.
+pub(in crate::ui::popup) fn geometry_buttons(
+    sources: &GeometrySources,
+    ui: &mut Ui,
+) -> Option<GeometryFrom> {
+    let mut use_geometry = None;
+
+    let active = sources.active.as_ref();
+    let hover = active.map_or_else(String::new, |mol| {
+        format!(
+            "Replace the geometry with {}'s {} atoms.",
+            mol.name, mol.atom_count
+        )
+    });
+    if ui
+        .add_enabled(active.is_some(), Button::new("Use active molecule"))
+        .on_hover_text(hover)
+        .on_disabled_hover_text("No active molecule. Select one first.")
+        .clicked()
+    {
+        use_geometry = Some(GeometryFrom::Active);
+    }
+
+    let md = sources.md.as_ref();
+    let hover = md.map_or_else(String::new, |mols| {
+        format!(
+            "Replace the geometry with the molecules selected for MD ({}): {} atoms, at \
+            their current positions. Each is used once, whatever its MD copy count.",
+            mols.name, mols.atom_count
+        )
+    });
+    if ui
+        .add_enabled(md.is_some(), Button::new("Use mols selected for MD"))
+        .on_hover_text(hover)
+        .on_disabled_hover_text(NO_MD_MOLS)
+        .clicked()
+    {
+        use_geometry = Some(GeometryFrom::MdSelection);
+    }
 
     use_geometry
 }
@@ -838,7 +854,8 @@ fn setup_sections_ui(params: &mut OrcaParams, ui: &mut Ui) {
             ui.add(
                 DragValue::new(&mut params.maxcore_mb)
                     .range(0..=1_000_000)
-                    .speed(50),
+                    .speed(50)
+                    .custom_formatter(zero_is_default),
             );
         });
     });
@@ -934,7 +951,11 @@ fn task_options_ui(params: &mut OrcaParams, atoms: &Atoms, pick_hessian: &mut bo
                 ui.add_space(8.);
                 ui.label("Max steps")
                     .on_hover_text("Maximum optimization cycles. 0 for ORCA's default.");
-                ui.add(DragValue::new(&mut params.opt_max_iter).range(0..=10_000));
+                ui.add(
+                    DragValue::new(&mut params.opt_max_iter)
+                        .range(0..=10_000)
+                        .custom_formatter(zero_is_default),
+                );
             });
         }
 
@@ -1011,7 +1032,11 @@ fn irc_ui(params: &mut OrcaParams, atoms: &Atoms, pick_hessian: &mut bool, ui: &
     ui.horizontal(|ui| {
         ui.label("Max IRC steps per direction")
             .on_hover_text("0 uses ORCA's default.");
-        ui.add(DragValue::new(&mut params.irc_max_iter).range(0..=10_000));
+        ui.add(
+            DragValue::new(&mut params.irc_max_iter)
+                .range(0..=10_000)
+                .custom_formatter(zero_is_default),
+        );
     });
     ui.horizontal_wrapped(|ui| {
         ui.label("Initial Hessian");
@@ -1203,8 +1228,6 @@ pub(in crate::ui::popup) fn filter_hessian_files(config: &mut FileDialogConfig) 
 // ---------------------------------------------------------------------------------------------
 // Results
 // ---------------------------------------------------------------------------------------------
-
-const KCAL_PER_HARTREE: f64 = 627.509_474;
 
 /// How an output file is listed.
 pub(in crate::ui::popup) fn output_name(path: &Path) -> Option<&'static str> {

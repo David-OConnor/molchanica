@@ -1,10 +1,12 @@
+use std::fmt::Display;
+
 use bio_files::BondType;
 use egui::{ComboBox, Ui};
 use graphics::{EngineUpdates, Scene};
 use mol_defs::sfc_mesh::MeshColoring;
 
 use crate::{
-    drawing::{MoleculeView, draw_water},
+    drawing::{ActiveSiteView, MoleculeView, draw_water, has_visible_active_site},
     render::MESH_POCKET_START,
     sfc_mesh::{apply_mesh_colors, get_mesh_colors},
     state::State,
@@ -15,12 +17,12 @@ use crate::{
     util::RedrawFlags,
 };
 
-fn molecule_view_selector(
+fn molecule_view_selector<T: Copy + PartialEq + Display>(
     ui: &mut Ui,
     label: &str,
     id_salt: &str,
-    view: &mut MoleculeView,
-    options: &[MoleculeView],
+    view: &mut T,
+    options: &[T],
     help_text: &str,
 ) -> bool {
     let prev_view = *view;
@@ -42,6 +44,7 @@ fn molecule_view_selector(
 
     *view != prev_view
 }
+
 pub fn view_settings(
     state: &mut State,
     scene: &mut Scene,
@@ -80,6 +83,22 @@ pub fn view_settings(
             peptide_help,
         ) {
             crate::protein_alignment::clear_comparison_view(state);
+            redraw.peptide = true;
+        }
+    }
+
+    if has_visible_active_site(state) {
+        ui.add_space(COL_SPACING / 2.);
+        if molecule_view_selector(
+            ui,
+            "Active site:",
+            "mol_view_active_site",
+            &mut state.ui.mol_view_active_site,
+            &ActiveSiteView::OPTIONS,
+            "Change the way we display protein residues marked as part of the active site, e.g. \
+            in Residue Management. Other than \"Same as Peptide\", these show regardless of the \
+            peptide view, and the Peptide, Hetero and Sidechains visibility toggles.",
+        ) {
             redraw.peptide = true;
         }
     }
@@ -288,6 +307,16 @@ pub fn view_settings(
             &mut state.ui.visibility.labels.bond_order,
             "Bond Order",
             "Show or hide numerical bond order labels on non-integer bonds",
+            ui,
+            redraw,
+        );
+    }
+
+    if !state.to_save.inspection.measurements.is_empty() {
+        toggle_btn(
+            &mut state.ui.visibility.labels.measurements,
+            "Meas",
+            "Show or hide distance, angle, and dihedral measurements",
             ui,
             redraw,
         );

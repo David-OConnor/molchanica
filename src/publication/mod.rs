@@ -359,7 +359,7 @@ pub fn show(state: &mut State, scene: &Scene, ctx: &Context) {
             .inspection
             .measurements
             .iter()
-            .filter(|m| m.visible)
+            .filter(|m| m.visible && state.ui.visibility.labels.measurements)
             .filter_map(|m| {
                 let points = m.points(state)?;
                 crate::inspection::measure(m.kind, &points)?;

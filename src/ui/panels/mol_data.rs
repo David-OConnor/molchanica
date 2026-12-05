@@ -1109,7 +1109,13 @@ pub(in crate::ui) fn display_mol_data(
                         ui,
                         "Quick elec ρ",
                         COLOR_ACTION,
-                        "Calculate and open total electron density with PBE0/def2-SVP."
+                        "Calculate and open the total electron density at the current geometry, \
+                        using the first installed backend of:\n\n\
+                        • xTB: GFN2-xTB single point. Fastest. Minimal valence basis, so core \
+                        electrons aren't included.\n\
+                        • Psi4: PBE0/def2-SVP single point.\n\
+                        • ORCA: PBE0/def2-SVP single point.\n\n\
+                        Neutral charge."
                     )
                     .clicked();
 
