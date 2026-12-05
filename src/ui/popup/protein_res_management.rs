@@ -179,11 +179,7 @@ fn chain_vis_row(mol: &MoleculePeptide, ui: &mut Ui) -> Option<ChainVisAction> {
     ui.horizontal_wrapped(|ui| {
         ui.label("Chain vis:");
 
-        if ui
-            .button("All")
-            .on_hover_text("Show all chains.")
-            .clicked()
-        {
+        if ui.button("All").on_hover_text("Show all chains.").clicked() {
             clicked = Some(ChainVisAction::SetAll(true));
         }
         if ui

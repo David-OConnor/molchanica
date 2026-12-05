@@ -148,6 +148,20 @@ fn edit_mol_notes(notes: &str, ui: &mut Ui) -> Option<String> {
     let mut text = notes.to_owned();
     let mut changed = false;
 
+    // `Resize` only grows its stored height. When the notes are replaced from outside, e.g. by
+    // selecting another molecule, a new id restarts it at one row, then fit to the new text.
+    let id = ui.make_persistent_id("mol_notes");
+    let shown_id = id.with("shown");
+    let generation = ui.data_mut(|d| {
+        let (shown, generation) = d.get_temp_mut_or_default::<(String, u64)>(shown_id);
+        if shown != notes {
+            *shown = notes.to_owned();
+            *generation += 1;
+        }
+
+        *generation
+    });
+
     ui.horizontal_top(|ui| {
         crate::label!(ui, "Notes:", Color32::GRAY);
 
@@ -157,7 +171,7 @@ fn edit_mol_notes(notes: &str, ui: &mut Ui) -> Option<String> {
         let row_height = ui.spacing().interact_size.y;
 
         Resize::default()
-            .id_salt("mol_notes")
+            .id(id.with(generation))
             .resizable([false, true])
             .with_stroke(false)
             .min_size([width, row_height])
@@ -172,6 +186,11 @@ fn edit_mol_notes(notes: &str, ui: &mut Ui) -> Option<String> {
                     .changed();
             });
     });
+
+    // Our own edits aren't an outside replacement; don't reset the height for them.
+    if changed {
+        ui.data_mut(|d| d.insert_temp(shown_id, (text.clone(), generation)));
+    }
 
     changed.then_some(text)
 }

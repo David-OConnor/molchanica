@@ -1477,11 +1477,17 @@ pub fn parallel_ready() -> bool {
 
 /// Run ORCA to completion, keeping its files. Blocking; call it from a worker thread.
 pub fn run(job: OrcaJob, control: &RunControl) -> io::Result<AdapterResult> {
-    // ORCA needs its full path to run in parallel.
+    run_in(job, control, create_results_dir("orca")?)
+}
+
+pub(super) fn run_in(
+    job: OrcaJob,
+    control: &RunControl,
+    directory: std::path::PathBuf,
+) -> io::Result<AdapterResult> {
     let executable = find_executable(Tool::Orca)?;
     check_mpi(&executable, &job.input)?;
 
-    let directory = create_results_dir("orca")?;
     control.set_directory(&directory);
 
     let input = directory.join(format!("{BASE}.inp"));
@@ -1489,6 +1495,10 @@ pub fn run(job: OrcaJob, control: &RunControl) -> io::Result<AdapterResult> {
     fs::write(&input, &job.input)?;
 
     let mut command = Command::new(&executable);
+    if job.summary["method"] == "XTB0" {
+        super::xtb_qc::gfn0_data_path(&mut command);
+    }
+
     command
         .arg(input.file_name().unwrap())
         .current_dir(&directory);
@@ -1744,7 +1754,7 @@ pub fn parse_output(text: &str) -> Value {
         details["charges"] = Value::Object(charges);
     }
     let orders = mayer_bond_orders(text);
-    if !orders.is_empty() {
+    if !orders.is_empty() || text.contains("Mayer bond orders larger than") {
         details["mayer_bond_orders"] = json!(orders);
     }
 

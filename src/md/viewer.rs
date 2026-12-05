@@ -8,7 +8,10 @@ use std::{
     sync::Arc,
 };
 
-use bio_files::{AtomGeneric, bond_inference, gromacs::gro::Gro};
+use bio_files::{
+    AtomGeneric, bond_inference,
+    gromacs::gro::{AtomGro, Gro},
+};
 use dynamics::{
     FfMolType,
     snapshot::{HBondAtomType, HydrogenBond as SnapshotHydrogenBond, Snapshot},
@@ -31,6 +34,51 @@ use crate::{
     state::{OperatingMode, State},
     util::handle_err,
 };
+
+fn nucleotide_residue(group: &[AtomGro]) -> bool {
+    group
+        .iter()
+        .any(|a| matches!(a.atom_type.as_str(), "C1'" | "C1*"))
+        && group
+            .iter()
+            .any(|a| matches!(a.atom_type.as_str(), "C3'" | "C3*"))
+}
+
+pub(super) fn gro_molecule_type(group: &[AtomGro], mol: &MoleculeCommon) -> MolType {
+    if is_water(mol) {
+        return MolType::Water;
+    }
+
+    for residue in group.chunk_by(|a, b| a.mol_id == b.mol_id && a.mol_name == b.mol_name) {
+        if nucleotide_residue(residue) {
+            return MolType::NucleicAcid;
+        }
+
+        let name = &residue[0].mol_name;
+        let backbone = ["N", "CA", "C"]
+            .iter()
+            .all(|name| residue.iter().any(|a| a.atom_type == *name));
+        if backbone
+            && (name.parse::<na_seq::AminoAcidGeneral>().is_ok()
+                || name.to_ascii_lowercase().starts_with("prot"))
+        {
+            return MolType::Peptide;
+        }
+    }
+
+    MolType::Ligand
+}
+
+fn phosphodiester_link(left: &[AtomGro], right: &[AtomGro]) -> bool {
+    let oxygen = left
+        .iter()
+        .find(|a| matches!(a.atom_type.as_str(), "O3'" | "O3*"));
+    let phosphorus = right.iter().find(|a| a.atom_type == "P");
+
+    oxygen
+        .zip(phosphorus)
+        .is_some_and(|(o, p)| (o.posit - p.posit).magnitude() <= 0.20)
+}
 
 /// Used to map our molecule system to trajectories; the latter of which generally (always in formats
 /// we've encountered and created) uses an array of positions, not corresponding to molecules. Breaking
@@ -484,13 +532,30 @@ impl SnapshotViewer {
         gro: &Gro,
         solute: &[(FfMolType, MoleculeCommon)],
     ) -> ViewerMolSet {
-        let groups = gro
+        let mut groups = gro
             .atoms
-            .chunk_by(|a, b| a.mol_id == b.mol_id && a.mol_name == b.mol_name);
+            .chunk_by(|a, b| a.mol_id == b.mol_id && a.mol_name == b.mol_name)
+            .enumerate()
+            .peekable();
         let mut mols = Vec::new();
         let mut snap_atom_i = 0;
 
-        for (mol_i, group) in groups.enumerate() {
+        while let Some((mol_i, residue)) = groups.next() {
+            let nucleotide = nucleotide_residue(residue);
+            let mut group = residue;
+            if nucleotide && solute.is_empty() {
+                let mut previous = residue;
+                while let Some(&(_, next)) = groups.peek() {
+                    if !nucleotide_residue(next) || !phosphodiester_link(previous, next) {
+                        break;
+                    }
+
+                    groups.next();
+                    group = &gro.atoms[snap_atom_i..snap_atom_i + group.len() + next.len()];
+                    previous = next;
+                }
+            }
+
             let mol_name = &group[0].mol_name;
             let count = group.len();
 
@@ -563,12 +628,7 @@ impl SnapshotViewer {
             };
             mol.build_adjacency_list();
 
-            // todo: Determine, using type in res or similar, if it's a NA or lipid
-            let mol_type = if is_water(&mol) {
-                MolType::Water
-            } else {
-                MolType::Ligand
-            };
+            let mol_type = gro_molecule_type(group, &mol);
 
             mols.push(ViewerMolecule {
                 mol_type,

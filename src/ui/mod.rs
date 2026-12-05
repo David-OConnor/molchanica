@@ -75,7 +75,7 @@ pub(in crate::ui) const COLOR_ACTIVE_RADIO: Color32 = Color32::LIGHT_BLUE;
 pub(in crate::ui) const _COLOR_ATTENTION: Color32 = Color32::ORANGE;
 
 // Creation, simulation runs etc.
-pub(in crate::ui) const COLOR_ACTION: Color32 = Color32::GOLD;
+pub(crate) const COLOR_ACTION: Color32 = Color32::GOLD;
 pub(in crate::ui) const COLOR_REMOVE: Color32 = Color32::LIGHT_RED;
 
 pub(in crate::ui) const COLOR_AMBER: Color32 = Color32::from_rgb(255, 176, 0);

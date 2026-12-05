@@ -3,6 +3,7 @@ pub mod hartree_qc;
 pub mod orca;
 pub mod runs;
 pub mod rustiq;
+pub mod trajectory;
 pub mod xtb;
 pub mod xtb_qc;
 

@@ -479,10 +479,38 @@ impl XtbJob {
     }
 }
 
+/// GFN0 needs its separately distributed parameter file.
+pub(super) fn gfn0_data_path(command: &mut Command) {
+    if env::var_os("XTBPATH").is_some() {
+        return;
+    }
+
+    if let Ok(exe) = find_executable(Tool::Xtb)
+        && let Some(root) = exe.parent().and_then(Path::parent)
+    {
+        let dir = root.join("share").join("xtb");
+        if dir.join("param_gfn0-xtb.txt").is_file() {
+            command.env("XTBPATH", dir);
+        }
+    }
+}
+
 /// Run xTB to completion, keeping its files. Blocking; call it from a worker thread.
 pub fn run(job: XtbJob, control: &RunControl) -> io::Result<AdapterResult> {
-    let executable = find_executable(Tool::Xtb)?;
-    let directory = create_results_dir("xtb")?;
+    run_in(
+        job,
+        control,
+        create_results_dir("xtb")?,
+        &find_executable(Tool::Xtb)?,
+    )
+}
+
+pub(super) fn run_in(
+    job: XtbJob,
+    control: &RunControl,
+    directory: std::path::PathBuf,
+    executable: &Path,
+) -> io::Result<AdapterResult> {
     control.set_directory(&directory);
 
     fs::write(directory.join(GEOMETRY), &job.xyz)?;
@@ -490,7 +518,11 @@ pub fn run(job: XtbJob, control: &RunControl) -> io::Result<AdapterResult> {
         fs::write(directory.join(XCONTROL), xcontrol)?;
     }
 
-    let mut command = Command::new(&executable);
+    let mut command = Command::new(executable);
+    if job.method == XtbMethod::Gfn0 {
+        gfn0_data_path(&mut command);
+    }
+
     command
         .args(&job.args)
         .current_dir(&directory)
@@ -695,7 +727,7 @@ fn parse_output(text: &str, directory: &Path, method: XtbMethod, elements: &[Str
     }
 
     let orders = wiberg_bond_orders(&directory.join("wbo"));
-    if !orders.is_empty() {
+    if !orders.is_empty() || fs::metadata(directory.join("wbo")).is_ok_and(|m| m.len() == 0) {
         details["wiberg_bond_orders"] = json!(orders);
     }
     if let Some(modes) = frequencies(&report) {

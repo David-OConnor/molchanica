@@ -405,7 +405,14 @@ impl Log {
 
 /// Run axtb to completion, keeping its files. Blocking; call it from a worker thread.
 pub fn run(job: AxtbJob, control: &RunControl) -> io::Result<AdapterResult> {
-    let directory = create_results_dir("axtb")?;
+    run_in(job, control, create_results_dir("axtb")?)
+}
+
+pub(super) fn run_in(
+    job: AxtbJob,
+    control: &RunControl,
+    directory: std::path::PathBuf,
+) -> io::Result<AdapterResult> {
     control.set_directory(&directory);
     fs::write(directory.join(GEOMETRY), &job.xyz)?;
 
@@ -808,9 +815,7 @@ fn report(
                     }
                 }
             }
-            if !pairs.is_empty() {
-                details["wiberg_bond_orders"] = Value::Array(pairs);
-            }
+            details["wiberg_bond_orders"] = Value::Array(pairs);
         }
     }
 

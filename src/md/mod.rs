@@ -92,6 +92,7 @@ impl Drop for DynamicsRun {
 
 #[derive(Default)]
 pub struct MdStateLocal {
+    pub quantum_workflow: crate::quantum_chem::trajectory::Workflow,
     /// MD state, for when running using the Dynamics engine. `None` during a run; the worker owns
     /// it then.
     pub mol_dynamics: Option<MdState>,
@@ -1759,8 +1760,7 @@ pub fn start_md(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdate
     {
         handle_err(
             &mut state.ui,
-            "xTB supports GFN-FF (xTB) only; GFN-FF supports the Dynamics and xTB backends."
-                .into(),
+            "xTB supports GFN-FF (xTB) only; GFN-FF supports the Dynamics and xTB backends.".into(),
         );
 
         return;

@@ -1,0 +1,691 @@
+//! Single-point ligand energies and bond indices along a loaded trajectory.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use dynamics::snapshot::Snapshot;
+use egui::{ComboBox, DragValue, RichText, ScrollArea, Ui};
+use lin_alg::f64::Vec3;
+use mol_defs::molecules::MolType;
+use na_seq::Element;
+
+use super::{
+    axtb_qc, default_threads, orca,
+    xtb_qc::{self, XtbMethod},
+};
+use crate::{
+    external_tools::{RunControl, Tool, find_executable},
+    md::{trajectory::TrajFormat, viewer::ViewerMolecule},
+    state::State,
+    ui::COLOR_ACTION,
+};
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Method {
+    #[default]
+    Axtb,
+    Xtb(XtbMethod),
+    Orca(XtbMethod),
+    Native,
+}
+
+impl Method {
+    fn label(self) -> String {
+        match self {
+            Self::Axtb => "axtb / GFN2-xTB".into(),
+            Self::Xtb(m) => format!("xTB / {}", m.label()),
+            Self::Orca(m) => format!("ORCA / {}", m.label()),
+            Self::Native => "ORCA / GFN2-xTB (native)".into(),
+        }
+    }
+
+    fn index(self) -> &'static str {
+        if self == Self::Native {
+            "Mayer"
+        } else {
+            "Wiberg"
+        }
+    }
+
+    fn calculate(
+        self,
+        geometry: String,
+        dir: &Path,
+        charge: i32,
+        multiplicity: u32,
+        control: &RunControl,
+    ) -> io::Result<(f64, Orders)> {
+        let threads = default_threads();
+        let xtb = |method, path: PathBuf, executable: &Path| {
+            let params = xtb_qc::XtbParams {
+                method,
+                geometry: geometry.clone(),
+                charge,
+                multiplicity,
+                threads,
+                molden: false,
+                ..Default::default()
+            };
+            xtb_qc::run_in(
+                xtb_qc::XtbJob::new(&params, "MD frame", None)?,
+                control,
+                path,
+                executable,
+            )
+        };
+
+        let result = match self {
+            Self::Axtb => {
+                let params = axtb_qc::AxtbParams {
+                    geometry: geometry.clone(),
+                    charge,
+                    multiplicity,
+                    threads,
+                    molden: false,
+                    ..Default::default()
+                };
+                axtb_qc::run_in(
+                    axtb_qc::AxtbJob::new(&params, "MD frame", None)?,
+                    control,
+                    dir.into(),
+                )?
+            }
+            Self::Xtb(m) => xtb(m, dir.into(), &find_executable(Tool::Xtb)?)?,
+            Self::Native | Self::Orca(_) => {
+                let method = match self {
+                    Self::Orca(m) => format!("XTB{}", m.keyword()),
+                    _ => "Native-GFN2-xTB".into(),
+                };
+                let mut params = orca::OrcaParams {
+                    method,
+                    geometry: geometry.clone(),
+                    charge,
+                    multiplicity,
+                    mayer_thresh: 0.01,
+                    ..Default::default()
+                };
+                params.plots.wavefunction = false;
+
+                orca::run_in(
+                    orca::OrcaJob::from_params(&params, "MD frame", None),
+                    control,
+                    dir.into(),
+                )?
+            }
+        };
+        let energy = result.details["energy_hartree"]
+            .as_f64()
+            .filter(|e| e.is_finite())
+            .ok_or_else(|| io::Error::other("Missing single-point energy"))?;
+        let mut details = if let Self::Orca(m) = self {
+            // ORCA removes the external program's wbo file. Repeat the same geometry with that binary.
+            let log = fs::read_to_string(dir.join("input.out"))?;
+            let path = log
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("program call"))
+                .filter_map(|line| line.trim_start().strip_prefix(':'))
+                .find_map(|line| {
+                    line.split_once("input_XTB.xyz")
+                        .map(|(path, _)| path.trim().trim_matches('"'))
+                })
+                .ok_or_else(|| {
+                    io::Error::other("ORCA did not identify its external xTB executable")
+                })?;
+            let executable = Path::new(path);
+            let path = dir.join("bond-indices");
+            fs::create_dir(&path)?;
+            xtb(m, path, executable)?.details
+        } else {
+            result.details
+        };
+        let field = if self == Self::Native {
+            "mayer_bond_orders"
+        } else {
+            "wiberg_bond_orders"
+        };
+        let values: Vec<(usize, usize, f64)> = serde_json::from_value(details[field].take())
+            .map_err(|_| io::Error::other(format!("Missing {} bond indices", self.index())))?;
+
+        Ok((
+            energy,
+            values
+                .into_iter()
+                .map(|(a, b, v)| ((a.min(b), a.max(b)), v))
+                .collect(),
+        ))
+    }
+}
+
+type Pair = (usize, usize);
+type Orders = BTreeMap<Pair, f64>;
+
+struct Frame {
+    number: usize,
+    step: Option<i64>,
+    time: Option<f64>,
+    snapshot: Arc<Snapshot>,
+}
+
+struct Row {
+    number: usize,
+    step: Option<i64>,
+    time: Option<f64>,
+    energy: f64,
+    positions: Vec<Vec3>,
+    orders: Orders,
+}
+
+struct Results {
+    title: String,
+    index: &'static str,
+    directory: PathBuf,
+    atoms: Vec<Element>,
+    rows: Vec<Row>,
+    pairs: Vec<Pair>,
+    shown: BTreeSet<Pair>,
+}
+
+impl Results {
+    fn label(&self, (a, b): Pair) -> String {
+        format!(
+            "{}{}–{}{}",
+            self.atoms[a].to_letter(),
+            a + 1,
+            self.atoms[b].to_letter(),
+            b + 1
+        )
+    }
+
+    fn cells(&self, row: &Row, pairs: &[Pair]) -> Vec<String> {
+        let mut cells = vec![
+            row.number.to_string(),
+            row.step.map_or_else(|| "—".into(), |s| s.to_string()),
+            row.time.map_or_else(|| "—".into(), |t| format!("{t:.5}")),
+            format!("{:.9}", row.energy),
+        ];
+        for &(a, b) in pairs {
+            cells.push(format!(
+                "{:.4}",
+                (row.positions[a] - row.positions[b]).magnitude()
+            ));
+            cells.push(
+                row.orders
+                    .get(&(a, b))
+                    .map_or_else(|| "—".into(), |v| format!("{v:.4}")),
+            );
+        }
+
+        cells
+    }
+
+    fn headers(&self, pairs: &[Pair]) -> Vec<String> {
+        let mut cells = ["Frame", "MD step", "Time (ps)", "Energy (Eh)"]
+            .map(String::from)
+            .to_vec();
+        for &p in pairs {
+            cells.push(format!("{} (Å)", self.label(p)));
+            cells.push(format!("{} {}", self.label(p), self.index));
+        }
+
+        cells
+    }
+
+    fn save(&self, name: &str, pairs: &[Pair]) -> io::Result<PathBuf> {
+        let path = self.directory.join(name);
+        let mut file = io::BufWriter::new(fs::File::create(&path)?);
+        writeln!(file, "# {}", self.title)?;
+        writeln!(file, "{}", self.headers(pairs).join("\t"))?;
+        for row in &self.rows {
+            writeln!(file, "{}", self.cells(row, pairs).join("\t"))?;
+        }
+        file.flush()?;
+
+        Ok(path)
+    }
+}
+
+struct Run {
+    worker: JoinHandle<io::Result<Results>>,
+    done: Arc<AtomicUsize>,
+    total: usize,
+    control: RunControl,
+}
+
+#[derive(Default)]
+pub struct Workflow {
+    molecule: usize,
+    method: Method,
+    stride: Option<usize>,
+    range: Option<(usize, usize)>,
+    charge: i32,
+    unpaired: u32,
+    run: Option<Run>,
+    results: Option<Results>,
+    open: bool,
+    message: String,
+}
+
+pub fn controls(state: &mut State, ui: &mut Ui) {
+    let md = &mut state.volatile.md_local;
+    let viewer = &md.viewer;
+    let Some(set) = viewer.get_active_mol_set() else {
+        return;
+    };
+    if set.range_overlaps || !set.mols.iter().any(|m| m.mol_type == MolType::Peptide) {
+        return;
+    }
+
+    let candidates = set.mols.iter().enumerate().filter(|(_, m)| {
+        matches!(m.mol_type, MolType::Ligand | MolType::NucleicAcid) && m.can_extract()
+    });
+    let Some((first, _)) = candidates.clone().next() else {
+        return;
+    };
+    let workflow = &mut md.quantum_workflow;
+    if !candidates.clone().any(|(i, _)| i == workflow.molecule) {
+        workflow.molecule = first;
+    }
+
+    let last = viewer.snapshots.len() - 1;
+    let name = |m: &ViewerMolecule| format!("{} ({}–{})", m.mol.ident, m.range.0 + 1, m.range.1);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Compute energy and bond orders of a ligand:");
+        ComboBox::from_id_salt("md_qc_molecule")
+            .selected_text(name(&set.mols[workflow.molecule]))
+            .show_ui(ui, |ui| {
+                for (i, m) in candidates {
+                    ui.selectable_value(&mut workflow.molecule, i, name(m));
+                }
+            });
+        ComboBox::from_id_salt("md_qc_method")
+            .selected_text(workflow.method.label())
+            .show_ui(ui, |ui| {
+                for m in [
+                    Method::Axtb,
+                    Method::Xtb(XtbMethod::Gfn0),
+                    Method::Xtb(XtbMethod::Gfn1),
+                    Method::Xtb(XtbMethod::Gfn2),
+                    Method::Orca(XtbMethod::Gfn0),
+                    Method::Orca(XtbMethod::Gfn1),
+                    Method::Orca(XtbMethod::Gfn2),
+                    Method::Native,
+                ] {
+                    ui.selectable_value(&mut workflow.method, m, m.label());
+                }
+            });
+        let stride = workflow.stride.get_or_insert(10);
+        ui.add(
+            DragValue::new(stride)
+                .range(1..=usize::MAX)
+                .prefix("Every ")
+                .suffix(" frames"),
+        );
+        let mut all = workflow.range.is_none();
+        if ui
+            .checkbox(&mut all, "All frames")
+            .on_hover_text("Inclusive range in the loaded frames, numbered from zero.")
+            .changed()
+        {
+            workflow.range = (!all).then_some((0, last));
+        }
+        if let Some((start, end)) = &mut workflow.range {
+            *start = (*start).min(last);
+            *end = (*end).clamp(*start, last);
+            ui.add(DragValue::new(start).range(0..=last).prefix("From "));
+            ui.add(DragValue::new(end).range(*start..=last).prefix("To "));
+        }
+        ui.menu_button("Electronic state", |ui| {
+            ui.add(DragValue::new(&mut workflow.charge).prefix("Charge "));
+            ui.add(
+                DragValue::new(&mut workflow.unpaired)
+                    .range(0..=100)
+                    .prefix("Unpaired electrons "),
+            );
+        });
+        if let Some(run) = &workflow.run {
+            ui.label(format!(
+                "{}/{} frames",
+                run.done.load(Ordering::Relaxed),
+                run.total
+            ));
+            if ui.button("Cancel").clicked() {
+                run.control.cancel();
+            }
+        } else if ui
+            .button(RichText::new("Compute").color(COLOR_ACTION))
+            .on_hover_text("Single points on the selected molecule alone. Supply whole molecules when the trajectory lacks periodic cell data.")
+            .clicked()
+        {
+            let (start, end) = workflow.range.unwrap_or((0, last));
+            let traj = state.trajectories.iter().find(|t| t.ui_active);
+            let frames: Vec<_> = (start..=end)
+                .step_by(*stride)
+                .map(|i| {
+                    let snapshot = viewer.snapshots[i].clone();
+                    let number = traj.map_or(i, |t| t.frame_index(i));
+                    let step =
+                        traj.filter(|t| t.save_interval_steps > 0)
+                            .and_then(|t| match t.format {
+                                TrajFormat::Trr | TrajFormat::Dcd => Some(
+                                    t.start_step as i64 + (number * t.save_interval_steps) as i64,
+                                ),
+                                TrajFormat::InMemory if t.dt > 0. => Some(
+                                    (snapshot.time * t.save_interval_steps as f64 / t.dt as f64)
+                                        .round() as i64,
+                                ),
+                                _ => None,
+                            });
+                    Frame {
+                        number,
+                        step,
+                        time: traj.is_none_or(|t| t.has_times()).then_some(snapshot.time),
+                        snapshot,
+                    }
+                })
+                .collect();
+            let total = frames.len();
+            let mol = set.mols[workflow.molecule].clone();
+            let method = workflow.method;
+            let charge = workflow.charge;
+            let multiplicity = workflow.unpaired + 1;
+            let title = format!(
+                "{} · {} · {} · {} · charge {charge}, multiplicity {multiplicity}",
+                traj.map_or("MD trajectory", |t| &t.display_name),
+                set.name,
+                name(&mol),
+                method.label()
+            );
+            let done = Arc::new(AtomicUsize::new(0));
+            let progress = done.clone();
+            let control = RunControl::default();
+            let signal = control.clone();
+            let worker = thread::spawn(move || {
+                analyze(
+                    frames,
+                    mol,
+                    method,
+                    charge,
+                    multiplicity,
+                    title,
+                    progress,
+                    signal,
+                )
+            });
+            workflow.run = Some(Run {
+                worker,
+                done,
+                total,
+                control,
+            });
+            workflow.message.clear();
+            workflow.results = None;
+            workflow.open = false;
+        }
+        if workflow.results.is_some() && ui.button("Results").clicked() {
+            workflow.open = true;
+        }
+    });
+}
+
+fn analyze(
+    frames: Vec<Frame>,
+    mol: ViewerMolecule,
+    method: Method,
+    charge: i32,
+    multiplicity: u32,
+    title: String,
+    progress: Arc<AtomicUsize>,
+    control: RunControl,
+) -> io::Result<Results> {
+    let directory = orca::create_results_dir("md_quantum_chem_workflows")?;
+    let atoms: Vec<_> = mol.mol.atoms.iter().map(|a| a.element).collect();
+    let electrons = atoms
+        .iter()
+        .map(|a| i64::from(a.atomic_number()))
+        .sum::<i64>()
+        - i64::from(charge);
+    let unpaired = i64::from(multiplicity) - 1;
+    if electrons < unpaired || (electrons - unpaired) % 2 != 0 {
+        return Err(io::Error::other(
+            "The charge and unpaired electron count are incompatible with the selected atoms.",
+        ));
+    }
+
+    let mut neighbors = vec![Vec::new(); atoms.len()];
+    let mut candidates = BTreeSet::new();
+    for bond in &mol.mol.bonds {
+        let (a, b) = (bond.atom_0, bond.atom_1);
+        if a >= atoms.len() || b >= atoms.len() {
+            return Err(io::Error::other("Invalid bond in MD molecule set"));
+        }
+
+        neighbors[a].push(b);
+        neighbors[b].push(a);
+        candidates.insert((a.min(b), a.max(b)));
+    }
+
+    let mut rows = Vec::with_capacity(frames.len());
+    let mut spans = BTreeMap::<Pair, (f64, f64, usize)>::new();
+    for frame in frames {
+        if control.is_abort_requested() {
+            return Err(io::Error::other("Calculation cancelled"));
+        }
+
+        let coordinates = frame
+            .snapshot
+            .atom_posits
+            .get(mol.range.0..mol.range.1)
+            .filter(|p| p.len() == atoms.len())
+            .ok_or_else(|| {
+                io::Error::other(format!("Atom range mismatch in frame {}", frame.number))
+            })?;
+        let mut positions = coordinates.to_vec();
+        if let Some(cell) = &frame.snapshot.cell {
+            let mut visited = vec![false; atoms.len()];
+            for root in 0..atoms.len() {
+                if visited[root] {
+                    continue;
+                }
+
+                visited[root] = true;
+                let mut stack = vec![root];
+                while let Some(a) = stack.pop() {
+                    for &b in &neighbors[a] {
+                        if !visited[b] {
+                            positions[b] =
+                                positions[a] + cell.min_image(coordinates[b] - coordinates[a]);
+                            visited[b] = true;
+                            stack.push(b);
+                        }
+                    }
+                }
+            }
+        }
+        let positions: Vec<Vec3> = positions.into_iter().map(Into::into).collect();
+        if positions
+            .iter()
+            .any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite())
+        {
+            return Err(io::Error::other(format!(
+                "Invalid geometry in frame {}",
+                frame.number
+            )));
+        }
+
+        let geometry = orca::xyz_rows(
+            &atoms
+                .iter()
+                .copied()
+                .zip(positions.iter().copied())
+                .collect::<Vec<_>>(),
+        );
+        let path = directory.join(format!("frame-{}", frame.number));
+        fs::create_dir(&path)?;
+        let (energy, orders) = method
+            .calculate(geometry, &path, charge, multiplicity, &control)
+            .map_err(|e| {
+                io::Error::other(format!("Frame {}: {e}\n{}", frame.number, path.display()))
+            })?;
+        for (&pair, &order) in &orders {
+            if pair.1 >= atoms.len() {
+                return Err(io::Error::other("Invalid atom index in backend output"));
+            }
+
+            let span = spans.entry(pair).or_insert((order, order, 0));
+            span.0 = span.0.min(order);
+            span.1 = span.1.max(order);
+            span.2 += 1;
+            candidates.insert(pair);
+        }
+        rows.push(Row {
+            number: frame.number,
+            step: frame.step,
+            time: frame.time,
+            energy,
+            positions,
+            orders,
+        });
+        progress.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let score = |p: &Pair| {
+        spans.get(p).map_or(
+            0.,
+            |&(low, high, n)| {
+                if n < rows.len() { high } else { high - low }
+            },
+        )
+    };
+    let mut pairs: Vec<_> = candidates.into_iter().collect();
+    pairs.sort_by(|a, b| score(b).total_cmp(&score(a)));
+    let shown = pairs.iter().take(5).copied().collect();
+    let result = Results {
+        title,
+        index: method.index(),
+        directory,
+        atoms,
+        rows,
+        pairs,
+        shown,
+    };
+    result.save("results.tsv", &result.pairs)?;
+
+    Ok(result)
+}
+
+impl Workflow {
+    pub fn show_results(&mut self, ui: &mut Ui) {
+        if self.run.as_ref().is_some_and(|r| r.worker.is_finished()) {
+            let run = self.run.take().unwrap();
+            match run.worker.join().unwrap_or_else(|_| {
+                Err(io::Error::other(
+                    "Quantum chemistry worker stopped unexpectedly",
+                ))
+            }) {
+                Ok(result) => {
+                    self.message =
+                        format!("Saved {}", result.directory.join("results.tsv").display());
+                    self.results = Some(result);
+                }
+                Err(e) => self.message = e.to_string(),
+            }
+            self.open = true;
+        }
+        if self.run.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
+        }
+        if !self.open {
+            return;
+        }
+
+        egui::Window::new("Trajectory energy and bond indices")
+            .open(&mut self.open)
+            .default_width(850.)
+            .show(ui.ctx(), |ui| {
+                ui.label(&self.message);
+                let Some(results) = &mut self.results else {
+                    return;
+                };
+                ui.label(&results.title);
+                ui.horizontal(|ui| {
+                    ui.menu_button("Bonds", |ui| {
+                        ScrollArea::vertical().max_height(280.).show(ui, |ui| {
+                            for &p in &results.pairs {
+                                let mut checked = results.shown.contains(&p);
+                                if ui.checkbox(&mut checked, results.label(p)).changed() {
+                                    if checked {
+                                        results.shown.insert(p);
+                                    } else {
+                                        results.shown.remove(&p);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    if ui.button("Save displayed columns").clicked() {
+                        let pairs = results
+                            .pairs
+                            .iter()
+                            .copied()
+                            .filter(|p| results.shown.contains(p))
+                            .collect::<Vec<_>>();
+                        self.message = match results.save("selected.tsv", &pairs) {
+                            Ok(path) => format!("Saved {}", path.display()),
+                            Err(e) => format!("Save failed: {e}"),
+                        };
+                    }
+                    ui.label("—  Unreported").on_hover_text(
+                        "An omitted index can be below the backend’s reporting threshold.",
+                    );
+                });
+                let pairs: Vec<_> = results
+                    .pairs
+                    .iter()
+                    .copied()
+                    .filter(|p| results.shown.contains(p))
+                    .collect();
+                let headers = results.headers(&pairs);
+                ScrollArea::horizontal().show(ui, |ui| {
+                    egui_extras::TableBuilder::new(ui)
+                        .id_salt(("md_qc_table", &pairs))
+                        .striped(true)
+                        .max_scroll_height(450.)
+                        .columns(egui_extras::Column::auto(), headers.len())
+                        .header(22., |mut header| {
+                            for column in headers {
+                                header.col(|ui| {
+                                    ui.strong(column);
+                                });
+                            }
+                        })
+                        .body(|body| {
+                            body.rows(20., results.rows.len(), |mut row| {
+                                for cell in results.cells(&results.rows[row.index()], &pairs) {
+                                    row.col(|ui| {
+                                        ui.label(cell);
+                                    });
+                                }
+                            });
+                        });
+                });
+            });
+    }
+}
+
+impl Drop for Workflow {
+    fn drop(&mut self) {
+        if let Some(run) = &self.run {
+            run.control.cancel();
+        }
+    }
+}

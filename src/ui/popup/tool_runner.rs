@@ -1039,7 +1039,7 @@ pub(crate) struct ToolWindow {
     kind: ToolWindowKind,
     tool: Tool,
     forms: HashMap<Tool, Form>,
-    receiver: Option<mpsc::Receiver<JobResult>>,
+    receiver: Option<mpsc::Receiver<(JobResult, Duration)>>,
     control: Option<RunControl>,
     started: Option<(Instant, JobAction)>,
     error: Option<String>,
@@ -1289,16 +1289,18 @@ impl ToolWindow {
     /// Returns the Molden file to open when a quick density run finishes.
     pub(crate) fn poll(&mut self) -> Option<Result<PathBuf, String>> {
         let receiver = self.receiver.as_ref()?;
-        let result = match receiver.try_recv() {
+        let (result, elapsed) = match receiver.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return None,
             Err(mpsc::TryRecvError::Disconnected) => {
                 let message = "The worker stopped without returning a result.";
-                if matches!(self.started, Some((_, JobAction::ProjectInput))) {
+                let result = if matches!(self.started, Some((_, JobAction::ProjectInput))) {
                     JobResult::ProjectInput(Err(io::Error::other(message)))
                 } else {
                     JobResult::Run(Err(message.into()))
-                }
+                };
+
+                (result, Duration::ZERO)
             }
         };
 
@@ -1310,7 +1312,6 @@ impl ToolWindow {
         };
 
         let job_name = self.job_name.take();
-        let elapsed = self.started.map(|(started, _)| started.elapsed());
         match result {
             JobResult::Run(Ok(result)) => {
                 if let Some(name) = job_name {
@@ -1324,7 +1325,7 @@ impl ToolWindow {
                     "All raw results are retained on disk."
                 };
 
-                self.results.push((self.tool, result, elapsed));
+                self.results.push((self.tool, result, Some(elapsed)));
                 self.selected_result = self.results.len() - 1;
                 self.preview = first.as_ref().map(|path| preview_text(path));
                 self.selected_file = first;
@@ -1464,10 +1465,12 @@ impl ToolWindow {
         self.message = None;
 
         thread::spawn(move || {
+            let start = Instant::now();
             let result = job();
+            let elapsed = start.elapsed();
             drop(computation);
 
-            let _ = sender.send(result);
+            let _ = sender.send((result, elapsed));
             context.request_repaint();
         });
     }
@@ -2813,11 +2816,15 @@ fn boltz_summary_ui(outputs: &[(String, Result<Value, String>)], ui: &mut Ui) {
 }
 
 /// The athanortools.com page of a run made there.
-/// E.g. "8.4 s", "3m 12s", "2h 05m".
+/// Wall time of the worker job.
 fn duration_label(duration: Duration) -> String {
     let secs = duration.as_secs();
+    if secs < 2 {
+        return format!("{} ms", duration.as_millis());
+    }
+
     if secs < 60 {
-        return format!("{:.1} s", duration.as_secs_f32());
+        return format!("{secs}.{:03} s", duration.subsec_millis());
     }
     if secs < 3_600 {
         return format!("{}m {:02}s", secs / 60, secs % 60);
