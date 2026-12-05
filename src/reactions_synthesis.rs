@@ -220,7 +220,7 @@ impl Default for ProtocolExport {
             .add_save_extension("Markdown", "md");
         Self {
             dialog: FileDialog::with_config(config)
-                .id("synthesis_protocol_save")
+                .id(egui::Id::unique("synthesis_protocol_save"))
                 .title("Save synthesis protocol")
                 .default_save_extension("Markdown"),
             pending: None,
