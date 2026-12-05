@@ -1,13 +1,52 @@
 param(
     # Skip Authenticode signing. Unsigned builds are blocked by Smart App Control, and warned on by
     # SmartScreen, so only use this for local test packages.
-    [switch]$Unsigned
+    [switch]$Unsigned,
+    # Skip the check that this repo and its path deps match their pushed `main`.
+    [switch]$SkipDepCheck
 )
 
 $ErrorActionPreference = "Stop"
 $appName = "molchanica"
 
 . (Join-Path $PSScriptRoot "win_exe_signing.ps1")
+
+# `release_mac.yml` builds the pushed `main` of this repo and of each `[patch.crates-io]` path dep;
+# this script builds their working trees. Fail on any difference, before the Mac build does.
+function Assert-DepsPushed {
+    $workflow = [IO.File]::ReadAllText((Join-Path $PSScriptRoot ".github\workflows\release_mac.yml"))
+    $cargoToml = [IO.File]::ReadAllText((Join-Path $PSScriptRoot "Cargo.toml"))
+    $patch = (($cargoToml -split '(?m)^\[patch\.crates-io\]\s*$')[1] -split '(?m)^\[')[0]
+    $depPaths = [regex]::Matches($patch, '(?m)^\w+\s*=.*\bpath\s*=\s*"([^"]+)"') | ForEach-Object { $_.Groups[1].Value }
+
+    $problems = foreach ($rel in @(".") + $depPaths) {
+        $name = if ($rel -eq ".") { $appName } else { $rel }
+        $dir = Join-Path $PSScriptRoot $rel
+
+        if ($rel -ne "." -and $workflow -notmatch "(?m)^\s*clone\s+\S+\s+$([regex]::Escape($rel))\s*$") {
+            "${name}: not cloned by release_mac.yml"
+        }
+
+        git -C $dir fetch --quiet origin
+        if ($LASTEXITCODE -ne 0) {
+            "${name}: git fetch failed"
+            continue
+        }
+
+        $behind, $ahead = (git -C $dir rev-list --left-right --count "origin/main...HEAD") -split '\s+'
+        if ([int]$ahead -gt 0) { "${name}: $ahead unpushed commit(s)" }
+        if ([int]$behind -gt 0) { "${name}: $behind commit(s) behind origin/main" }
+
+        $dirty = @(git -c core.safecrlf=false -C $dir status --porcelain --untracked-files=no)
+        if ($dirty.Count -gt 0) { "${name}: $($dirty.Count) uncommitted file(s)" }
+    }
+
+    if ($problems) {
+        throw "The macOS release builds pushed code, which differs from this build:`n  $($problems -join "`n  ")`nPush these, or rerun with -SkipDepCheck."
+    }
+}
+
+if (-not $SkipDepCheck) { Assert-DepsPushed }
 
 # The version is defined in one place only: Cargo.toml's `[package] version`. Read it from there,
 # so a release never ships under a version that disagrees with the one the app reports.

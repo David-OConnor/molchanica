@@ -39,8 +39,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # Empty for release events, which check out the release's tag.
-          ref: ${{ inputs.tag }}
+          # Explicit, so a re-run builds where the tag points now. With `ref` empty, checkout
+          # requires the commit the tag pointed to when the run was first triggered.
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Install Rust
         run: |
