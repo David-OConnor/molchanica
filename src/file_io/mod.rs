@@ -79,6 +79,7 @@ enum MolLoad {
     InPlace,
     Restore,
     MdFrame,
+    QcGeometry,
 }
 
 fn complete_small_molecule_hydrogens(mol: &mut MoleculeCommon) {
@@ -1282,6 +1283,23 @@ impl State {
         self.load_mol_to_state_inner(mol, scene, updates, None, MolLoad::InPlace);
     }
 
+    /// Load the calculated atoms and bonds as-is.
+    pub(crate) fn load_qc_geometry_to_state(
+        &mut self,
+        mol: MoleculeSmall,
+        scene: &mut Scene,
+        updates: &mut EngineUpdates,
+        path: &Path,
+    ) {
+        self.load_mol_to_state_inner(
+            MoleculeGeneric::Small(mol),
+            scene,
+            updates,
+            Some(path),
+            MolLoad::QcGeometry,
+        );
+    }
+
     pub(crate) fn load_md_frame_to_state(
         &mut self,
         mol: MoleculeCommon,
@@ -1351,7 +1369,10 @@ impl State {
                 load_peptide(self, scene, m, updates, draw_now)
             }
             MoleculeGeneric::Small(mut mol) => {
-                if mode != MolLoad::MdFrame {
+                if mode == MolLoad::QcGeometry {
+                    mol.common.is_2d = mol.common.posits_are_2d();
+                    place_mol_in_view(&mut mol.common, self, &scene.camera);
+                } else if mode != MolLoad::MdFrame {
                     // Before adding hydrogens: they're placed in 3D, even around flat atoms.
                     mol.common.is_2d = mol.common.posits_are_2d();
                     complete_small_molecule_hydrogens(&mut mol.common);
