@@ -18,7 +18,11 @@ use bio_files::ResidueGeneric;
 use dynamics::{
     ExplicitParams, FfMolType, ForceFieldFamily, HydrogenConstraint, MdConfig, MolDynamics,
     Solvent,
-    params::{FfParamSet, gfnff::GfnffSet},
+    params::{
+        FfParamSet,
+        amber::populate_peptide_ff_and_q,
+        gfnff::{GfnffEngine, GfnffSet},
+    },
 };
 use egui::{Color32, ComboBox, RichText, Ui};
 use mol_defs::molecules::{
@@ -82,7 +86,8 @@ pub fn family_name(family: ForceFieldFamily) -> &'static str {
         ForceFieldFamily::Charmm36 => "CHARMM36m",
         ForceFieldFamily::Opls => "OPLS-AA/L",
         ForceFieldFamily::OplsNucleic => "OPLS-AA/RESP (DNA/RNA)",
-        ForceFieldFamily::Gfnn => "GFN-FF",
+        ForceFieldFamily::Gfnn => "GFN-FF (xTB)",
+        ForceFieldFamily::GfnffNative => "GFN-FF (native)",
         ForceFieldFamily::Custom => "Custom",
     }
 }
@@ -92,7 +97,7 @@ fn charge_type(family: ForceFieldFamily) -> PartialChargeType {
         ForceFieldFamily::Amber => PartialChargeType::Amber,
         ForceFieldFamily::Charmm36 => PartialChargeType::Charmm,
         ForceFieldFamily::Opls | ForceFieldFamily::OplsNucleic => PartialChargeType::Opls,
-        ForceFieldFamily::Gfnn => PartialChargeType::GfnFF,
+        ForceFieldFamily::Gfnn | ForceFieldFamily::GfnffNative => PartialChargeType::GfnFF,
         ForceFieldFamily::Custom => PartialChargeType::Other,
     }
 }
@@ -108,9 +113,13 @@ fn charge_type_if_any(
         .then_some(charge_type)
 }
 
-/// Translate legacy solvent choices to ALPB and apply GFN-FF constraints.
+/// Translate legacy solvent choices to ALPB and apply GFN-FF constraints. Native GFN-FF has no
+/// implicit solvent, so it drops them.
 pub fn configure_gfnff_md(cfg: &mut MdConfig, set: &mut GfnffSet) -> Result<(), String> {
+    let native = set.engine == GfnffEngine::Native;
+
     match &cfg.solvent {
+        _ if native => set.alpb_solvent = None,
         Solvent::None => (),
         Solvent::WaterOpc
         | Solvent::WaterOpcSpecifyMolCount(_)
@@ -121,7 +130,11 @@ pub fn configure_gfnff_md(cfg: &mut MdConfig, set: &mut GfnffSet) -> Result<(), 
         }
     }
 
-    cfg.ff_family = ForceFieldFamily::Gfnn;
+    cfg.ff_family = if native {
+        ForceFieldFamily::GfnffNative
+    } else {
+        ForceFieldFamily::Gfnn
+    };
     cfg.solvent = Solvent::None;
     cfg.barostat_cfg = None;
     cfg.hydrogen_constraint = HydrogenConstraint::Flexible;
@@ -139,6 +152,13 @@ pub fn gfnff_solvent_selector(state: &mut State, ui: &mut Ui, id: &str) {
     else {
         return;
     };
+    if set.engine == GfnffEngine::Native {
+        ui.label("Solvent: vacuum").on_hover_text(
+            "Native GFN-FF has no implicit solvent. Use GFN-FF (xTB) for ALPB solvation.",
+        );
+        return;
+    }
+
     let previous = set.alpb_solvent.clone();
     ui.label("Implicit solvent (ALPB):");
     ComboBox::from_id_salt(id)
@@ -231,9 +251,23 @@ fn amber_annotations(
     specific: &mut HashMap<String, bio_files::md_params::ForceFieldParams>,
     recompute: bool,
 ) -> Result<Vec<Annotation>, String> {
+    let mut atoms: Vec<_> = mol.atoms.iter().map(Atom::to_generic).collect();
+    if kind == FfMolType::Peptide {
+        let templates = set
+            .amber()
+            .and_then(|a| a.peptide_ff_q_map.as_ref())
+            .ok_or("Missing Amber residue templates")?;
+        populate_peptide_ff_and_q(&mut atoms, residues, templates).map_err(|e| e.to_string())?;
+
+        return Ok(atoms
+            .into_iter()
+            .map(|a| (a.force_field_type, a.partial_charge))
+            .collect());
+    }
+
     let input = MolDynamics {
         ff_mol_type: kind,
-        atoms: mol.atoms.iter().map(|a| a.to_generic()).collect(),
+        atoms,
         bonds: mol.bonds.iter().map(|b| b.to_generic()).collect(),
         residues: (!residues.is_empty()).then(|| residues.to_vec()),
         mol_specific_params: specific.get(&mol.ident).cloned(),
@@ -283,7 +317,9 @@ impl ForceFields {
         let Some(set) = self.params.as_mut().and_then(|p| p.gfnff_mut()) else {
             return;
         };
-        if set.executable.is_some() && set.executable != self.resolved_xtb {
+        if set.engine == GfnffEngine::Native
+            || (set.executable.is_some() && set.executable != self.resolved_xtb)
+        {
             return;
         }
 
@@ -305,9 +341,8 @@ impl ForceFields {
         for (topology, result) in completed {
             self.gfnff_jobs.remove(&topology);
             self.gfnff_results.insert(topology, result);
-            self.assignments.retain(|_, a| {
-                a.family != ForceFieldFamily::Gfnn || (a.topology != topology && !a.pending)
-            });
+            self.assignments
+                .retain(|_, a| !a.family.is_gfnff() || (a.topology != topology && !a.pending));
             self.dirty = true;
         }
     }
@@ -433,9 +468,32 @@ impl ForceFields {
                 })
             });
 
+        // Matches the peptide atoms MD includes.
+        let excluded = if kind == FfMolType::Peptide {
+            non_amino_acid_sns(&residues)
+        } else {
+            Default::default()
+        };
+        let in_md = |a: &Atom| {
+            kind != FfMolType::Peptide || (!a.hetero && !excluded.contains(&a.serial_number))
+        };
+
+        let peptide_requires_amber = self.family == ForceFieldFamily::Amber
+            && kind == FfMolType::Peptide
+            && mol.atoms.iter().filter(|a| in_md(a)).any(|a| {
+                a.partial_charge.is_none_or(|q| !q.is_finite())
+                    || a.force_field_type.as_ref().is_none_or(|t| {
+                        amber_data
+                            .parameters(kind)
+                            .is_none_or(|p| !p.mass.contains_key(t))
+                    })
+            });
+
         // Keep Amber annotations for Amber-only analysis copies.
+        let mut amber_error = None;
         let amber = if self.family == ForceFieldFamily::Amber
             && (imported_foreign_types
+                || peptide_requires_amber
                 || (recalculate_charges
                     && matches!(kind, FfMolType::SmallOrganic | FfMolType::Peptide)))
         {
@@ -447,7 +505,10 @@ impl ForceFields {
                 specific,
                 recalculate_charges,
             )
-            .unwrap_or_else(|_| vec![(None, None); mol.atoms.len()])
+            .unwrap_or_else(|e| {
+                amber_error = Some(e);
+                vec![(None, None); mol.atoms.len()]
+            })
         } else if let Some(source) = self.amber.get(&(key.0, topology)) {
             source.clone()
         } else if self.family == ForceFieldFamily::Amber {
@@ -458,22 +519,15 @@ impl ForceFields {
 
         let mut explicit = None;
         let mut atom_serials = Vec::new();
-        let mut error = None;
+        let mut error = amber_error;
         let mut pending = false;
-
-        // Matches the peptide atoms MD includes.
-        let excluded = if kind == FfMolType::Peptide {
-            non_amino_acid_sns(&residues)
-        } else {
-            Default::default()
-        };
-        let in_md = |a: &Atom| {
-            kind != FfMolType::Peptide || (!a.hetero && !excluded.contains(&a.serial_number))
-        };
 
         if self.family == ForceFieldFamily::Amber {
             // Apply only Amber assignments.
-            let applied = recalculate_charges || restoring_amber || imported_foreign_types;
+            let applied = recalculate_charges
+                || restoring_amber
+                || imported_foreign_types
+                || peptide_requires_amber;
             if applied {
                 for (a, (name, q)) in mol.atoms.iter_mut().zip(&amber) {
                     a.force_field_type = name.clone();
@@ -493,10 +547,10 @@ impl ForceFields {
                 .filter(|a| in_md(a))
                 .any(|a| a.force_field_type.is_none() || a.partial_charge.is_none())
             {
-                error = Some(
+                error.get_or_insert_with(|| {
                     "Amber atom types or charges are unavailable; reload or prepare this molecule"
-                        .to_owned(),
-                );
+                        .to_owned()
+                });
             }
         } else {
             let input = MolDynamics {
@@ -528,7 +582,7 @@ impl ForceFields {
                     .collect(),
                 ..input
             };
-            let result = if self.family == ForceFieldFamily::Gfnn {
+            let result = if self.family.is_gfnff() {
                 if let Some(result) = self.gfnff_results.get(&topology) {
                     Some(result.clone())
                 } else if self.gfnff_jobs.contains_key(&topology) || self.gfnff_jobs.len() >= 2 {
@@ -716,7 +770,7 @@ impl ForceFields {
 
 impl State {
     pub fn sync_gfnff_md_config(&mut self) -> Result<(), String> {
-        if self.force_fields.family != ForceFieldFamily::Gfnn {
+        if !self.force_fields.family.is_gfnff() {
             return Ok(());
         }
 
@@ -736,10 +790,9 @@ impl State {
             self.ui.ff_params.gfnff_job = None;
         }
 
-        if !matches!(
-            self.to_save.md.backend,
-            crate::md::MdBackend::Dynamics | crate::md::MdBackend::xTb
-        ) {
+        let xtb_md = self.force_fields.family == ForceFieldFamily::Gfnn
+            && self.to_save.md.backend == crate::md::MdBackend::xTb;
+        if !xtb_md {
             self.to_save.md.backend = crate::md::MdBackend::Dynamics;
         }
 
@@ -751,7 +804,7 @@ impl State {
     pub fn check_md_force_fields(&self) -> Result<(), String> {
         if matches!(
             self.force_fields.family,
-            ForceFieldFamily::Amber | ForceFieldFamily::Gfnn
+            ForceFieldFamily::Amber | ForceFieldFamily::Gfnn | ForceFieldFamily::GfnffNative
         ) {
             return Ok(());
         }
@@ -866,13 +919,17 @@ impl State {
         cfg.lj_cutoff = preset.lj_cutoff;
         cfg.lj_modifier = preset.lj_modifier;
         cfg.water_model = None;
-        if family == ForceFieldFamily::Gfnn {
+        if family.is_gfnff() {
             cfg.solvent = preset.solvent;
             cfg.barostat_cfg = None;
             cfg.hydrogen_constraint = preset.hydrogen_constraint;
             cfg.overrides.skip_counterion_insertion = true;
-            self.to_save.md.backend = MdBackend::xTb;
-        } else if previous_family == ForceFieldFamily::Gfnn {
+            self.to_save.md.backend = if family == ForceFieldFamily::Gfnn {
+                MdBackend::xTb
+            } else {
+                MdBackend::Dynamics
+            };
+        } else if previous_family.is_gfnff() {
             cfg.overrides.skip_counterion_insertion = false;
             if self.to_save.md.backend == crate::md::MdBackend::xTb {
                 self.to_save.md.backend = crate::md::MdBackend::Dynamics;
@@ -1013,6 +1070,7 @@ pub fn selector(state: &mut State, ui: &mut Ui, id: &str, compact: bool, md_only
                 ForceFieldFamily::Opls,
                 ForceFieldFamily::OplsNucleic,
                 ForceFieldFamily::Gfnn,
+                ForceFieldFamily::GfnffNative,
             ] {
                 ui.selectable_value(&mut family, value, family_name(value));
             }
@@ -1088,7 +1146,7 @@ pub fn selector(state: &mut State, ui: &mut Ui, id: &str, compact: bool, md_only
         ui.label("Preparing GFN-FF…");
         ui.request_repaint_after(std::time::Duration::from_millis(50));
     }
-    if state.force_fields.family == ForceFieldFamily::Gfnn
+    if state.force_fields.family.is_gfnff()
         && has_errors
         && ui.small_button("Retry GFN-FF").clicked()
     {

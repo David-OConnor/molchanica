@@ -77,7 +77,7 @@ impl Drop for XtbRun {
 
 fn prepare_input(state: &State) -> io::Result<PreparedInput> {
     if state.force_fields.family != ForceFieldFamily::Gfnn {
-        return Err(io::Error::other("The xTB backend requires GFN-FF."));
+        return Err(io::Error::other("The xTB backend requires GFN-FF (xTB)."));
     }
 
     let cfg = &state.to_save.md.config;

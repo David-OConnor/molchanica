@@ -500,7 +500,10 @@ impl HartreeParams {
             return (self.memory_gib as f64 * 1024_f64.powi(3)) as u64;
         }
 
-        let mut system = sysinfo::System::new();
+        let Ok(mut system) = sysinfo::System::new() else {
+            return 0;
+        };
+
         system.refresh_memory();
 
         system.available_memory() / 4 * 3

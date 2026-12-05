@@ -30,6 +30,7 @@ use super::{
     flex_lists::{self, PageLists},
     quantum_chem::{
         self, GeometryFrom, PythonPreview, QcRequest,
+        axtb::AxtbForm,
         hartree::HartreeForm,
         orca::{GeometrySources, OrcaForm},
         rustiq::RustiqForm,
@@ -192,6 +193,7 @@ impl ToolWindowKind {
                 Tool::PyScf,
                 Tool::Orca,
                 Tool::Xtb,
+                Tool::Axtb,
                 Tool::RustIq,
                 Tool::Hartree,
             ],
@@ -1066,6 +1068,7 @@ pub(crate) struct ToolWindow {
     pub(super) orca: OrcaForm,
     /// The xTB backend's form, for the quantum chemistry window.
     pub(super) xtb: XtbForm,
+    pub(super) axtb: AxtbForm,
     pub(super) rustiq: RustiqForm,
     pub(super) hartree: HartreeForm,
     /// For the quantum chemistry window, which sets it each frame.
@@ -1116,6 +1119,7 @@ impl ToolWindow {
             footer_height: 0.,
             orca: OrcaForm::default(),
             xtb: XtbForm::default(),
+            axtb: AxtbForm::default(),
             rustiq: RustiqForm::default(),
             hartree: HartreeForm::default(),
             sources: GeometrySources::default(),
@@ -1134,7 +1138,7 @@ impl ToolWindow {
                 // ORCA runs in parallel only through MPI.
                 Tool::Orca if !crate::quantum_chem::orca::parallel_ready() => 1,
                 // Small molecules run fastest on few threads.
-                Tool::Xtb => crate::quantum_chem::default_threads().min(8),
+                Tool::Xtb | Tool::Axtb => crate::quantum_chem::default_threads().min(8),
                 _ => crate::quantum_chem::default_threads(),
             }
         }
@@ -1154,6 +1158,7 @@ impl ToolWindow {
 
         self.orca.params.nprocs = self.threads[&Tool::Orca];
         self.xtb.params.threads = self.threads[&Tool::Xtb];
+        self.axtb.params.threads = self.threads[&Tool::Axtb];
         self.rustiq.params.threads = self.threads[&Tool::RustIq];
         self.hartree.params.threads = self.threads[&Tool::Hartree];
 
@@ -1166,6 +1171,7 @@ impl ToolWindow {
         let mut current = vec![
             (Tool::Orca, self.orca.params.nprocs),
             (Tool::Xtb, self.xtb.params.threads),
+            (Tool::Axtb, self.axtb.params.threads),
             (Tool::RustIq, self.rustiq.params.threads),
             (Tool::Hartree, self.hartree.params.threads),
         ];
@@ -1516,6 +1522,10 @@ impl ToolWindow {
         }
         if self.tool == Tool::Xtb {
             self.draw_xtb(remote, ui);
+            return None;
+        }
+        if self.tool == Tool::Axtb {
+            self.draw_axtb(remote, ui);
             return None;
         }
         if self.tool == Tool::RustIq {
@@ -1911,6 +1921,25 @@ impl ToolWindow {
         }
     }
 
+    /// The axtb backend's form and controls.
+    fn draw_axtb(&mut self, remote: bool, ui: &mut Ui) {
+        let busy = self.busy();
+        self.progress_ui(ui);
+
+        ui.add_enabled_ui(!busy, |ui| {
+            let use_geometry =
+                quantum_chem::axtb::form_ui(&mut self.axtb, &self.sources, self.footer_height, ui);
+            if let Some(from) = use_geometry {
+                self.request = Some(QcRequest::AxtbGeometry(from));
+            }
+        });
+
+        let not_ready = self.axtb.not_ready();
+        if self.local_footer(remote, busy, not_ready, ui) {
+            self.request = Some(QcRequest::AxtbRun);
+        }
+    }
+
     /// The Hartree backend's form and controls.
     fn draw_hartree(&mut self, remote: bool, ui: &mut Ui) {
         let busy = self.busy();
@@ -2163,10 +2192,10 @@ impl ToolWindow {
                 match AdapterResult::load(path.parent().unwrap_or(Path::new(".")).to_owned()) {
                     Ok(mut result) => {
                         let saved_slug = result.details.get("tool_slug").and_then(Value::as_str);
-                        // RustiQ and Hartree are built in, so not in `Tool::ALL`.
+                        // axtb, RustiQ, and Hartree are built in, so not in `Tool::ALL`.
                         let tool = Tool::ALL
                             .into_iter()
-                            .chain([Tool::RustIq, Tool::Hartree])
+                            .chain([Tool::Axtb, Tool::RustIq, Tool::Hartree])
                             .find(|candidate| Some(candidate.spec().catalog_slug) == saved_slug)
                             .unwrap_or(tool);
                         if tool == Tool::Orca && result.details["scan_peak"].is_null() {
@@ -2370,6 +2399,17 @@ impl ToolWindow {
             if let Some(request) = quantum_chem::bond_orders::xtb_ui(&result.details, ui) {
                 self.request = Some(request);
             }
+        }
+        if *tool == Tool::Axtb {
+            if let Some(apply) =
+                quantum_chem::orca::summary_ui(&result.details, "axtb calculation", lists, ui)
+            {
+                self.request = Some(QcRequest::Apply(apply));
+            }
+            if let Some(request) = quantum_chem::bond_orders::xtb_ui(&result.details, ui) {
+                self.request = Some(request);
+            }
+            quantum_chem::axtb::details_ui(&result.details, lists, ui);
         }
         if *tool == Tool::RustIq {
             if let Some(apply) =
@@ -2747,6 +2787,7 @@ fn output_label(tool: Tool, result: &AdapterResult, path: &Path) -> String {
     let native_label = match tool {
         Tool::Orca => Some(quantum_chem::orca::output_name(path)),
         Tool::Xtb => Some(quantum_chem::xtb::output_name(path)),
+        Tool::Axtb => Some(quantum_chem::axtb::output_name(path)),
         Tool::RustIq => Some(quantum_chem::rustiq::output_name(path)),
         Tool::Hartree => Some(quantum_chem::hartree::output_name(path)),
         _ => None,
@@ -2815,6 +2856,9 @@ fn primary_file(tool: Tool, result: &AdapterResult) -> Option<PathBuf> {
     }
     if tool == Tool::Xtb {
         return quantum_chem::xtb::primary_file(&result.details, &result.files);
+    }
+    if tool == Tool::Axtb {
+        return quantum_chem::axtb::primary_file(&result.details, &result.files);
     }
     if tool == Tool::RustIq {
         return quantum_chem::rustiq::primary_file(&result.files);
@@ -3518,7 +3562,7 @@ fn molecules(
     use_sequence: &mut Option<(SequenceTarget, usize)>,
     ui: &mut Ui,
 ) {
-    let editor_id = ui.id().with("molecule_json_editor");
+    let editor_id = ui.scope_id().with("molecule_json_editor");
     let mut raw = ui.data_mut(|data| data.get_temp::<bool>(editor_id).unwrap_or(false));
     ui.checkbox(&mut raw, "Edit molecules as JSON");
     ui.data_mut(|data| data.insert_temp(editor_id, raw));

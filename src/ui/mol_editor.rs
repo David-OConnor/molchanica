@@ -57,7 +57,7 @@ pub const ATOM_SN_LABEL_COLOR: (u8, u8, u8, u8) = (40, 220, 255, 255);
 /// modified shortcuts alone. Consuming a press prevents it from activating twice in a frame.
 fn edit_hotkey_pressed(ui: &Ui, key: Key) -> bool {
     let transforming = ui.ctx().data(|data| {
-        data.get_temp::<bool>(egui::Id::new("editor_transform_active"))
+        data.get_temp::<bool>(egui::Id::unique("editor_transform_active"))
             .unwrap_or(false)
     });
     if ui.ctx().text_edit_focused()
@@ -175,7 +175,7 @@ pub(in crate::ui) fn editor(
 ) {
     ui.ctx().data_mut(|data| {
         data.insert_temp(
-            egui::Id::new("editor_transform_active"),
+            egui::Id::unique("editor_transform_active"),
             state.volatile.mol_manip.mode != ManipMode::None,
         )
     });

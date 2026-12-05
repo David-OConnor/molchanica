@@ -702,7 +702,7 @@ pub(crate) fn sidebar(
         };
 
         let drag = (
-            Id::new(("volume_drag", i)),
+            Id::unique(("volume_drag", i)),
             DraggedVolume(i),
             "Drag up or down to rearrange volume maps.",
         );

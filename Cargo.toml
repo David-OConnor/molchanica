@@ -8,19 +8,19 @@ edition = "2024"
 
 [dependencies]
 graphics = { version = "0.6.9", features = ["app_utils"] }
-egui = "0.36.2"
+egui = "0.37.0"
 # Offscreen publication rendering, using the same GPU stack as the interactive engine.
 wgpu = "30.0.1"
-egui-wgpu = "0.36.2"
+egui-wgpu = "0.37.0"
 
 pollster = "1.0"
 png = "0.18"
 # ChEBI supplies molecular diagrams as SVG, with atom labels already outlined.
-egui_extras = { version = "0.36.2", default-features = false, features = ["svg"] }
+egui_extras = { version = "0.37.0", default-features = false, features = ["svg"] }
 
 #egui_tiles = "0.12.0" # For layouts etc. Experimenting
-egui-file-dialog = "0.15.0" #  For file dialogs.
-egui_plot = "0.37.0"  # For Rama plots
+egui-file-dialog = "0.16.0" #  For file dialogs.
+egui_plot = "0.38.0"  # For Rama plots
 
 # My own libraries here, many of which were designed specilfically for use
 # with Molchanica.
@@ -40,19 +40,26 @@ mol_defs = { version = "0.1.1", features = ["render"] }
 #adme = { path = "../adme", optional = true }
 #synthesis = { path = "../synthesis", optional = true }
 
-# Native Hartree–Fock and MP2, for the quantum chemistry window. Pre-release, so pinned.
-rustiq-chem-core = "=0.1.0-beta.2"
 # For RustiQ: its runfiles are TOML, its MP2 memory limit a byte size, and its basis sets are
 # downloaded from the Basis Set Exchange. All three are already in the dependency tree.
 toml = "1.1"
 bytesize = "2.7"
-ureq = "3.5"
+ureq = "3.6"
+
+
+# Rust-native quantum chemistry libraries here
 # Native HF, DFT, MP2, and coupled cluster, for the quantum chemistry window.
 hartree = "0.2.3"
+# Native Hartree–Fock and MP2, for the quantum chemistry window. Pre-release, so pinned.
+rustiq-chem-core = "=0.1.0-beta.2"
+# axtb: GFN2-xTB, for the quantum chemistry window. Alternative to calling the `xTB` executable.
+# No features needed: its only one, `bench-internals`, is for its own benchmarks.
+axtb = "0.2"
+
+# todo: Consider also tblite??
 
 # Shared updater for the About popup, without the optional `gui` feature.
 software_manager = "0.1.2"
-
 
 # For loading and saving config
 bincode = "2.0.1"
@@ -97,7 +104,7 @@ nvml-wrapper = { version = "0.13", optional = true }
 rodio = { version = "0.23", optional = true }  # For sonification of bonds etc.
 webbrowser = "1.2"  # For opening links, e.g. from the remote DBs
 # Available system memory, for sizing MD trajectory loads. Already a dep of egui-file-dialog.
-sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 
 # We use these when developing locally to reduce friction.

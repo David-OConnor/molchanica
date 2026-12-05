@@ -12,7 +12,7 @@ type Run = fn(&mut State, &mut Scene, &mut EngineUpdates, &Context);
 
 pub(super) fn show(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates, ui: &mut Ui) {
     // egui keeps the modal's input layer active for one frame after closing.
-    let request_id = Id::new(FOCUS_REQUEST_ID);
+    let request_id = Id::unique(FOCUS_REQUEST_ID);
     if let Some(field) = ui.data(|data| data.get_temp::<Id>(request_id)) {
         if ui.memory(|mem| mem.top_modal_layer().is_none()) {
             ui.data_mut(|data| data.remove::<Id>(request_id));
@@ -22,7 +22,7 @@ pub(super) fn show(state: &mut State, scene: &mut Scene, updates: &mut EngineUpd
         }
     }
 
-    let chosen = action_search::show(ui, Id::new("primary_palette"), "Actions", || {
+    let chosen = action_search::show(ui, Id::unique("primary_palette"), "Actions", || {
         commands(state)
     });
     if let Some(run) = chosen {
@@ -31,7 +31,7 @@ pub(super) fn show(state: &mut State, scene: &mut Scene, updates: &mut EngineUpd
 }
 
 fn focus_after_close(ctx: &Context, field: &str) {
-    ctx.data_mut(|data| data.insert_temp(Id::new(FOCUS_REQUEST_ID), Id::new(field)));
+    ctx.data_mut(|data| data.insert_temp(Id::unique(FOCUS_REQUEST_ID), Id::unique(field)));
 }
 
 fn commands(state: &State) -> Vec<action_search::Command<Run>> {

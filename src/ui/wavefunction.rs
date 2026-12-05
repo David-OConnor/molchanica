@@ -221,7 +221,7 @@ fn controls(item: &mut Item, ui: &mut Ui) -> bool {
     ));
 
     // Fill the window, leaving room for the controls below (measured last frame).
-    let below_id = ui.id().with("below_coefficients");
+    let below_id = ui.scope_id().with("below_coefficients");
     let below = ui.data(|d| d.get_temp(below_id)).unwrap_or(170.);
     egui::ScrollArea::vertical()
         .max_height((ui.available_height() - below).max(80.))
@@ -341,7 +341,7 @@ pub(in crate::ui) fn sidebar(state: &mut State, ui: &mut Ui) {
         };
 
         let drag = (
-            Id::new(("wavefunction_drag", i)),
+            Id::unique(("wavefunction_drag", i)),
             DraggedWavefunction(i),
             "Drag up or down to rearrange wavefunctions.",
         );
@@ -439,7 +439,7 @@ pub(in crate::ui) fn update(
 
         let mut open = true;
         let plot = egui::Window::new(format!("Orbital coefficients · {}", item.title()))
-            .id(Id::new(("orbitals", &item.path)))
+            .id(Id::unique(("orbitals", &item.path)))
             .default_height(640.)
             .open(&mut open)
             .show(ctx, |ui| controls(item, ui))

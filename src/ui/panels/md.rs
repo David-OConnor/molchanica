@@ -165,14 +165,15 @@ pub fn md_setup(
             ui.add_space(COL_SPACING / 2.);
             force_field_cfg(state, ui);
 
-            let gfnff = state.force_fields.family == ForceFieldFamily::Gfnn;
+            let gfnff = state.force_fields.family.is_gfnff();
+            let xtb_gfnff = state.force_fields.family == ForceFieldFamily::Gfnn;
 
             ui.add_space(COL_SPACING / 2.);
             ui.label("Backend:");
 
             // GROMACS can't run GFN-FF.
             let mut backends = vec![MdBackend::Dynamics];
-            if gfnff && state.force_fields.params.as_ref().and_then(|p| p.gfnff()).is_some() {
+            if xtb_gfnff && state.force_fields.params.as_ref().and_then(|p| p.gfnff()).is_some() {
                 backends.push(MdBackend::xTb);
             }
             if !gfnff || state.volatile.md_local.gromacs_setup.uses_files() || using_native_mdp(state) {
@@ -195,8 +196,10 @@ pub fn md_setup(
                         }
                     })
                     .response
-                    .on_hover_text(if gfnff {
+                    .on_hover_text(if xtb_gfnff {
                         "Use the Dynamics integrator or xTB's native MD engine."
+                    } else if gfnff {
+                        "Native GFN-FF runs on the Dynamics integrator."
                     } else {
                         "Select the MD engine. GROMACS requires an installed executable."
                     });
@@ -269,7 +272,7 @@ pub fn md_setup(
             ui.horizontal_wrapped(|ui| {
                 integrator_cfg(state, ui);
 
-                if state.force_fields.family != ForceFieldFamily::Gfnn {
+                if !state.force_fields.family.is_gfnff() {
                     ui.add_space(COL_SPACING / 2.);
                     ui.label("Cutoffs (Å).").on_hover_text(help);
                     num_field(&mut state.to_save.md.config.coulomb_cutoff, "Coulomb:", 34, ui);
@@ -503,7 +506,7 @@ fn run_picker(
 
 /// Section for integrator config, various modelling parameters etc
 fn integrator_cfg(state: &mut State, ui: &mut Ui) {
-    let gfnff = state.force_fields.family == ForceFieldFamily::Gfnn;
+    let gfnff = state.force_fields.family.is_gfnff();
 
     if state.to_save.md.backend == MdBackend::xTb {
         preparation_cfg(state, ui);
@@ -597,7 +600,7 @@ fn integrator_cfg(state: &mut State, ui: &mut Ui) {
 }
 
 fn preparation_cfg(state: &mut State, ui: &mut Ui) {
-    let gfnff = state.force_fields.family == ForceFieldFamily::Gfnn;
+    let gfnff = state.force_fields.family.is_gfnff();
 
     if gfnff {
         crate::md::force_fields::gfnff_solvent_selector(state, ui, "md_gfnff_solvent");
@@ -645,7 +648,7 @@ fn preparation_cfg(state: &mut State, ui: &mut Ui) {
 pub(super) fn time_step(state: &mut State, ui: &mut Ui) {
     let help = if state.to_save.md.backend == MdBackend::xTb {
         "xTB time step in ps. xTB recommends 0.002 ps with a hydrogen mass of 4 u and SHAKE off."
-    } else if state.force_fields.family == ForceFieldFamily::Gfnn {
+    } else if state.force_fields.family.is_gfnff() {
         "Simulation time step in picoseconds. GFN-FF H bonds are flexible; large steps may be unstable."
     } else {
         "Simulation time step in picoseconds."
@@ -779,7 +782,7 @@ fn temp_pressure(state: &mut State, ui: &mut Ui) {
     // ui.checkbox(&mut state.to_save.md.config.zero_com_drift, "Zero drift")
     //     .on_hover_text("Zero the center-of-mass of items in the simulation.");
 
-    if state.force_fields.family == ForceFieldFamily::Gfnn {
+    if state.force_fields.family.is_gfnff() {
         ui.label("Nonperiodic; no barostat");
 
         return;

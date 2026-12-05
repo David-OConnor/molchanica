@@ -330,7 +330,7 @@ fn mol_picker_one(
         ui.horizontal(|ui| {
             drag_handle(
                 ui,
-                Id::new(("mol_picker_drag", mol_type as u8, i_mol)),
+                Id::unique(("mol_picker_drag", mol_type as u8, i_mol)),
                 DraggedMol(mol_type, i_mol),
                 "Drag up or down to rearrange molecules.",
             );

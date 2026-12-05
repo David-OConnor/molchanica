@@ -42,6 +42,8 @@ pub enum Tool {
     /// Hartree's HF, DFT, MP2, and coupled cluster, compiled in. Not in [`Self::ALL`], as with
     /// [`Self::RustIq`].
     Hartree,
+    /// axtb's GFN2-xTB, compiled in. Not in [`Self::ALL`], as with [`Self::RustIq`].
+    Axtb,
 }
 
 impl Tool {
@@ -198,11 +200,23 @@ const HARTREE: LibraryInfo = LibraryInfo {
     license_details: "MIT or Apache-2.0.",
 };
 
+const AXTB: LibraryInfo = LibraryInfo {
+    name: "axtb (GFN2-xTB)",
+    summary: "GFN2-xTB, in Rust. Built in; no xTB install.",
+    links: &[
+        ("API", "https://docs.rs/axtb"),
+        ("Source", "https://github.com/atomsforhumanity/axtb"),
+    ],
+    license: License::Lgpl3OrLater,
+    license_details: "LGPL-3.0-or-later.",
+};
+
 impl ToolSpec {
     fn library(&self) -> Option<&'static LibraryInfo> {
         match self.tool {
             Tool::RustIq => Some(&RUSTIQ),
             Tool::Hartree => Some(&HARTREE),
+            Tool::Axtb => Some(&AXTB),
             _ => None,
         }
     }
@@ -770,6 +784,24 @@ pub static REGISTRY: &[ToolSpec] = &[
     ToolSpec {
         tool: Tool::Hartree,
         catalog_slug: "hartree",
+        kind: ToolKind::Library,
+        adapter: ToolAdapter::External,
+        executable: "",
+        exe_override_env: None,
+        root_override_env: None,
+        bundle_root_override_env: None,
+        bundle_subdir: None,
+        required_assets: &[],
+        molchanica_managed: false,
+        install_hint: "Built into Molchanica.",
+        version_args: &[],
+        version_marker: "",
+        slow_probe: false,
+    },
+    // GFN2-xTB in the quantum chemistry window; see `quantum_chem::axtb_qc`.
+    ToolSpec {
+        tool: Tool::Axtb,
+        catalog_slug: "axtb",
         kind: ToolKind::Library,
         adapter: ToolAdapter::External,
         executable: "",

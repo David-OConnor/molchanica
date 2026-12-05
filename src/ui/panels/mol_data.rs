@@ -507,6 +507,10 @@ pub(in crate::ui) fn selected_data(state: &State, selection: &Selection, ui: &mu
                             label!(ui, format!("Ch: {}", ch_name), Color32::WHITE);
                         }
                     }
+
+                    if res.active_site {
+                        label!(ui, "Active site", Color32::WHITE);
+                    }
                 }
             }
             Selection::Residues(sel_is) => {
@@ -1110,11 +1114,8 @@ pub(in crate::ui) fn display_mol_data(
                         "Quick elec ρ",
                         COLOR_ACTION,
                         "Calculate and open the total electron density at the current geometry, \
-                        using the first installed backend of:\n\n\
-                        • xTB: GFN2-xTB single point. Fastest. Minimal valence basis, so core \
-                        electrons aren't included.\n\
-                        • Psi4: PBE0/def2-SVP single point.\n\
-                        • ORCA: PBE0/def2-SVP single point.\n\n\
+                        from a GFN2-xTB single point: with xTB if installed, else the built-in \
+                        axtb. Minimal valence basis, so core electrons aren't included.\n\n\
                         Neutral charge."
                     )
                     .clicked();

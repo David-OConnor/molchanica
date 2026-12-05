@@ -1,3 +1,4 @@
+pub mod axtb_qc;
 pub mod hartree_qc;
 pub mod orca;
 pub mod rustiq;
@@ -17,6 +18,7 @@ pub fn default_threads() -> u32 {
 
     *THREADS.get_or_init(|| {
         let cores = System::physical_core_count()
+            .ok()
             .or_else(|| thread::available_parallelism().ok().map(|n| n.get()))
             .unwrap_or(1);
 

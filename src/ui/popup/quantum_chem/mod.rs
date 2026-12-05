@@ -1,7 +1,8 @@
 //! The quantum chemistry window. Psi4 and PySCF run through the shared tool runner; ORCA, xTB,
-//! RustiQ, and Hartree through their own forms ([`orca`], [`xtb`], [`rustiq`], [`hartree`]) and
-//! the same runner's progress, history, and results browser.
+//! axtb, RustiQ, and Hartree through their own forms ([`orca`], [`xtb`], [`axtb`], [`rustiq`],
+//! [`hartree`]) and the same runner's progress, history, and results browser.
 
+pub(super) mod axtb;
 pub(super) mod bond_orders;
 pub(super) mod hartree;
 pub(super) mod orca;
@@ -19,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bio_files::{orca::basis_sets::BasisSet, xyz::Xyz};
+use bio_files::xyz::Xyz;
 use egui::{
     CollapsingHeader, Color32, ComboBox, DragValue, Grid, Id, RichText, TextBuffer, TextEdit,
     TextFormat, TextStyle, Ui, text::LayoutJob,
@@ -46,16 +47,14 @@ use crate::{
     external_tools::{
         self, RunControl, Tool,
         remote::ComputeTarget,
-        shared_adapter::{self, AdapterResult},
-        tool_form::{FieldOption, FormContract, FormField},
+        shared_adapter::AdapterResult,
+        tool_form::{FieldOption, FormField},
     },
     quantum_chem::{
         KCAL_PER_HARTREE,
+        axtb_qc::{AxtbJob, AxtbParams, AxtbTask},
         hartree_qc::HartreeJob,
-        orca::{
-            Choice, MolTarget, OrcaJob, OrcaParams, OrcaTask, overridden, read_xyz_positions,
-            xyz_rows,
-        },
+        orca::{Choice, MolTarget, OrcaJob, overridden, read_xyz_positions, xyz_rows},
         rustiq::RustiqJob,
         xtb_qc::{XtbJob, XtbMethod, XtbParams, XtbTask},
     },
@@ -65,11 +64,12 @@ use crate::{
 };
 
 /// The backends this window offers.
-const BACKENDS: [Tool; 6] = [
+const BACKENDS: [Tool; 7] = [
     Tool::Psi4,
     Tool::PyScf,
     Tool::Orca,
     Tool::Xtb,
+    Tool::Axtb,
     Tool::RustIq,
     Tool::Hartree,
 ];
@@ -96,6 +96,9 @@ pub(super) enum QcRequest {
     /// Put these molecules' atoms in the xTB geometry.
     XtbGeometry(GeometryFrom),
     XtbRun,
+    /// Put these molecules' atoms in the axtb geometry.
+    AxtbGeometry(GeometryFrom),
+    AxtbRun,
     /// Put these molecules' atoms in the RustiQ geometry.
     RustiqGeometry(GeometryFrom),
     RustiqRun,
@@ -174,7 +177,10 @@ pub(super) fn window(
     }
 
     if state.to_save.quantum_compute_target == ComputeTarget::Remote {
-        if matches!(tool, Tool::Orca | Tool::Xtb | Tool::RustIq | Tool::Hartree) {
+        if matches!(
+            tool,
+            Tool::Orca | Tool::Xtb | Tool::Axtb | Tool::RustIq | Tool::Hartree
+        ) {
             ui.label(
                 RichText::new(format!(
                     "{tool} isn't available remotely. Set Compute to Local to run it."
@@ -346,17 +352,12 @@ fn geometry(state: &State, from: GeometryFrom) -> Result<Geometry, &'static str>
     })
 }
 
-/// Runs on the first installed backend, fastest first: xTB (GFN2), then Psi4 and ORCA (PBE0/def2-SVP).
+/// Runs GFN2-xTB: with xTB if installed, else with the built-in axtb.
 pub(in crate::ui) fn start_quick_density(state: &mut State, ui: &Ui) {
-    let Some(tool) = [Tool::Xtb, Tool::Psi4, Tool::Orca]
-        .into_iter()
-        .find(|&tool| external_tools::is_installed(tool))
-    else {
-        handle_err(
-            &mut state.ui,
-            "Install xTB, Psi4, or ORCA to create electron density".into(),
-        );
-        return;
+    let tool = if external_tools::is_installed(Tool::Xtb) {
+        Tool::Xtb
+    } else {
+        Tool::Axtb
     };
 
     if state.ui.tool_windows.quantum_chem().busy() {
@@ -376,10 +377,10 @@ pub(in crate::ui) fn start_quick_density(state: &mut State, ui: &Ui) {
     };
 
     // As the quantum chemistry window sets them.
-    let xtb_threads = state
+    let threads = state
         .to_save
         .quantum_threads
-        .get(&Tool::Xtb)
+        .get(&tool)
         .copied()
         .unwrap_or_else(|| crate::quantum_chem::default_threads().min(8));
 
@@ -393,61 +394,43 @@ pub(in crate::ui) fn start_quick_density(state: &mut State, ui: &Ui) {
         activity,
         name,
         JobAction::QuickDensity,
-        move |control| run_quick_density(tool, geometry, xtb_threads, control),
+        move |control| run_quick_density(tool, geometry, threads, control),
     );
 }
 
+/// GFN2-xTB with `tool`: xTB, or axtb.
 fn run_quick_density(
     tool: Tool,
     geometry: Geometry,
-    xtb_threads: u32,
+    threads: u32,
     control: &RunControl,
 ) -> io::Result<AdapterResult> {
     let rows = xyz_rows(&geometry.atoms);
 
-    match tool {
-        Tool::Xtb => {
-            let params = XtbParams {
-                method: XtbMethod::Gfn2,
-                task: XtbTask::SinglePoint,
-                threads: xtb_threads,
-                molden: true,
-                geometry: rows,
-                ..Default::default()
-            };
-            let job = XtbJob::new(&params, &geometry.name, geometry.target)?;
+    if tool == Tool::Xtb {
+        let params = XtbParams {
+            method: XtbMethod::Gfn2,
+            task: XtbTask::SinglePoint,
+            threads,
+            molden: true,
+            geometry: rows,
+            ..Default::default()
+        };
+        let job = XtbJob::new(&params, &geometry.name, geometry.target)?;
 
-            return crate::quantum_chem::xtb_qc::run(job, control);
-        }
-        Tool::Orca => {
-            let params = OrcaParams {
-                task: OrcaTask::SinglePoint,
-                method: "PBE0".into(),
-                basis: BasisSet::Def2Svp,
-                geometry: rows,
-                ..Default::default()
-            };
-            let job = OrcaJob::from_params(&params, &geometry.name, geometry.target);
-
-            return crate::quantum_chem::orca::run(job, control);
-        }
-        _ => {}
+        return crate::quantum_chem::xtb_qc::run(job, control);
     }
 
-    let mut values = FormContract::load("psi4")
-        .map_err(io::Error::other)?
-        .defaults();
-    // Keep the density in the displayed molecule's coordinate frame.
-    values.insert(
-        "coordinates".into(),
-        format!("{rows}\nno_com\nno_reorient\nsymmetry c1"),
-    );
-    values.insert("method".into(), "PBE0".into());
-    values.insert("basis".into(), "def2-SVP".into());
-    values.insert("save_molden".into(), "true".into());
-    let payload = shared_adapter::payload(tool, &values, "parameters", &HashMap::new())?;
+    let params = AxtbParams {
+        task: AxtbTask::SinglePoint,
+        threads,
+        molden: true,
+        geometry: rows,
+        ..Default::default()
+    };
+    let job = AxtbJob::new(&params, &geometry.name, geometry.target)?;
 
-    shared_adapter::run(tool, payload, control)
+    crate::quantum_chem::axtb_qc::run(job, control)
 }
 
 fn handle_request(
@@ -462,6 +445,7 @@ fn handle_request(
         QcRequest::FormGeometry(from)
         | QcRequest::OrcaGeometry(from)
         | QcRequest::XtbGeometry(from)
+        | QcRequest::AxtbGeometry(from)
         | QcRequest::RustiqGeometry(from)
         | QcRequest::HartreeGeometry(from) => {
             let geometry = geometry(state, from);
@@ -481,6 +465,12 @@ fn handle_request(
                     window.set_form_geometry(rows, &geometry.name, geometry.target)
                 }
                 QcRequest::XtbGeometry(_) => window.xtb.set_geometry(
+                    rows,
+                    geometry.name,
+                    geometry.target,
+                    geometry.charge_sum,
+                ),
+                QcRequest::AxtbGeometry(_) => window.axtb.set_geometry(
                     rows,
                     geometry.name,
                     geometry.target,
@@ -560,6 +550,25 @@ fn handle_request(
                     name,
                     JobAction::Run,
                     move |control| crate::quantum_chem::xtb_qc::run(job, control),
+                ),
+                Err(error) => window.set_error(error.to_string()),
+            }
+        }
+        QcRequest::AxtbRun => {
+            let computations = &state.volatile.ongoing_computations;
+            let window = state.ui.tool_windows.quantum_chem();
+            let form = &mut window.axtb;
+            form.refresh();
+
+            let name = form.source_name().map(str::to_owned);
+            match AxtbJob::new(&form.params, form.title(), form.target()) {
+                Ok(job) => window.start_local_qc(
+                    ui,
+                    computations,
+                    job.activity.clone(),
+                    name,
+                    JobAction::Run,
+                    move |control| crate::quantum_chem::axtb_qc::run(job, control),
                 ),
                 Err(error) => window.set_error(error.to_string()),
             }
@@ -963,7 +972,13 @@ pub(super) fn input_preview_ui(preview: &InputPreview, id: &'static str, space: 
                 .desired_rows(4)
                 .desired_width(f32::INFINITY)
                 .layouter(&mut layouter);
-            resizable_text_edit(ui, Id::new((id, "height")), editor, fit_height, max_height);
+            resizable_text_edit(
+                ui,
+                Id::unique((id, "height")),
+                editor,
+                fit_height,
+                max_height,
+            );
         });
 }
 
@@ -1109,7 +1124,7 @@ pub(super) fn combobox_field(
     value: &mut String,
     ui: &mut Ui,
 ) -> egui::Response {
-    let id = ui.id().with(("combobox", &field.name));
+    let id = ui.scope_id().with(("combobox", &field.name));
     let (mut chosen, mut custom) = ui
         .data_mut(|data| data.get_temp::<(String, String)>(id))
         .unwrap_or_default();

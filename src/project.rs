@@ -10,7 +10,7 @@ use std::{
 
 use bincode::{Decode, Encode, impl_borrow_decode};
 use bio_files::{BackboneSS, BondType, DensityMap, ResidueEnd, ResidueType, SecondaryStructure};
-use dynamics::{SimBox, snapshot::Snapshot};
+use dynamics::{SimBox, params::amber::complete_c_termini, snapshot::Snapshot};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use graphics::{EngineUpdates, EntityUpdate, Scene};
 use lin_alg::f64::Vec3;
@@ -1665,6 +1665,13 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
     for (molecule, active_site) in project.molecules.into_iter().zip(&active_sites) {
         molecule.restore(&mut restored, active_site)?;
     }
+    // Saved trajectories refer to the original atom counts.
+    if project.frames.is_empty() {
+        for peptide in &mut restored.peptides {
+            repair_saved_peptide(peptide)?;
+        }
+    }
+
     for mut view in std::mem::take(&mut restored.legacy_density_maps) {
         view.display.surface = !project.appearance.visibility.hide_density_surface;
         view.display.dots = !project.appearance.visibility.hide_density_point_cloud;
@@ -1726,6 +1733,107 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
         active: project.active,
         meta,
     })
+}
+
+/// Complete termini in saved mmCIF proteins without moving or reordering existing atoms.
+fn repair_saved_peptide(peptide: &mut MoleculePeptide) -> io::Result<()> {
+    if peptide.source_cif.is_none() {
+        return Ok(());
+    }
+
+    let common = &mut peptide.common;
+    let mut residues: Vec<_> = peptide.residues.iter().map(Residue::to_generic).collect();
+    let mut ends_changed = false;
+    for chain in &peptide.chains {
+        let members = chain.atoms.iter().filter_map(|&i| {
+            let r = common.atoms[i].residue?;
+            matches!(residues[r].res_type, ResidueType::AminoAcid(_)).then_some(r)
+        });
+        let (Some(first), Some(last)) = (members.clone().min(), members.max()) else {
+            continue;
+        };
+        if first != last {
+            ends_changed |= residues[first].end != ResidueEnd::NTerminus
+                || residues[last].end != ResidueEnd::CTerminus;
+            residues[first].end = ResidueEnd::NTerminus;
+            residues[last].end = ResidueEnd::CTerminus;
+        }
+    }
+
+    let mut atoms: Vec<_> = common.atoms.iter().map(Atom::to_generic).collect();
+    let mut chains: Vec<_> = peptide.chains.iter().map(Chain::to_generic).collect();
+    // Keep both the reference and displayed conformations.
+    let mut displayed = atoms.clone();
+    for (atom, &position) in displayed.iter_mut().zip(&common.atom_posits) {
+        atom.posit = position;
+    }
+    let displayed_bonds =
+        complete_c_termini(&mut displayed, &mut residues.clone(), &mut chains.clone())
+            .map_err(invalid)?;
+    let new_bonds = complete_c_termini(&mut atoms, &mut residues, &mut chains).map_err(invalid)?;
+    if !ends_changed && new_bonds.is_empty() {
+        return Ok(());
+    }
+
+    let atom_count = common.atoms.len();
+    let by_serial: HashMap<_, _> = common
+        .atoms
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (a.serial_number, i))
+        .collect();
+    let displayed: HashMap<_, _> = displayed[atom_count..]
+        .iter()
+        .zip(displayed_bonds)
+        .map(|(a, b)| (b.atom_0_sn, a.posit))
+        .collect();
+    for (residue, repaired) in peptide.residues.iter_mut().zip(residues) {
+        residue.end = repaired.end;
+        if matches!(residue.res_type, ResidueType::AminoAcid(_)) {
+            for &i in &residue.atoms {
+                common.atoms[i].force_field_type = None;
+                common.atoms[i].partial_charge = None;
+            }
+        }
+    }
+
+    for (oxygen, bond) in atoms[atom_count..].iter().zip(new_bonds) {
+        let carbon_i = by_serial[&bond.atom_0_sn];
+        let carbon = &common.atoms[carbon_i];
+        let (Some(res_i), Some(chain_i)) = (carbon.residue, carbon.chain) else {
+            continue;
+        };
+        let oxygen_i = common.atoms.len();
+        let mut atom = Atom::from(oxygen);
+        atom.role = Some(AtomRole::O_Backbone);
+        atom.residue = Some(res_i);
+        atom.chain = Some(chain_i);
+        common.atoms.push(atom);
+        common.atom_posits.push(
+            displayed
+                .get(&bond.atom_0_sn)
+                .copied()
+                .unwrap_or(oxygen.posit),
+        );
+        common.bonds.push(Bond {
+            atom_0: carbon_i,
+            atom_1: oxygen_i,
+            is_backbone: true,
+            ..Bond::new_basic(bond.atom_0_sn, bond.atom_1_sn, bond.bond_type)
+        });
+        peptide.residues[res_i].atoms.push(oxygen_i);
+        peptide.residues[res_i].atom_sns.push(oxygen.serial_number);
+        peptide.chains[chain_i].atoms.push(oxygen_i);
+        peptide.chains[chain_i].atom_sns.push(oxygen.serial_number);
+    }
+
+    common.update_next_sn();
+    common.build_adjacency_list();
+    if let Some(text) = peptide.source_cif.take() {
+        peptide.set_source_cif(text)?;
+    }
+
+    Ok(())
 }
 
 /// Replaces the workspace with a read project, and sets it as the open project. Doesn't touch
