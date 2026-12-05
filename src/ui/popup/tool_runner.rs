@@ -47,7 +47,7 @@ use crate::{
         tool_form::{FieldGroup, FieldKind, FormContract, FormField, Preset},
     },
     file_io::sequence::{load_sequences, seq_exts_open},
-    quantum_chem::orca::MolTarget,
+    quantum_chem::{orca::MolTarget, runs::RecentRun},
     state::{ComputationGuard, ComputationType, Computations, State},
     ui::{
         COL_SPACING, COLOR_ACTION, COLOR_AMBER, COLOR_HIGHLIGHT, ROW_SPACING,
@@ -1080,6 +1080,9 @@ pub(crate) struct ToolWindow {
     /// Each quantum chemistry backend's CPU threads, as the window first opened. Empty until then.
     /// See [`Self::load_threads`].
     threads: HashMap<Tool, u32>,
+    /// The quantum chemistry window's recent runs, read from disk as their dropdown opens and
+    /// kept while it's open. `None` while it's closed.
+    pub(super) recent_runs: Option<Vec<RecentRun>>,
 }
 
 impl ToolWindow {
@@ -1126,6 +1129,7 @@ impl ToolWindow {
             request: None,
             python_preview: PythonPreview::default(),
             threads: HashMap::new(),
+            recent_runs: None,
         }
     }
 
@@ -1514,6 +1518,12 @@ impl ToolWindow {
             });
 
             compute_guidance(self.tool, compute.target, compute.adapter, ui);
+        }
+
+        // Also at the bottom, under the form; see `footer_end`.
+        if !self.results.is_empty() && !busy {
+            self.view_results_btn(ui);
+            ui.add_space(ROW_SPACING);
         }
 
         if self.tool == Tool::Orca {
@@ -2063,15 +2073,7 @@ impl ToolWindow {
 
         if !self.results.is_empty() && !busy {
             footer.add_space(ROW_SPACING);
-            if footer
-                .button("View results ▶")
-                .on_hover_text("Show the results of this window's previous runs.")
-                .clicked()
-            {
-                self.error = None;
-                self.message = None;
-                self.results_heading = Some("Previous results");
-            }
+            self.view_results_btn(&mut footer);
         }
 
         ui.add_space(self.footer_height);
@@ -2117,22 +2119,46 @@ impl ToolWindow {
         }
     }
 
-    /// The window after a run: its results only, and a way back to the job setup form.
-    fn results_page(&mut self, heading: &str, ui: &mut Ui) -> Option<PathBuf> {
+    /// Switches from the job setup form to the results page. Shown above and below the form.
+    fn view_results_btn(&mut self, ui: &mut Ui) {
+        if ui
+            .button("View results ▶")
+            .on_hover_text("Show the results of this window's previous runs.")
+            .clicked()
+        {
+            self.error = None;
+            self.message = None;
+            self.results_heading = Some("Previous results");
+        }
+    }
+
+    /// Switches from the results page back to the job setup form. Shown above and below the
+    /// results.
+    fn back_to_setup_btn(&mut self, ui: &mut Ui) {
         if ui.button("◀ Back to job setup").clicked() {
             self.results_heading = None;
             self.error = None;
             self.message = None;
+        }
+    }
+
+    /// The window after a run: its results only, and a way back to the job setup form.
+    fn results_page(&mut self, heading: &str, ui: &mut Ui) -> Option<PathBuf> {
+        ui.horizontal(|ui| {
+            self.back_to_setup_btn(ui);
+            ui.add_space(COL_SPACING);
+
+            ui.label(
+                RichText::new(heading)
+                    .color(Color32::LIGHT_GREEN)
+                    .size(16.)
+                    .strong(),
+            );
+        });
+        if self.results_heading.is_none() {
             return None;
         }
         ui.add_space(ROW_SPACING);
-
-        ui.label(
-            RichText::new(heading)
-                .color(Color32::LIGHT_GREEN)
-                .size(16.)
-                .strong(),
-        );
 
         // E.g. a saved run loaded while another is still going.
         self.progress_ui(ui);
@@ -2140,8 +2166,60 @@ impl ToolWindow {
         ui.add_space(ROW_SPACING);
 
         flex_lists::page(ui, "tool_results_page", |ui, lists| {
-            self.results_ui(lists, ui)
+            let load = self.results_ui(lists, ui);
+
+            ui.add_space(ROW_SPACING);
+            self.back_to_setup_btn(ui);
+
+            load
         })
+    }
+
+    /// Show a saved run's results, loading them from its folder unless this window has them
+    /// already. `tool`: the run's backend, if its results don't record it.
+    pub(super) fn load_saved_run(&mut self, directory: PathBuf, tool: Tool) {
+        let loaded = self
+            .results
+            .iter()
+            .position(|(_, result, _)| result.directory == directory);
+
+        let index = match loaded {
+            Some(index) => index,
+            None => match AdapterResult::load(directory) {
+                Ok(mut result) => {
+                    let saved_slug = result.details.get("tool_slug").and_then(Value::as_str);
+                    // axtb, RustiQ, and Hartree are built in, so not in `Tool::ALL`.
+                    let tool = Tool::ALL
+                        .into_iter()
+                        .chain([Tool::Axtb, Tool::RustIq, Tool::Hartree])
+                        .find(|candidate| Some(candidate.spec().catalog_slug) == saved_slug)
+                        .unwrap_or(tool);
+
+                    if tool == Tool::Orca && result.details["scan_peak"].is_null() {
+                        crate::quantum_chem::orca::read_scan_results(
+                            &result.directory,
+                            "",
+                            &mut result.details,
+                        );
+                    }
+
+                    self.results.push((tool, result, None));
+                    self.results.len() - 1
+                }
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    return;
+                }
+            },
+        };
+
+        let (tool, result, _) = &self.results[index];
+        self.selected_file = primary_file(*tool, result);
+        self.preview = self.selected_file.as_ref().map(|path| preview_text(path));
+        self.selected_result = index;
+        self.error = None;
+        self.message = None;
+        self.results_heading = Some("Saved run loaded");
     }
 
     /// Route a file the dialog returned: into a form field, or as the destination of an export.
@@ -2189,32 +2267,8 @@ impl ToolWindow {
                 }
             }
             Some(FileAction::LoadRun(tool)) => {
-                match AdapterResult::load(path.parent().unwrap_or(Path::new(".")).to_owned()) {
-                    Ok(mut result) => {
-                        let saved_slug = result.details.get("tool_slug").and_then(Value::as_str);
-                        // axtb, RustiQ, and Hartree are built in, so not in `Tool::ALL`.
-                        let tool = Tool::ALL
-                            .into_iter()
-                            .chain([Tool::Axtb, Tool::RustIq, Tool::Hartree])
-                            .find(|candidate| Some(candidate.spec().catalog_slug) == saved_slug)
-                            .unwrap_or(tool);
-                        if tool == Tool::Orca && result.details["scan_peak"].is_null() {
-                            crate::quantum_chem::orca::read_scan_results(
-                                &result.directory,
-                                "",
-                                &mut result.details,
-                            );
-                        }
-                        self.selected_file = primary_file(tool, &result);
-                        self.preview = self.selected_file.as_ref().map(|path| preview_text(path));
-                        self.selected_result = self.results.len();
-                        self.results.push((tool, result, None));
-                        self.error = None;
-                        self.message = None;
-                        self.results_heading = Some("Saved run loaded");
-                    }
-                    Err(error) => self.error = Some(error.to_string()),
-                }
+                let directory = path.parent().unwrap_or(Path::new(".")).to_owned();
+                self.load_saved_run(directory, tool);
             }
             None => {}
         }
