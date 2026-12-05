@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs,
     io::{self, BufRead},
     path::{Path, PathBuf},
@@ -8,24 +9,29 @@ use std::{
 
 use bio_files::{
     AtomGeneric, FrameSlice,
-    gromacs::{GromacsTopology, MdpParams, OutputEnergy, gro::Gro},
+    gromacs::{
+        GromacsTopology, MdpParams, OutputEnergy,
+        gro::Gro,
+        top_parse::{TopAtomType, TopMoleculeType},
+    },
     xtb::{MD_RESTART_INPUT, XtbMdOptions, XtbOptimizer, read_trajectory_stepped},
     xyz::Xyz,
 };
 use dynamics::{ForceFieldFamily, Integrator, MdConfig, snapshot::Snapshot};
 use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::{Atom, Bond, MolType, common::MoleculeCommon};
+use na_seq::Element;
 
 use super::{
     MdBackend,
     trajectory::{
         AutoLoad, LoadKind, Trajectory, load_summary, posits_frame_bytes, xtb_frame_bytes,
     },
-    viewer::{self, SnapshotViewer, ViewerMolSet},
+    viewer::{self, SnapshotViewer, ViewerMolSet, ViewerMolecule},
 };
 use crate::{
     cam::{VIEW_DIR_FRONT, reset_camera},
-    project::{MD_INPUTS_FILE, MdInputs},
+    project::{MD_INPUTS_FILE, MD_MOLECULE_SET_FILE, MdInputs, load_md_mol_set},
     state::State,
     util::{handle_err, handle_success},
 };
@@ -89,6 +95,23 @@ fn extension(path: &Path, ext: &str) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|s| s.eq_ignore_ascii_case(ext))
+}
+
+fn topology_path(path: &Path) -> Option<PathBuf> {
+    let dir = path.parent()?;
+    let same_stem = path.with_extension("top");
+    if same_stem.is_file() {
+        return Some(same_stem);
+    }
+
+    named(dir, &["topo.top", "topol.top"]).or_else(|| {
+        let mut candidates = files(dir)
+            .into_iter()
+            .filter(|p| p.is_file() && extension(p, "top"));
+        let only = candidates.next()?;
+
+        candidates.next().is_none().then_some(only)
+    })
 }
 
 fn production_file(path: &Path) -> bool {
@@ -395,16 +418,17 @@ fn load_binary_run(
         .file_stem()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    let named_top = dir.join(format!("{stem}.top"));
-    let topology = named_top
-        .is_file()
-        .then_some(named_top)
-        .or_else(|| named(dir, &["topo.top", "topol.top"]))
-        .or_else(|| files(dir).into_iter().find(|path| extension(path, "top")));
     let coordinates = structures.iter().find_map(|path| {
         let gro = Gro::load(path).ok()?;
         (gro.atoms.len() == trajectory.num_atoms).then_some((path, gro))
     });
+    let topology = topology_path(path)
+        .or_else(|| {
+            coordinates
+                .as_ref()
+                .and_then(|(path, _)| topology_path(path))
+        })
+        .or_else(|| files(dir).into_iter().find(|path| extension(path, "top")));
 
     let mut native_inputs = if !legacy && backend == MdBackend::Dynamics {
         named(dir, &[MD_INPUTS_FILE]).and_then(|path| match MdInputs::load(&path) {
@@ -425,7 +449,7 @@ fn load_binary_run(
         native_inputs = None;
     }
     let saved_set = if !legacy && backend == MdBackend::Gromacs {
-        crate::project::load_md_mol_set(&dir.join(crate::project::MD_MOLECULE_SET_FILE))
+        load_md_mol_set(&dir.join(MD_MOLECULE_SET_FILE))
             .ok()
             .filter(|set| set.atom_count == trajectory.num_atoms)
     } else {
@@ -439,26 +463,12 @@ fn load_binary_run(
             ViewerMolSet::new(None, String::new(), Vec::new()),
         )
     } else {
-        let (path, mut gro) = coordinates
-            .as_ref()
-            .map(|(path, gro)| (*path, gro.clone()))
-            .ok_or_else(|| {
-                io::Error::other("No GRO structure matches the trajectory atom count.")
-            })?;
-        let top = topology
-            .as_deref()
-            .and_then(|path| GromacsTopology::load(path).ok());
-        if let Some(top) = &top {
-            group_gromacs_atoms(&mut gro, top);
-        }
-        let mut viewer = SnapshotViewer::default();
-        viewer.load_gro_data(path, gro, &[])?;
-        let mut set = viewer.mol_sets.pop().unwrap();
-        if let Some(top) = top {
-            apply_topology_bonds(&mut set, &top);
-        }
+        let (path, gro) = coordinates.as_ref().ok_or_else(|| {
+            io::Error::other("No GRO structure matches the trajectory atom count.")
+        })?;
 
-        set
+        load_topology_mol_set(path, gro, topology.as_deref())
+            .unwrap_or_else(|| SnapshotViewer::infer_gro_mol_set(path, gro, &[]))
     };
 
     let name = run_name(dir, path, legacy);
@@ -555,14 +565,8 @@ fn gromacs_inputs(
 }
 
 fn load_gromacs_structure(dir: &Path, path: &Path) -> io::Result<LoadedRun> {
-    let mut gro = Gro::load(path)?;
-    let top_path = named(dir, &["topo.top", "topol.top"]);
-    let topology = top_path
-        .as_deref()
-        .and_then(|path| GromacsTopology::load(path).ok());
-    if let Some(topology) = &topology {
-        group_gromacs_atoms(&mut gro, topology);
-    }
+    let gro = Gro::load(path)?;
+    let top_path = topology_path(path);
     let snapshot = Snapshot {
         atom_posits: gro
             .atoms
@@ -571,23 +575,8 @@ fn load_gromacs_structure(dir: &Path, path: &Path) -> io::Result<LoadedRun> {
             .collect(),
         ..Default::default()
     };
-    let mut mol_set =
-        match crate::project::load_md_mol_set(&dir.join(crate::project::MD_MOLECULE_SET_FILE))
-            .ok()
-            .filter(|set| set.atom_count == gro.atoms.len())
-        {
-            Some(set) => set,
-            None => {
-                let mut viewer = SnapshotViewer::default();
-                viewer.load_gro_data(path, gro, &[])?;
-                let mut set = viewer.mol_sets.pop().unwrap();
-                if let Some(topology) = &topology {
-                    apply_topology_bonds(&mut set, topology);
-                }
-
-                set
-            }
-        };
+    let mut mol_set = restore_gro_mol_set(path, &gro)
+        .unwrap_or_else(|| SnapshotViewer::infer_gro_mol_set(path, &gro, &[]));
     let name = run_name(dir, path, false);
     mol_set.name = name.clone();
     mol_set.path = Some(path.to_owned());
@@ -627,87 +616,198 @@ fn load_gromacs_structure(dir: &Path, path: &Path) -> io::Result<LoadedRun> {
     })
 }
 
-fn group_gromacs_atoms(gro: &mut Gro, top: &GromacsTopology) {
-    let lengths: Option<Vec<_>> = top
-        .molecules
-        .iter()
-        .map(|(name, count)| {
-            let len = top.molecule_type(name)?.atoms.len();
-            Some((name, *count, len))
-        })
-        .collect();
-    let Some(lengths) = lengths else { return };
-    let n_atoms = lengths.iter().try_fold(0usize, |total, (_, count, len)| {
-        total.checked_add(count.checked_mul(*len)?)
-    });
-    if n_atoms != Some(gro.atoms.len()) || lengths.iter().any(|(_, _, len)| *len == 0) {
-        return;
+pub(super) fn restore_gro_mol_set(path: &Path, gro: &Gro) -> Option<ViewerMolSet> {
+    let dir = path.parent()?;
+    let mut saved = None;
+    if let Some(sidecar) = named(dir, &[MD_MOLECULE_SET_FILE])
+        && matches_run_gro(path, gro, &["confout.gro"])
+    {
+        saved = load_md_mol_set(&sidecar).ok();
+    } else if let Some(sidecar) = named(dir, &[MD_INPUTS_FILE])
+        && matches_run_gro(path, gro, &["confout.gro", "conf.gro"])
+    {
+        saved = MdInputs::load(&sidecar).ok().map(|inputs| inputs.viewer);
     }
 
-    let mut atoms = gro.atoms.iter_mut();
-    let mut mol_id = 0;
-    for (name, count, len) in lengths {
-        for _ in 0..count {
-            mol_id += 1;
-            for atom in atoms.by_ref().take(len) {
-                atom.mol_id = mol_id;
-                atom.mol_name.clone_from(name);
+    if let Some(mut set) = saved
+        && set.atom_count == gro.atoms.len()
+        && set.range_covered == (0, gro.atoms.len())
+        && !set.range_overlaps
+    {
+        for entry in &mut set.mols {
+            let (start, end) = entry.range;
+            for ((atom, posit), coord) in entry
+                .mol
+                .atoms
+                .iter_mut()
+                .zip(&mut entry.mol.atom_posits)
+                .zip(&gro.atoms[start..end])
+            {
+                *posit = coord.posit * 10.;
+                atom.posit = *posit;
             }
         }
+        set.path = Some(path.to_owned());
+        set.name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+
+        return Some(set);
     }
+
+    load_topology_mol_set(path, gro, topology_path(path).as_deref())
 }
 
-fn apply_topology_bonds(set: &mut ViewerMolSet, top: &GromacsTopology) {
-    for entry in &mut set.mols {
-        if entry.mol_type == MolType::Water {
-            continue;
-        }
-        let mol = &mut entry.mol;
-        let Some(template) = top
-            .molecule_type(&mol.ident)
-            .filter(|t| t.atoms.len() == mol.atoms.len())
-        else {
-            continue;
-        };
-        for (atom, template) in mol.atoms.iter_mut().zip(&template.atoms) {
-            if let Some(element) = top
-                .atom_types
-                .get(&template.atom_type)
-                .and_then(|t| t.atomic_number)
-                .and_then(|n| u8::try_from(n).ok())
-                .and_then(|n| na_seq::Element::from_atomic_number(n).ok())
-            {
-                atom.element = element;
-            }
-            atom.force_field_type = Some(template.atom_type.clone());
-            atom.partial_charge = Some(template.charge as f32);
-        }
-        let mut seen = std::collections::HashSet::new();
-        mol.bonds = template
-            .bonds
-            .iter()
-            .chain(&template.constraints)
-            .filter_map(|term| {
-                let &[a, b] = term.atoms.as_slice() else {
-                    return None;
-                };
-                if a == b || !seen.insert((a.min(b), a.max(b))) {
-                    return None;
-                }
+fn matches_run_gro(path: &Path, gro: &Gro, reference_names: &[&str]) -> bool {
+    let Some(reference) = path.parent().and_then(|dir| named(dir, reference_names)) else {
+        return false;
+    };
 
-                Some(Bond {
-                    atom_0: a,
-                    atom_1: b,
-                    atom_0_sn: mol.atoms.get(a)?.serial_number,
-                    atom_1_sn: mol.atoms.get(b)?.serial_number,
-                    bond_type: bio_files::BondType::Single,
-                    non_integer_bond_order: None,
-                    is_backbone: false,
+    path == reference
+        || Gro::load(&reference).is_ok_and(|reference| {
+            gro.atoms.len() == reference.atoms.len()
+                && gro.atoms.iter().zip(&reference.atoms).all(|(a, b)| {
+                    a.mol_id == b.mol_id && a.mol_name == b.mol_name && a.atom_type == b.atom_type
                 })
-            })
+        })
+}
+
+fn load_topology_mol_set(path: &Path, gro: &Gro, top_path: Option<&Path>) -> Option<ViewerMolSet> {
+    let top = GromacsTopology::load(top_path?).ok()?;
+    let weights: Vec<_> = (1..=Element::Lead.atomic_number())
+        .filter_map(|n| Element::from_atomic_number(n).ok())
+        .map(|element| (element, f64::from(element.atomic_weight())))
+        .collect();
+    let mut mols = Vec::new();
+    let mut start = 0usize;
+
+    for (name, count) in &top.molecules {
+        let template = top.molecule_type(name)?;
+        let len = template.atoms.len();
+        if len == 0 || start.checked_add(count.checked_mul(len)?)? > gro.atoms.len() {
+            return None;
+        }
+
+        let elements: Vec<_> = template
+            .atoms
+            .iter()
+            .map(|atom| topology_element(top.atom_types.get(&atom.atom_type), atom.mass, &weights))
             .collect();
-        mol.build_adjacency_list();
+        let bonds = topology_bonds(template);
+        for _ in 0..*count {
+            let end = start + len;
+            let atoms = gro.atoms[start..end]
+                .iter()
+                .zip(&template.atoms)
+                .zip(&elements)
+                .enumerate()
+                .map(|(i, ((coord, atom), element))| {
+                    if !gro_name_matches(&coord.atom_type, &atom.name)
+                        || !gro_name_matches(&coord.mol_name, &atom.residue)
+                    {
+                        return None;
+                    }
+
+                    Some(Atom {
+                        serial_number: (i + 1) as u32,
+                        posit: coord.posit * 10.,
+                        element: element.unwrap_or(coord.element),
+                        type_in_res_general: Some(atom.name.clone()),
+                        force_field_type: Some(atom.atom_type.clone()),
+                        partial_charge: Some(atom.charge as f32),
+                        hetero: true,
+                        ..Default::default()
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let mol =
+                MoleculeCommon::new(name.clone(), atoms, bonds.clone(), Default::default(), None);
+            let mol_type = if !template.settles.is_empty() || viewer::is_water(&mol) {
+                MolType::Water
+            } else {
+                MolType::Ligand
+            };
+            mols.push(ViewerMolecule {
+                mol_type,
+                mol,
+                range: (start, end),
+            });
+            start = end;
+        }
     }
+
+    (start == gro.atoms.len()).then(|| ViewerMolSet::for_gro(path, mols))
+}
+
+fn gro_name_matches(gro: &str, topology: &str) -> bool {
+    gro == topology || (gro.len() == 5 && topology.starts_with(gro))
+}
+
+fn topology_element(
+    atom_type: Option<&TopAtomType>,
+    mass: f64,
+    weights: &[(Element, f64)],
+) -> Option<Element> {
+    if mass == 0. {
+        return Some(Element::Other);
+    }
+
+    if let Some(element) = atom_type
+        .and_then(|t| t.atomic_number)
+        .filter(|&n| n != 0)
+        .and_then(|n| u8::try_from(n).ok())
+        .and_then(|n| Element::from_atomic_number(n).ok())
+    {
+        return Some(element);
+    }
+
+    for mass in [atom_type.map_or(mass, |t| t.mass), mass] {
+        let mut matches = weights
+            .iter()
+            .filter(|(_, weight)| (mass - weight).abs() < 0.25);
+        if let Some(&(element, _)) = matches.next()
+            && matches.next().is_none()
+        {
+            return Some(element);
+        }
+    }
+
+    None
+}
+
+fn topology_bonds(template: &TopMoleculeType) -> Vec<Bond> {
+    let mut seen = HashSet::new();
+
+    template
+        .bonds
+        .iter()
+        .filter(|term| matches!(term.funct, 1..=5 | 7 | 8))
+        .chain(template.constraints.iter().filter(|term| term.funct == 1))
+        .filter_map(|term| match term.atoms.as_slice() {
+            &[a, b] => Some((a, b)),
+            _ => None,
+        })
+        .chain(
+            template
+                .settles
+                .iter()
+                .flat_map(|term| [(term.o, term.o + 1), (term.o, term.o + 2)]),
+        )
+        .filter(|&(a, b)| {
+            a != b && a.max(b) < template.atoms.len() && seen.insert((a.min(b), a.max(b)))
+        })
+        .map(|(a, b)| Bond {
+            atom_0: a,
+            atom_1: b,
+            atom_0_sn: (a + 1) as u32,
+            atom_1_sn: (b + 1) as u32,
+            bond_type: bio_files::BondType::Single,
+            non_integer_bond_order: None,
+            is_backbone: false,
+        })
+        .collect()
 }
 
 fn run_name(dir: &Path, path: &Path, legacy: bool) -> String {
@@ -831,9 +931,7 @@ fn load_xtb(dir: &Path, max_gb: f32) -> io::Result<LoadedRun> {
         for (atom, element) in gro.atoms.iter_mut().zip(elements) {
             atom.element = element;
         }
-        let mut viewer = SnapshotViewer::default();
-        viewer.load_gro_data(&path, gro, &[])?;
-        viewer.mol_sets.pop().unwrap()
+        SnapshotViewer::infer_gro_mol_set(&path, &gro, &[])
     } else {
         let source = geometry.as_ref().unwrap_or(&first.geometry);
         let atoms: Vec<Atom> = source.atoms.iter().map(Into::into).collect();
