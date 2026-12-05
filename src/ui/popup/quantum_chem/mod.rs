@@ -29,7 +29,7 @@ use egui_file_dialog::{FileDialogConfig, Filter};
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::{
-    MolType, MoleculeGeneric,
+    MolGenericRefMut, MolType, MoleculeGeneric,
     common::{MoleculeCommon, PartialChargeType},
     small::MoleculeSmall,
 };
@@ -58,6 +58,7 @@ use crate::{
         rustiq::RustiqJob,
         xtb_qc::XtbJob,
     },
+    selection::Selection,
     state::State,
     ui::{COL_SPACING, COLOR_AMBER, misc::resizable_text_edit},
     util::{RedrawFlags, handle_err, handle_success},
@@ -110,6 +111,7 @@ pub(super) enum QcRequest {
         destination: bond_orders::Destination,
         scheme: &'static str,
         source: bond_orders::Source,
+        threshold: Option<f32>,
     },
 }
 
@@ -619,11 +621,24 @@ fn handle_request(
             destination,
             scheme,
             source,
-        } => match assign_bond_orders(state, destination, source, redraw, scene, updates) {
-            Ok((name, count)) => handle_success(
-                &mut state.ui,
-                format!("Assigned {scheme} orders to {count} bonds in {name}"),
-            ),
+            threshold,
+        } => match assign_bond_orders(
+            state,
+            destination,
+            source,
+            threshold,
+            redraw,
+            scene,
+            updates,
+        ) {
+            Ok((name, count)) => {
+                let message = if threshold.is_some() {
+                    format!("Rebuilt bonds in {name} from {scheme} orders ({count} bonds)")
+                } else {
+                    format!("Assigned {scheme} orders to {count} bonds in {name}")
+                };
+                handle_success(&mut state.ui, message);
+            }
             Err(error) => handle_err(&mut state.ui, error.to_string()),
         },
         QcRequest::Apply(apply) => apply_result(state, apply, redraw),
@@ -732,6 +747,7 @@ fn assign_bond_orders(
     state: &mut State,
     destination: bond_orders::Destination,
     source: bond_orders::Source,
+    threshold: Option<f32>,
     redraw: &mut RedrawFlags,
     scene: &mut Scene,
     updates: &mut EngineUpdates,
@@ -749,16 +765,72 @@ fn assign_bond_orders(
                 )));
             }
 
-            let count = source.assign(mol.common_mut())?;
+            let count = source.assign(mol.common_mut(), threshold)?;
+            if threshold.is_some() {
+                if let MolGenericRefMut::Small(mol) = mol {
+                    mol.characterization = None;
+                    mol.components = None;
+                    mol.conformer = None;
+                }
+
+                let selected_bond = match (&state.ui.selection, target.mol_type) {
+                    (Selection::BondPeptide(_), MolType::Peptide) => {
+                        state.volatile.active_peptide == Some(target.index)
+                    }
+                    (
+                        Selection::BondLig((index, _)) | Selection::BondsLig((index, _)),
+                        MolType::Ligand,
+                    )
+                    | (Selection::BondNucleicAcid((index, _)), MolType::NucleicAcid)
+                    | (Selection::BondLipid((index, _)), MolType::Lipid)
+                    | (Selection::BondPocket((index, _)), MolType::Pocket) => {
+                        *index == target.index
+                    }
+                    _ => false,
+                };
+                if selected_bond {
+                    state.ui.selection = Selection::None;
+                }
+            }
             redraw.set(target.mol_type);
 
             Ok((target.ident, count))
         }
         bond_orders::Destination::Geometry(path) => {
-            let mut mol = MoleculeSmall::from_xyz(Xyz::load(&path)?, &path)?;
-            let count = source.assign(&mut mol.common)?;
+            let xyz = Xyz::load(&path)?;
+            if xyz.atoms.is_empty() {
+                return Err(io::Error::other("The calculated geometry has no atoms"));
+            }
+
+            let mut mol = if threshold.is_some() {
+                let ident = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let common = MoleculeCommon::new(
+                    ident,
+                    xyz.atoms.iter().map(Into::into).collect(),
+                    Vec::new(),
+                    HashMap::from([("Comment".to_owned(), xyz.comment)]),
+                    Some(path.clone()),
+                );
+
+                MoleculeSmall {
+                    common,
+                    ..Default::default()
+                }
+            } else {
+                MoleculeSmall::from_xyz(xyz, &path)?
+            };
+
+            let count = source.assign(&mut mol.common, threshold)?;
             let name = mol.common.ident.clone();
-            state.load_mol_to_state(MoleculeGeneric::Small(mol), scene, updates, Some(&path));
+            if threshold.is_some() {
+                state.load_qc_geometry_to_state(mol, scene, updates, &path);
+            } else {
+                state.load_mol_to_state(MoleculeGeneric::Small(mol), scene, updates, Some(&path));
+            }
 
             Ok((name, count))
         }
