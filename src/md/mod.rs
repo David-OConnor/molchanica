@@ -1159,6 +1159,7 @@ pub fn launch_md(state: &mut State, run: bool, fast_init: bool) {
                     let atom_posits = actual_atoms.iter().map(|a| a.posit).collect();
                     let mut mol_common = MoleculeCommon {
                         ident: template.ident.clone(),
+                        name: template.name.clone(),
                         atoms: actual_atoms,
                         bonds,
                         atom_posits,

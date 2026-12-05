@@ -1,3 +1,5 @@
+use std::io;
+
 use dynamics::snapshot::Snapshot;
 use egui::{Color32, RichText, ScrollArea, Slider, TextEdit, TextStyle, Ui};
 use graphics::{EngineUpdates, EntityUpdate, Scene};
@@ -10,9 +12,15 @@ use crate::{
         MolCameraTarget, VIEW_DIR_FRONT, move_cam_to_mol_front, move_cam_to_target_front,
         reset_camera,
     },
+    file_io::managed_mols::reset_mol2_type_metadata,
     label,
-    md::{trajectory::set_viewed, viewer, viewer::ViewerMolecule},
-    state::State,
+    md::{
+        trajectory::set_viewed,
+        viewer,
+        viewer::{ViewerGroupDisplay, ViewerMolSet, ViewerMolecule},
+    },
+    selection::Selection,
+    state::{OperatingMode, State},
     ui::{
         COL_SPACING, COLOR_ACTION, COLOR_ACTIVE, COLOR_REMOVE, ROW_SPACING, highlighted_box,
         misc::{selector_box, selector_option, wrap_together},
@@ -21,6 +29,214 @@ use crate::{
     },
     util::{RedrawFlags, handle_err, handle_success},
 };
+
+fn extraction_frame(state: &State, set_i: usize) -> Option<(usize, &str)> {
+    let viewer = &state.volatile.md_local.viewer;
+    if state.volatile.operating_mode != OperatingMode::Primary
+        || viewer.mol_set_active != Some(set_i)
+        || viewer.get_active_mol_set()?.range_overlaps
+        || !viewer.mols_and_traj_synced()
+    {
+        return None;
+    }
+
+    let snap_i = viewer.current_snapshot?;
+    viewer.get_snap(snap_i)?;
+
+    Some(
+        match state.trajectories.iter().find(|traj| traj.ui_active) {
+            Some(traj) => (traj.frame_index(snap_i), &traj.display_name),
+            None => (snap_i, "MD trajectory"),
+        },
+    )
+}
+
+fn frame_molecule_name<'a>(state: &'a State, mol: &'a ViewerMolecule) -> &'a str {
+    if let Some(name) = mol
+        .mol
+        .name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+    {
+        return name;
+    }
+
+    if mol.mol_type == MolType::Ligand
+        && let Some(name) = state.ligands.iter().find_map(|source| {
+            let source = &source.common;
+            if source.selected_for_md.is_none()
+                || !source.ident.eq_ignore_ascii_case(&mol.mol.ident)
+                || !source.atoms.iter().map(|a| a.element).eq(mol
+                    .mol
+                    .atoms
+                    .iter()
+                    .map(|a| a.element))
+            {
+                return None;
+            }
+
+            source
+                .name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+        })
+    {
+        return name;
+    }
+
+    &mol.mol.ident
+}
+
+fn frame_molecule(state: &State, set_i: usize, mol_i: usize) -> io::Result<MoleculeCommon> {
+    let (frame, trajectory) = extraction_frame(state, set_i)
+        .ok_or_else(|| io::Error::other("Select a frame and a matching MD molecule set"))?;
+    let viewer = &state.volatile.md_local.viewer;
+    let set = &viewer.mol_sets[set_i];
+    let source = set
+        .mols
+        .get(mol_i)
+        .ok_or_else(|| io::Error::other("No such MD molecule"))?;
+    let snap = viewer
+        .get_active_snap()
+        .ok_or_else(|| io::Error::other("No active MD frame"))?;
+    let mut mol = source.at_frame(snap)?;
+
+    let name = format!("{}, frame {frame}", frame_molecule_name(state, source));
+    let mut ident = name.clone();
+    let mut copy = 2;
+    while state.ligands.iter().any(|lig| lig.common.ident == ident) {
+        ident = format!("{name} ({copy})");
+        copy += 1;
+    }
+
+    mol.name = Some(ident.clone());
+    mol.ident = ident;
+    reset_mol2_type_metadata(&mut mol, MolType::Ligand);
+    mol.metadata.extend([
+        ("MD frame".into(), frame.to_string()),
+        ("MD trajectory".into(), trajectory.to_owned()),
+        ("MD mol set".into(), set.name.clone()),
+        ("MD source molecule".into(), source.mol.ident.clone()),
+        (
+            "MD atom range".into(),
+            format!("{}-{}", source.range.0, source.range.1),
+        ),
+    ]);
+
+    Ok(mol)
+}
+
+fn load_from_frame(
+    state: &mut State,
+    scene: &mut Scene,
+    updates: &mut EngineUpdates,
+    redraw: &mut RedrawFlags,
+    (set_i, mol_i): (usize, usize),
+) {
+    let mol = match frame_molecule(state, set_i, mol_i) {
+        Ok(mol) => mol,
+        Err(error) => {
+            handle_err(
+                &mut state.ui,
+                format!("Could not extract MD molecule: {error}"),
+            );
+
+            return;
+        }
+    };
+
+    let md = &mut state.volatile.md_local;
+    md.viewer.playing = false;
+    md.viewer.playback_accum = 0.;
+    if md.draw_md_mols {
+        md.draw_md_mols = false;
+        scene.entities.clear();
+        updates.entities = EntityUpdate::All;
+    }
+
+    state.volatile.active_seq = None;
+    state.ui.seq_selection.clear();
+    state.ui.selection = Selection::None;
+    state.load_md_frame_to_state(mol, scene, updates);
+    redraw.set_all();
+}
+
+fn frame_molecule_menu(
+    ui: &mut Ui,
+    state: &State,
+    set: &ViewerMolSet,
+    group: Option<&str>,
+) -> Option<usize> {
+    let mut selected = None;
+    let mut found = false;
+    ScrollArea::vertical().max_height(300.).show(ui, |ui| {
+        for (i, mol) in set.mols.iter().enumerate() {
+            if group.is_some_and(|ident| mol.mol.ident != ident) || !mol.can_extract() {
+                continue;
+            }
+
+            found = true;
+            let name = frame_molecule_name(state, mol);
+            let (start, end) = mol.range;
+            if ui
+                .button(format!("{name} · atoms {}–{end}", start + 1))
+                .clicked()
+            {
+                selected = Some(i);
+                ui.close();
+            }
+        }
+
+        if !found {
+            ui.label("No molecules to extract");
+        }
+    });
+
+    selected
+}
+
+fn frame_group_control(
+    ui: &mut Ui,
+    state: &mut State,
+    set_i: usize,
+    group: &ViewerGroupDisplay,
+    frame: Option<usize>,
+) -> Option<usize> {
+    let mol_i = group.extractable_mol_i?;
+    let Some(frame) = frame else {
+        ui.add_enabled(false, egui::Button::new("Load from frame"))
+            .on_disabled_hover_text("Select a frame and activate a matching mol set.");
+
+        return None;
+    };
+
+    let text = RichText::new(format!("Load from frame {frame}")).color(COLOR_ACTION);
+    let set = &state.volatile.md_local.viewer.mol_sets[set_i];
+    if group.mol_count == 1 {
+        let name = frame_molecule_name(state, &set.mols[mol_i]);
+
+        return ui
+            .button(text)
+            .on_hover_text(format!(
+                "Open {name} from this frame as a separate molecule."
+            ))
+            .clicked()
+            .then_some(mol_i);
+    }
+
+    let menu = ui.menu_button(text, |ui| {
+        frame_molecule_menu(ui, state, set, Some(&group.ident))
+    });
+    menu.response
+        .on_hover_text("Choose which copy to open from this frame.");
+    if menu.inner.is_some() {
+        let viewer = &mut state.volatile.md_local.viewer;
+        viewer.playing = false;
+        viewer.playback_accum = 0.;
+    }
+
+    menu.inner.flatten()
+}
 
 /// The first molecule selected for MD; otherwise, the first open one.
 fn cam_target_mol(state: &State) -> Option<(MolType, usize)> {
@@ -142,6 +358,7 @@ pub(in crate::ui) fn playback(
 
     // --- Automatic playback tick (runs each frame while playing) ---
     let mut auto_advance: Option<usize> = None;
+    let mut extract = None;
 
     let viewer = &mut state.volatile.md_local.viewer;
     if viewer.playing {
@@ -212,7 +429,36 @@ pub(in crate::ui) fn playback(
                 .fixed_decimals(1),
             );
         });
+
+        let viewer = &state.volatile.md_local.viewer;
+        if let Some(set_i) = viewer.mol_set_active
+            && let Some((frame, _)) = extraction_frame(state, set_i)
+        {
+            let menu = ui.menu_button(
+                RichText::new(format!("Load from frame {frame}")).color(COLOR_ACTION),
+                |ui| frame_molecule_menu(ui, state, &viewer.mol_sets[set_i], None),
+            );
+            menu.response
+                .on_hover_text("Open a molecule from this frame as a separate molecule.");
+            if let Some(selected) = menu.inner {
+                extract = selected.map(|mol_i| (set_i, mol_i));
+                let viewer = &mut state.volatile.md_local.viewer;
+                viewer.playing = false;
+                viewer.playback_accum = 0.;
+                auto_advance = None;
+            }
+        }
+
+        if !state.volatile.md_local.draw_md_mols && ui.button("Show trajectory").clicked() {
+            show_active_mol_set(state, scene, updates, redraw);
+        }
     });
+
+    if let Some(extract) = extract {
+        load_from_frame(state, scene, updates, redraw, extract);
+
+        return;
+    }
 
     if let Some(snap_i) = auto_advance
         && state.volatile.md_local.viewer.mols_and_traj_synced()
@@ -224,6 +470,7 @@ pub(in crate::ui) fn playback(
         if let Err(e) = viewer.change_snapshot(snap_i) {
             handle_err(&mut state.ui, format!("Error changing MD snapshot: {e:?}"));
         }
+        state.volatile.md_local.draw_md_mols = true;
         viewer::draw_mols(state, scene, updates);
     }
 
@@ -240,6 +487,9 @@ pub(in crate::ui) fn playback(
             // Some files, e.g. from MDposit, have no frame times.
             let frame_label = |i: usize, time: f64| match traj {
                 Some(traj) if !traj.has_times() => format!("Frame {}", traj.frame_index(i)),
+                Some(traj) if traj.frame_index(i_max) != i_max => {
+                    format!("Frame {} · {time:.2} ps", traj.frame_index(i))
+                }
                 _ => format!("{time:.2} ps"),
             };
 
@@ -276,13 +526,14 @@ pub(in crate::ui) fn playback(
 
         let posit = state.volatile.md_local.viewer.slider_posit_ui;
 
-        if posit != slider_posit_prev && posit <= state.volatile.md_local.viewer.snapshots.len() {
+        if posit != slider_posit_prev && posit < state.volatile.md_local.viewer.snapshots.len() {
             state.volatile.md_local.viewer.current_snapshot = Some(posit);
 
             if let Err(e) = state.volatile.md_local.viewer.change_snapshot(posit) {
                 handle_err(&mut state.ui, format!("Error changing MD snapshot: {e:?}"));
             }
 
+            state.volatile.md_local.draw_md_mols = true;
             viewer::draw_mols(state, scene, updates);
         }
     }
@@ -856,6 +1107,10 @@ fn show_active_mol_set(
         handle_err(&mut state.ui, "Error changing snaps".to_string());
     }
 
+    if state.volatile.md_local.viewer.mols_and_traj_synced() {
+        state.volatile.md_local.draw_md_mols = true;
+    }
+
     reset_camera(state, scene, updates, VIEW_DIR_FRONT);
     viewer::draw_mols(state, scene, updates);
 }
@@ -964,6 +1219,7 @@ pub(in crate::ui) fn viewer_mol_set(
 
     let mut close = None;
     let mut set_clicked = false;
+    let mut extract = None;
 
     for i in 0..state.volatile.md_local.viewer.mol_sets.len() {
         let mut redraw_active_set = false;
@@ -1039,9 +1295,16 @@ pub(in crate::ui) fn viewer_mol_set(
                 }
             });
 
+            let frame = extraction_frame(state, i).map(|(frame, _)| frame);
             let max_count = 5;
-            for group in sorted_groups_display.iter().take(max_count) {
-                ui.horizontal(|ui| {
+            let mut omitted = false;
+            for (j, group) in sorted_groups_display.iter().enumerate() {
+                if j >= max_count && group.extractable_mol_i.is_none() {
+                    omitted = true;
+                    continue;
+                }
+
+                ui.horizontal_wrapped(|ui| {
                     let text = if group.mol_count > 1 {
                         format!(
                             "{} ({} mols) | Atoms: {} Range: {}-{}",
@@ -1061,23 +1324,19 @@ pub(in crate::ui) fn viewer_mol_set(
                         )
                     };
 
+                    label!(ui, text, if group.visible { Color32::WHITE } else { Color32::GRAY });
+
+                    let cam_clicked = group.extractable_mol_i.is_some()
+                        && ui.button("Cam")
+                            .on_hover_text("Frame this molecule group.")
+                            .clicked();
+
+                    if let Some(mol_i) = frame_group_control(ui, state, i, group, frame) {
+                        extract = Some((i, mol_i));
+                    }
+
                     let set = &mut state.volatile.md_local.viewer.mol_sets[i];
                     let mol_group = &mut set.groups[group.group_i];
-
-                    label!(
-                        ui,
-                        text,
-                        if mol_group.visible {
-                            Color32::WHITE
-                        } else {
-                            Color32::GRAY
-                        }
-                    );
-
-                    let cam_clicked = ui
-                        .button("Cam")
-                        .on_hover_text("Frame this molecule group.")
-                        .clicked();
                     if ui.checkbox(&mut mol_group.visible, "Vis").changed() {
                         redraw_active_set = active;
                     }
@@ -1097,7 +1356,7 @@ pub(in crate::ui) fn viewer_mol_set(
                 });
             }
 
-            if sorted_groups_display.len() > max_count {
+            if omitted {
                 label!(ui, "...", Color32::WHITE);
             }
 
@@ -1118,6 +1377,10 @@ pub(in crate::ui) fn viewer_mol_set(
                 redraw.set_all();
             }
         });
+    }
+
+    if let Some(extract) = extract {
+        load_from_frame(state, scene, updates, redraw, extract);
     }
 
     if let Some(i) = close {

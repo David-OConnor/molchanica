@@ -476,7 +476,7 @@ pub fn build_molecule_inputs(
         let first_name = copy_mol_name(&name, 0, count);
         resolved_mols.push((first_name.clone(), dyn_mol.clone(), 1));
         result.push(molecule_input_from_dyn(first_name, &dyn_mol));
-        viewer_mols.push(viewer_mol(&mol.ident, &dyn_mol)?);
+        viewer_mols.push(viewer_mol(mol, &dyn_mol)?);
         placed_mols.push(dyn_mol.clone());
 
         if count > 1 {
@@ -501,7 +501,7 @@ pub fn build_molecule_inputs(
                     copy_mol_name(&name, copy_i + 1, count),
                     placed_mol,
                 ));
-                viewer_mols.push(viewer_mol(&mol.ident, placed_mol)?);
+                viewer_mols.push(viewer_mol(mol, placed_mol)?);
             }
         }
 
@@ -527,7 +527,10 @@ pub fn build_molecule_inputs(
 
 /// Viewer molecule with the elements, bonds, and atom metadata GROMACS receives. Positions are
 /// replaced from the GRO on playback.
-fn viewer_mol(ident: &str, mol: &MolDynamics) -> Result<(FfMolType, MoleculeCommon), String> {
+fn viewer_mol(
+    source: &MoleculeCommon,
+    mol: &MolDynamics,
+) -> Result<(FfMolType, MoleculeCommon), String> {
     let mut atoms: Vec<Atom> = mol.atoms.iter().map(Into::into).collect();
     if let Some(posits) = &mol.atom_posits {
         for (atom, posit) in atoms.iter_mut().zip(posits) {
@@ -540,12 +543,13 @@ fn viewer_mol(ident: &str, mol: &MolDynamics) -> Result<(FfMolType, MoleculeComm
         .iter()
         .map(|b| Bond::from_generic(b, &atoms))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| format!("Invalid bonds in {ident} for GROMACS playback"))?;
+        .map_err(|_| format!("Invalid bonds in {} for GROMACS playback", source.ident))?;
 
-    Ok((
-        mol.ff_mol_type,
-        MoleculeCommon::new(ident.to_owned(), atoms, bonds, Default::default(), None),
-    ))
+    let mut common =
+        MoleculeCommon::new(source.ident.clone(), atoms, bonds, Default::default(), None);
+    common.name = source.name.clone();
+
+    Ok((mol.ff_mol_type, common))
 }
 
 fn copy_mol_name(base: &str, copy_i: usize, copy_count: usize) -> String {

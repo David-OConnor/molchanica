@@ -955,6 +955,7 @@ fn load_xtb(dir: &Path, max_gb: f32) -> io::Result<LoadedRun> {
     let load_info = auto.summary(&snapshots, total);
 
     let mut trajectory = Trajectory::new_in_memory(snapshots.clone(), name, dt);
+    trajectory.source_frame_step = auto.step;
     trajectory.ui_active = true;
     let inputs = geometry
         .filter(|_| settings.is_some())

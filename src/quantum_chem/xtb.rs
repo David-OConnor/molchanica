@@ -429,10 +429,8 @@ pub fn poll_md(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates
         LoadKind::InMemory,
     );
     let snaps = trajectory_snapshots(frames.into_iter().step_by(post.step));
-    let load_info = result
-        .auto_load
-        .then(post)
-        .summary(&snaps, result.total_frames);
+    let load = result.auto_load.then(post);
+    let load_info = load.summary(&snaps, result.total_frames);
 
     let mol_refs: Vec<_> = result
         .mols
@@ -457,6 +455,7 @@ pub fn poll_md(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates
         result.dt,
     );
 
+    trajectory.source_frame_step = load.step;
     trajectory.ui_active = true;
     trajectory.run_mol_set_path = Some(run_path);
     state.trajectories.push(trajectory);

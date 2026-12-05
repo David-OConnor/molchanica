@@ -17,7 +17,7 @@ use hartree::{
     composite::{self, Composite},
     core::{
         Atom,
-        units::{AU_DIPOLE_TO_DEBYE, BOHR_TO_ANGSTROM, HARTREE_TO_EV},
+        units::{BOHR_TO_ANGSTROM, HARTREE_TO_EV},
     },
     dft::FunctionalSpec,
     disp::Dispersion,
@@ -43,9 +43,6 @@ pub const DOCS: &str = "https://docs.rs/hartree/0.2.3/hartree/";
 const GEOMETRY: &str = "molecule.xyz";
 const FINAL_GEOMETRY: &str = "final.xyz";
 const OUTPUT: &str = "hartree.out";
-
-/// Mayer bond orders below this aren't reported. ORCA's default.
-const MAYER_THRESHOLD: f64 = 0.1;
 
 const COMPOSITE: &str = "Composite (built-in basis)";
 
@@ -128,7 +125,7 @@ keyword_enum! {
     /// What Hartree computes. The keyword is the CLI flag.
     HartreeTask {
         #[default]
-        SinglePoint => ("Single-point energy", "", "Energy and properties at this geometry."),
+        SinglePoint => ("Single-point energy", "", "Energy and orbitals at this geometry."),
         Optimize => ("Optimize geometry", "--opt", "Minimize the energy with respect to atom positions."),
         OptFreq => ("Optimize, then frequencies", "--opt", "Optimize, then compute vibrational frequencies at the result to confirm a minimum, and thermochemistry."),
         Frequencies => ("Vibrational frequencies", "--freq", "Harmonic frequencies from a numerical Hessian, and thermochemistry at 298.15 K. Use an optimized geometry."),
@@ -161,8 +158,8 @@ keyword_enum! {
     IntegralBackend {
         #[default]
         Auto => ("Auto", "", "In-core or integral-direct, by estimated cost."),
-        Ri => ("RI-JK", "--ri", "Density-fitted Coulomb and exchange. Faster for larger molecules. HF and DFT single points, without properties."),
-        Direct => ("Integral-direct", "--direct", "Recompute integrals each iteration instead of storing them: less memory, slower. HF single points, without properties."),
+        Ri => ("RI-JK", "--ri", "Density-fitted Coulomb and exchange. Faster for larger molecules. HF and DFT single points."),
+        Direct => ("Integral-direct", "--direct", "Recompute integrals each iteration instead of storing them: less memory, slower. HF single points."),
     }
 }
 
@@ -240,8 +237,6 @@ pub struct HartreeParams {
     pub all_electron: bool,
     pub solvation: HartreeSolvation,
     pub solvent: String,
-    /// Dipole, Mulliken and Löwdin charges, and Mayer bond orders.
-    pub properties: bool,
     /// For the rotational entropy.
     pub symmetry_number: u32,
     /// Set from the saved prefs, or the cores, when the quantum chemistry window first opens.
@@ -270,7 +265,6 @@ impl Default for HartreeParams {
             all_electron: false,
             solvation: HartreeSolvation::default(),
             solvent: "water".into(),
-            properties: true,
             symmetry_number: 1,
             threads: 1,
             memory_gib: 0.,
@@ -457,8 +451,9 @@ impl HartreeParams {
             _ => self.solvation(),
         };
         let integrals = self.integrals();
-        let conventional = integrals == IntegralBackend::Auto;
 
+        // No `compute_properties`: Hartree forces the in-core backend for them, which stores the
+        // full nao⁴ ERI tensor, too large for most molecules.
         Job {
             molecule,
             basis: resolved.basis.clone(),
@@ -467,9 +462,6 @@ impl HartreeParams {
                 all_electron: self.all_electron,
                 direct: integrals == IntegralBackend::Direct,
                 ri: integrals == IntegralBackend::Ri,
-                compute_properties: self.properties
-                    && conventional
-                    && matches!(stage, Stage::Single | Stage::Frequencies),
                 compute_frequencies: stage == Stage::Frequencies,
                 optimize_geometry: stage == Stage::Optimize,
                 transition_state: stage == Stage::TransitionState,
@@ -568,9 +560,6 @@ impl HartreeParams {
                 solvation.keyword(),
                 arg(self.solvent.trim())
             ));
-        }
-        if self.properties && self.integrals() == IntegralBackend::Auto {
-            words.push("--props".into());
         }
         if self.task.frequencies() && self.symmetry_number > 1 {
             words.push(format!("--symmetry-number {}", self.symmetry_number));
@@ -920,13 +909,11 @@ fn compute(job: &HartreeJob, directory: &Path, progress: &mut Progress) -> io::R
         last = Some(result);
     }
 
-    // Then the energy, properties, and frequencies at the final geometry.
+    // Then the energy, or frequencies, at the final geometry.
     let follow_up = match params.task {
         HartreeTask::SinglePoint => Some(Stage::Single),
         HartreeTask::Frequencies | HartreeTask::OptFreq => Some(Stage::Frequencies),
-        HartreeTask::Optimize | HartreeTask::TransitionState => {
-            params.properties.then_some(Stage::Single)
-        }
+        HartreeTask::Optimize | HartreeTask::TransitionState => None,
     };
     if let Some(stage) = follow_up {
         last = Some(solve(
@@ -944,7 +931,7 @@ fn compute(job: &HartreeJob, directory: &Path, progress: &mut Progress) -> io::R
         details["final_geometry"] = json!(directory.join(GEOMETRY));
     }
 
-    report(&result, &molecule, &mut details, &mut warnings, progress);
+    report(&result, &mut details, &mut warnings, progress);
 
     for note in &result.method_warnings {
         progress.line(format!("Note: {note}"));
@@ -962,10 +949,9 @@ fn compute(job: &HartreeJob, directory: &Path, progress: &mut Progress) -> io::R
     Ok(details)
 }
 
-/// Energies, orbitals, properties, and frequencies, into the details and the log.
+/// Energies, orbitals, and frequencies, into the details and the log.
 fn report(
     result: &JobResult,
-    molecule: &Molecule,
     details: &mut Value,
     warnings: &mut Vec<String>,
     progress: &mut Progress,
@@ -1050,63 +1036,6 @@ fn report(
         details["lumo_ev"] = json!(lumo);
     }
     details["orbital_energies"] = orbital_energies(&channels);
-
-    let elements: Vec<&str> = molecule
-        .atoms
-        .iter()
-        .map(|atom| atom.element.symbol())
-        .collect();
-    if let Some(properties) = &result.properties {
-        let [x, y, z] = properties.dipole_au;
-        let dipole = (x * x + y * y + z * z).sqrt() * AU_DIPOLE_TO_DEBYE;
-        details["dipole_debye"] = json!(dipole);
-        progress.line(format!("\nDipole moment: {dipole:.4} D"));
-
-        let population = &properties.population;
-        details["charges"] = json!({
-            "Mulliken": { "elements": elements, "values": population.mulliken_charges },
-            "Löwdin": { "elements": elements, "values": population.lowdin_charges },
-        });
-        progress.line(format!(
-            "\n{:>6}  {:>10}  {:>10}",
-            "Atom", "Mulliken", "Löwdin"
-        ));
-        for (i, element) in elements.iter().enumerate() {
-            progress.line(format!(
-                "{:>6}  {:>+10.5}  {:>+10.5}",
-                format!("{element}{}", i + 1),
-                population
-                    .mulliken_charges
-                    .get(i)
-                    .copied()
-                    .unwrap_or_default(),
-                population
-                    .lowdin_charges
-                    .get(i)
-                    .copied()
-                    .unwrap_or_default(),
-            ));
-        }
-
-        let mut bonds = Vec::new();
-        for (i, row) in population.mayer_bond_orders.iter().enumerate() {
-            for (j, &order) in row.iter().enumerate().skip(i + 1) {
-                if order >= MAYER_THRESHOLD {
-                    bonds.push(json!([i, j, order]));
-                    progress.line(format!(
-                        "Mayer {}{}–{}{}: {order:.3}",
-                        elements[i],
-                        i + 1,
-                        elements[j],
-                        j + 1
-                    ));
-                }
-            }
-        }
-        if !bonds.is_empty() {
-            details["mayer_bond_orders"] = json!(bonds);
-        }
-    }
 
     if let Some(frequencies) = &result.frequencies {
         let thermo = &frequencies.thermochemistry;

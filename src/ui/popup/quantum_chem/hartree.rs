@@ -404,14 +404,6 @@ fn setup_sections_ui(params: &mut HartreeParams, ui: &mut Ui) {
     });
 
     heading("hartree", "Outputs", "", ui, |ui| {
-        ui.checkbox(
-            &mut params.properties,
-            "Dipole, partial charges, and bond orders",
-        )
-        .on_hover_text("Mulliken and Löwdin charges, and Mayer bond orders.");
-        if single_point && params.integrals != IntegralBackend::Auto {
-            ui.label(RichText::new("Not with RI-JK or integral-direct.").small());
-        }
         ui.label(
             RichText::new(
                 "Orbital energies are always reported. Hartree doesn't save orbital files.",
