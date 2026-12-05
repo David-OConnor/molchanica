@@ -35,8 +35,8 @@ use crate::{
     md::MdBackend,
     selection::{Selection, ViewSelLevel},
     state::{
-        CamSnapshot, DistFilter, LabelSizes, LipidUi, MsaaSetting, NucleicAcidUi, ResColoring,
-        State, UiVisibility, Visibility,
+        CamSnapshot, DistFilter, LABEL_MAX_DIST_DEFAULT, LabelSizes, LipidUi, MsaaSetting,
+        NucleicAcidUi, ResColoring, State, UiVisibility, Visibility,
     },
 };
 
@@ -305,6 +305,8 @@ pub struct UiPrefs {
     pub dist_filter: DistFilter,
     pub nearby_dist_thresh: u16,
     pub label_sizes: LabelSizes,
+    /// Å. See `LABEL_MAX_DIST_DEFAULT`.
+    pub label_max_dist: f32,
     pub floor_visible: bool,
     /// Å between floor grid lines.
     pub floor_grid_spacing: u8,
@@ -325,6 +327,7 @@ impl Default for UiPrefs {
             visibility: Default::default(),
             ui_visibility: Default::default(),
             label_sizes: Default::default(),
+            label_max_dist: LABEL_MAX_DIST_DEFAULT,
             floor_visible: false,
             floor_grid_spacing: DEFAULT_FLOOR_GRID_SPACING,
         }
@@ -705,6 +708,7 @@ impl State {
         self.to_save.ui_prefs.visibility = self.ui.visibility.clone();
         self.to_save.ui_prefs.ui_visibility = self.ui.ui_vis.clone();
         self.to_save.ui_prefs.label_sizes = self.ui.label_sizes.clone();
+        self.to_save.ui_prefs.label_max_dist = self.ui.label_max_dist;
         self.to_save.mesh_coloring = self.ui.mesh_coloring;
         self.to_save.save_flag = false;
 
@@ -756,6 +760,7 @@ impl State {
         self.ui.visibility = self.to_save.ui_prefs.visibility.clone();
         self.ui.ui_vis = self.to_save.ui_prefs.ui_visibility.clone();
         self.ui.label_sizes = self.to_save.ui_prefs.label_sizes.clone();
+        self.ui.label_max_dist = self.to_save.ui_prefs.label_max_dist;
 
         self.ui.mesh_coloring = self.to_save.mesh_coloring;
     }

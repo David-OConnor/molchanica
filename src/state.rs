@@ -729,6 +729,8 @@ pub struct StateUi {
     /// a callback.
     pub show_docking_tools: bool,
     pub label_sizes: LabelSizes,
+    /// Å. See `LABEL_MAX_DIST_DEFAULT`. Set from prefs on load.
+    pub label_max_dist: f32,
     pub cmd_line_input: String,
     pub cmd_line_output: String,
     /// Indicates CLI, or errors more broadly by changing its displayed color.
@@ -974,6 +976,13 @@ impl<Context> Decode<Context> for LabelVis {
 }
 
 bincode::impl_borrow_decode!(LabelVis);
+
+/// Å. Per-atom and per-bond labels (serial numbers, bond orders, measurements) are hidden when the
+/// camera is farther than this from them; at that range they overlap into clutter. Molecule-level
+/// labels always show.
+pub const LABEL_MAX_DIST_DEFAULT: f32 = 50.;
+pub const LABEL_MAX_DIST_MIN: f32 = 5.;
+pub const LABEL_MAX_DIST_MAX: f32 = 500.;
 
 /// Font sizes of the text labels drawn over the 3D render. (`TextOverlay` has no separate stroke
 /// weight; the size is also what controls thickness.)

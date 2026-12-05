@@ -221,12 +221,13 @@ impl Default for MolEditorState {
 
 /// The editor's atom serial number label. This is independent of `LabelVis::atom_sn`, and colored
 /// differently from the pharmacophore feature numbering, so the two aren't confused.
-pub fn atom_sn_label(atom: &Atom, size: f32) -> TextOverlay {
+pub fn atom_sn_label(atom: &Atom, ui: &StateUi) -> TextOverlay {
     TextOverlay {
         text: atom.serial_number.to_string(),
-        size,
+        size: ui.label_sizes.atom_sn,
         color: LABEL_COLOR_ATOM,
         font_family: FontFamily::Proportional,
+        max_dist: Some(ui.label_max_dist),
     }
 }
 
@@ -1039,7 +1040,7 @@ fn draw_bond(
         neighbor_posit,
         false,
         to_hydrogen,
-        ui.visibility.labels.bond_order,
+        ui.visibility.labels.bond_order.then_some(ui.label_max_dist),
     ));
 }
 
