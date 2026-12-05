@@ -334,7 +334,7 @@ pub(in crate::ui) fn load_popups(
         let open = show_popup(
             popup("Quantum chemistry")
                 .default_width(760.0)
-                .default_height(700.0),
+                .default_height(900.0),
             ui.ctx(),
             |ui| quantum_chem::window(state, scene, updates, redraw, ui),
         );

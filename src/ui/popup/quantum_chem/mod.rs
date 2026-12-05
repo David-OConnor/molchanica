@@ -41,7 +41,7 @@ use super::{
     external_tools::{install_btn, tool_links},
     flex_lists::PageLists,
     remote_token_ui,
-    tool_runner::{JobAction, ToolWindowKind, tool_window},
+    tool_runner::{JobAction, ToolWindow, ToolWindowKind, tool_window},
 };
 use crate::{
     external_tools::{
@@ -163,6 +163,9 @@ pub(super) fn window(
         });
 
         ui.add_space(COL_SPACING);
+        recent_runs(state.ui.tool_windows.quantum_chem(), ui);
+
+        ui.add_space(COL_SPACING);
         compute_selector(
             ui,
             &mut state.to_save.quantum_compute_target,
@@ -218,6 +221,39 @@ pub(super) fn window(
 
     if let Some(request) = state.ui.tool_windows.quantum_chem().take_request() {
         handle_request(state, request, redraw, scene, updates, ui);
+    }
+}
+
+/// A dropdown of recent runs from every backend, newest first. Picking one shows its results.
+fn recent_runs(window: &mut ToolWindow, ui: &mut Ui) {
+    let picked = ComboBox::from_id_salt("recent_qc_runs")
+        .selected_text("Recent runs")
+        .height(360.)
+        .show_ui(ui, |ui| {
+            // Read from disk as the list opens, and kept while it's open.
+            let runs = window
+                .recent_runs
+                .get_or_insert_with(|| crate::quantum_chem::runs::recent(&BACKENDS));
+
+            if runs.is_empty() {
+                ui.label("No saved runs");
+            }
+
+            runs.iter()
+                .find(|run| {
+                    ui.selectable_label(false, &run.label)
+                        .on_hover_text(run.directory.display().to_string())
+                        .clicked()
+                })
+                .map(|run| (run.directory.clone(), run.tool))
+        })
+        .inner;
+
+    match picked {
+        Some(Some((directory, tool))) => window.load_saved_run(directory, tool),
+        Some(None) => {}
+        // Closed; read afresh when it next opens.
+        None => window.recent_runs = None,
     }
 }
 

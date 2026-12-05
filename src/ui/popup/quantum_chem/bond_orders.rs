@@ -281,10 +281,7 @@ fn actions_ui(
                         .as_array()
                         .is_some_and(|ids| !ids.is_empty())
                     && ui
-                        .button(
-                            RichText::new(format!("Assign bond orders to {ident}"))
-                                .color(COLOR_ACTION),
-                        )
+                        .button(RichText::new(format!("Assign BOs to {ident}")).color(COLOR_ACTION))
                         .on_hover_text("Apply the calculation's bond orders to this molecule.")
                         .clicked()
                     && let Some(target) = MolTarget::from_json(target)
@@ -293,7 +290,7 @@ fn actions_ui(
                 }
                 if let Some(path) = geometry
                     && ui
-                        .button(RichText::new("Load geometry with bond orders").color(COLOR_ACTION))
+                        .button(RichText::new("Load geom with BOs").color(COLOR_ACTION))
                         .on_hover_text("Load the calculated geometry and apply its bond orders.")
                         .clicked()
                 {
