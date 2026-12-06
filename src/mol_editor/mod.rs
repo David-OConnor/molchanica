@@ -46,8 +46,8 @@ use crate::{
     drawing::{
         EntityClass, LABEL_COLOR_ATOM, MESH_BALL_STICK_SPHERE, MESH_SPACEFILL_SPHERE, MoleculeView,
         atoms_bonds::{
-            ATOM_SHININESS, BALL_STICK_RADIUS, BALL_STICK_RADIUS_H, atom_color, bond_entities,
-            bond_mesh_type,
+            ATOM_SHININESS, BALL_STICK_RADIUS, BALL_STICK_RADIUS_H, BondMesh, atom_color,
+            bond_entities, bond_mesh, is_aromatic_ring_edge,
         },
         draw_mol_with_pharmacophore_visibility, draw_pocket,
     },
@@ -945,8 +945,8 @@ fn draw_bond(
 
     // For determining how to orient multiple-bonds. Only run for relevant bonds to save
     // computation.
-    let neighbor_posit = match bond_mesh_type(bond) {
-        BondType::Aromatic => {
+    let neighbor_posit = match bond_mesh(bond) {
+        BondMesh::Aromatic => {
             let mut hydrogen_is = Vec::with_capacity(atoms.len());
             for atom in atoms {
                 hydrogen_is.push(atom.element == Hydrogen);
@@ -955,7 +955,7 @@ fn draw_bond(
                 let n = atoms.len();
                 let mut adj = vec![Vec::new(); n];
                 for b in bonds {
-                    if bond_mesh_type(b) == BondType::Aromatic {
+                    if is_aromatic_ring_edge(b) {
                         adj[b.atom_0].push(b.atom_1);
                         adj[b.atom_1].push(b.atom_0);
                     }
@@ -974,7 +974,7 @@ fn draw_bond(
             .unwrap_or_else(|| atoms[0].posit.into());
             (centroid, false)
         }
-        BondType::Double | BondType::Triple => {
+        BondMesh::Sticks { count: 2.., .. } => {
             let mut hydrogen_is = Vec::with_capacity(atoms.len());
             for atom in atoms {
                 hydrogen_is.push(atom.element == Hydrogen);

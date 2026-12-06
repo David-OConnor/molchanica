@@ -60,6 +60,8 @@ const TRIPLE_BOND_OFFSET: f32 = 0.1;
 // Of bond radius; each cylinder of a double or triple bond.
 const DBL_BOND_RADIUS_RATIO: f32 = 0.5;
 const TRIPLE_BOND_RADIUS_RATIO: f32 = 0.4;
+// Bound the geometry generated from imported bond orders.
+const MAX_RENDERED_BOND_ORDER: f32 = 64.;
 
 // todo: Shinyness broken?
 pub const ATOM_SHININESS: f32 = 0.9;
@@ -257,8 +259,7 @@ pub fn dim_color(color: Color) -> Color {
     drawing::blend_color(color, BACKGROUND_COLOR, DIMMED_AMT)
 }
 
-/// Adds a cylindrical bond. This is divided into two halves, so they can be color-coded by their side's
-/// atom. Adds optional rounding. `thickness` is relative to BOND_RADIUS.
+/// Adds two colored cylinder halves with optional rounded caps.
 fn add_bond(
     posits: (Vec3, Vec3),
     colors: (Color, Color),
@@ -268,6 +269,7 @@ fn add_bond(
     caps: bool,
     radius_scaler: f32,
     mol_type: MolType,
+    opacity: f32,
 ) -> Vec<Entity> {
     let mut result = Vec::new();
 
@@ -331,6 +333,10 @@ fn add_bond(
     result.push(entity_0);
     result.push(entity_1);
 
+    for entity in &mut result {
+        entity.opacity = opacity;
+    }
+
     result
 }
 
@@ -373,32 +379,64 @@ fn bond_radius_scaler(mol_type: MolType, mol_active: bool, to_hydrogen: bool) ->
     result
 }
 
-/// Radius of a cylinder enclosing a bond's drawn cylinders (excluding the aromatic inner one).
-pub(crate) fn bond_extent_radius(bond_type: BondType, mol_type: MolType, to_hydrogen: bool) -> f32 {
-    match bond_type {
-        BondType::Double => BOND_RADIUS_BASE * DBL_BOND_RADIUS_RATIO + DBL_BOND_OFFSET,
-        BondType::Triple => BOND_RADIUS_BASE * TRIPLE_BOND_RADIUS_RATIO + TRIPLE_BOND_OFFSET,
-        _ => BOND_RADIUS_BASE * bond_radius_scaler(mol_type, false, to_hydrogen),
+fn multiple_bond_dimensions(count: usize) -> (f32, f32) {
+    match count {
+        2 => (2. * DBL_BOND_OFFSET, DBL_BOND_RADIUS_RATIO),
+        _ => (TRIPLE_BOND_OFFSET, TRIPLE_BOND_RADIUS_RATIO),
     }
 }
 
-// Non-integer bond order ranges, for drawing. Aromatic spans delocalized bonds, e.g.
-// benzene (Wiberg ~1.43, Mayer ~1.38), carboxylates, and nitro groups.
-const NON_INT_AR_MIN: f32 = 1.3;
-const NON_INT_DOUBLE_MIN: f32 = 1.7;
-const NON_INT_TRIPLE_MIN: f32 = 2.5;
+/// Radius enclosing the drawn sticks, excluding the aromatic inner stick.
+pub(crate) fn bond_extent_radius(bond: &Bond, mol_type: MolType, to_hydrogen: bool) -> Option<f32> {
+    match bond_mesh(bond) {
+        BondMesh::Sticks { count: 0, .. } => None,
+        BondMesh::Sticks { count: 1, .. } | BondMesh::Aromatic => {
+            Some(BOND_RADIUS_BASE * bond_radius_scaler(mol_type, false, to_hydrogen))
+        }
+        BondMesh::Sticks { count, .. } => {
+            let (spacing, radius_scaler) = multiple_bond_dimensions(count);
 
-/// The bond type whose mesh we draw. Maps non-integer orders to the nearest drawable type.
-pub(crate) fn bond_mesh_type(bond: &Bond) -> BondType {
-    if bond.bond_type != BondType::NonInteger {
-        return bond.bond_type;
+            Some(BOND_RADIUS_BASE * radius_scaler + spacing * (count - 1) as f32 / 2.)
+        }
     }
+}
 
-    match bond.order() {
-        o if o >= NON_INT_TRIPLE_MIN => BondType::Triple,
-        o if o >= NON_INT_DOUBLE_MIN => BondType::Double,
-        o if o >= NON_INT_AR_MIN => BondType::Aromatic,
-        _ => BondType::Single,
+pub(crate) enum BondMesh {
+    Aromatic,
+    Sticks { count: usize, last_opacity: f32 },
+}
+
+pub(crate) fn is_aromatic_ring_edge(bond: &Bond) -> bool {
+    // Preserve the placement of aromatic inner sticks in rings with mixed bond types.
+    bond.bond_type == BondType::Aromatic
+        || (bond.bond_type == BondType::NonInteger && (1.3..1.7).contains(&bond.order()))
+}
+
+pub(crate) fn bond_mesh(bond: &Bond) -> BondMesh {
+    let count = match bond.bond_type {
+        BondType::Aromatic => return BondMesh::Aromatic,
+        BondType::Double => 2,
+        BondType::Triple => 3,
+        BondType::NonInteger => {
+            let order = bond.order();
+            let order = if order.is_finite() {
+                order.clamp(0., MAX_RENDERED_BOND_ORDER)
+            } else {
+                1.
+            };
+            let count = order.ceil();
+
+            return BondMesh::Sticks {
+                count: count as usize,
+                last_opacity: order - (count - 1.).max(0.),
+            };
+        }
+        _ => 1,
+    };
+
+    BondMesh::Sticks {
+        count,
+        last_opacity: 1.,
     }
 }
 
@@ -413,9 +451,7 @@ pub fn bond_entities(
     draw_md_mols: bool,
     // No caps for ball and stick
     caps: bool,
-    // A Neighbor, in the case of aromataic, double bonds, and triple bonds. We use this to determine how
-    // to orient the bond meshes, e.g. in plane with a ring. Second pararm is if the bond is from posit 1,
-    // vice posit 0.
+    // Neighbor position for orienting aromatic and multiple sticks.
     neighbor: (Vec3, bool),
     mol_active: bool,  // i.e. selected
     to_hydrogen: bool, // A covalent bond to H
@@ -441,9 +477,9 @@ pub fn bond_entities(
         radius_scaler *= MD_SOLVENT_BOND_RADIUS_SCALE;
     }
 
-    match bond_mesh_type(bond) {
+    match bond_mesh(bond) {
         // Draw a normal mesh, the same as a single, and a second thinner and shorter inner one.
-        BondType::Aromatic => {
+        BondMesh::Aromatic => {
             // Compute the dihedral angle so we always place the smaller, offset bond on the inside.
 
             let (posit_0_inner, posit_1_inner, center_inner, dist_half_inner) = {
@@ -481,6 +517,7 @@ pub fn bond_entities(
                 caps,
                 thickness_outer,
                 mol_type,
+                1.,
             ));
 
             // Smaller bond on the inside.
@@ -493,75 +530,14 @@ pub fn bond_entities(
                 caps,
                 thickness_inner,
                 mol_type,
+                1.,
             ));
         }
-        BondType::Double => {
-            // Draw two offset bond cylinders.
-            let dir_in = bond_offset_direction(diff_unit, center, neighbor.0);
-            let offset_a = dir_in * DBL_BOND_OFFSET;
-            let offset_b = -offset_a;
-
-            result.extend(add_bond(
-                (posit_0 + offset_a, posit_1 + offset_a),
-                (color_0, color_1),
-                center + offset_a,
-                orientation,
-                dist_half,
-                caps,
-                DBL_BOND_RADIUS_RATIO,
-                mol_type,
-            ));
-
-            result.extend(add_bond(
-                (posit_0 + offset_b, posit_1 + offset_b),
-                (color_0, color_1),
-                center + offset_b,
-                orientation,
-                dist_half,
-                caps,
-                DBL_BOND_RADIUS_RATIO,
-                mol_type,
-            ));
-        }
-        BondType::Triple => {
-            // Draw a central cylinder and two offset cylinders.
-            let dir_in = bond_offset_direction(diff_unit, center, neighbor.0);
-            let offset_a = dir_in * TRIPLE_BOND_OFFSET;
-            let offset_b = -offset_a;
-
-            result.extend(add_bond(
-                (posit_0, posit_1),
-                (color_0, color_1),
-                center,
-                orientation,
-                dist_half,
-                caps,
-                TRIPLE_BOND_RADIUS_RATIO,
-                mol_type,
-            ));
-            result.extend(add_bond(
-                (posit_0 + offset_a, posit_1 + offset_a),
-                (color_0, color_1),
-                center + offset_a,
-                orientation,
-                dist_half,
-                caps,
-                TRIPLE_BOND_RADIUS_RATIO,
-                mol_type,
-            ));
-            result.extend(add_bond(
-                (posit_0 + offset_b, posit_1 + offset_b),
-                (color_0, color_1),
-                center + offset_b,
-                orientation,
-                dist_half,
-                caps,
-                TRIPLE_BOND_RADIUS_RATIO,
-                mol_type,
-            ));
-        }
-        // Single bonds, and others.
-        _ => {
+        BondMesh::Sticks { count: 0, .. } => (),
+        BondMesh::Sticks {
+            count: 1,
+            last_opacity,
+        } => {
             result.extend(add_bond(
                 (posit_0, posit_1),
                 (color_0, color_1),
@@ -571,7 +547,41 @@ pub fn bond_entities(
                 caps,
                 radius_scaler,
                 mol_type,
+                last_opacity,
             ));
+        }
+        BondMesh::Sticks {
+            count,
+            last_opacity,
+        } => {
+            let (spacing, radius_scaler) = multiple_bond_dimensions(count);
+            let step = bond_offset_direction(diff_unit, center, neighbor.0) * spacing;
+            let has_center = count % 2 == 1;
+            let first_pair = if has_center { 1. } else { 0.5 };
+            let offsets = has_center
+                .then_some(0.)
+                .into_iter()
+                .chain((0..count / 2).flat_map(|i| {
+                    let offset = first_pair + i as f32;
+                    [offset, -offset]
+                }));
+
+            for (i, offset) in offsets.enumerate() {
+                let offset = step * offset;
+                let opacity = if i + 1 == count { last_opacity } else { 1. };
+
+                result.extend(add_bond(
+                    (posit_0 + offset, posit_1 + offset),
+                    (color_0, color_1),
+                    center + offset,
+                    orientation,
+                    dist_half,
+                    caps,
+                    radius_scaler,
+                    mol_type,
+                    opacity,
+                ));
+            }
         }
     }
 

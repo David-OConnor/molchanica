@@ -18,7 +18,7 @@ use crate::{
     drawing::{
         ATOM_SHININESS, BALL_STICK_RADIUS, COLOR_SELECTED, EntityClass, MESH_BALL_STICK_SPHERE,
         MESH_SPACEFILL_SPHERE, MoleculeView,
-        atoms_bonds::{BOND_RADIUS_BASE, bond_entities, bond_extent_radius, bond_mesh_type},
+        atoms_bonds::{BOND_RADIUS_BASE, bond_entities, bond_extent_radius},
         ribbon_mesh::build_ribbon_mesh,
     },
     inspection::AtomRef,
@@ -173,10 +173,12 @@ pub fn pick(state: &State, ray: &PickRay) -> Option<(Selection, PickScore, (MolT
                     }
                     let to_h = common.atoms[bond.atom_0].element == Element::Hydrogen
                         || common.atoms[bond.atom_1].element == Element::Hydrogen;
-                    let radius =
-                        bond_extent_radius(bond_mesh_type(bond), selected.mol_type, to_h) * size;
+                    let Some(radius) = bond_extent_radius(bond, selected.mol_type, to_h) else {
+                        continue;
+                    };
+
                     consider(
-                        ray.capsule(position(bond.atom_0), position(bond.atom_1), radius),
+                        ray.capsule(position(bond.atom_0), position(bond.atom_1), radius * size),
                         Selection::from_bond(selected.mol_type, selected.mol_i, i),
                     );
                 }
@@ -494,7 +496,7 @@ fn fingerprint(state: &State) -> u64 {
 
 fn style_entity(entity: &mut Entity, layer: &Representation) {
     entity.class = EntityClass::Representation as u32;
-    entity.opacity = layer.opacity;
+    entity.opacity *= layer.opacity;
     if let Some([r, g, b]) = layer.color {
         entity.color = (r, g, b);
     }
