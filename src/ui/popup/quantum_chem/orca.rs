@@ -1389,6 +1389,10 @@ fn neb_ui(
             "The molecule above is the reactant. The product needs the same atoms, in the same \
             order. Written to {NEB_PRODUCT}."
         ));
+        if let Some(name) = &product.name {
+            ui.colored_label(Color32::GREEN, name);
+        }
+
         if let Some(from) = geometry_buttons(sources, ui) {
             event.use_atoms = Some((GeometrySlot::Product, from));
         }
