@@ -339,7 +339,7 @@ This application is written in rust; it compiles normally using `cargo build --r
 
 If you're not compiling on a machine with an Nvidia GPU or without the CUDA toolkit installed, append the `--no-default-features` to the build command. This will disable native-functionality GPU support on the executable produced. (e.g. MD with the *Dynamics* backend; does not effect external tools)
 
-The bundled molecule databases are optional. If `hmdb.parquet` and `ChEBI.parquet` are present in the project root, they're embedded in the executable.
+The HMDB and ChEBI molecule databases aren't in the executable. Download them from the molecule databases window; they're saved in Molchanica's data folder.
 
 At any given point, `Cargo.toml` will likely point to path dependency patch overrides, making it difficult to compile. This is due to me updating underlying libraries, in between their publish cycles. My intent is that you use Molchanica by downloading a binary on the releases page, with the source code as a reference. Or, use the underlying libraries (bio_files, bio_tools, na_seq, bio_apis, dynamics etc) as dependencies in your projects.
 

@@ -101,15 +101,16 @@ pub struct State {
     /// todo: Pharmacophore state
     pub pharmacophore: PharmacophoreState,
     pub graphics_settings: GraphicsSettings,
-    /// A curated set of common small molecules embedded in the binary and loaded on demand when
-    /// the database popup first opens. Read-only; unlike `StateVolatile::parquet_dbs`, it can't be
-    /// added to or deleted from. `None` before loading, if this build has no database embedded, or
-    /// if it failed to load.
+    /// A curated set of common small molecules, downloaded on demand from the `molecule-db-v1`
+    /// GitHub release into the data root, and loaded when the database popup first opens.
+    /// Read-only; unlike `StateVolatile::parquet_dbs`, it can't be added to or deleted from. `None`
+    /// before loading, if not downloaded, or if it failed to load.
     ///
     /// We use [HMDB (Human Metabolome Database)](hmdb.ca/downloads) for this; it's provided as a single
     /// SDF ("Metabolite Structures"), and an archive of data in XML format; we use both.
     /// This isn't source controlled. To build it, download these directly. Create a DB in
-    /// the GUI. Add this molecule to the DB. Name/rename the file `hmdb_mol_db.parquet`.
+    /// the GUI. Add this molecule to the DB. Name/rename the file `hmdb.parquet`, and upload it to
+    /// the release.
     /// Note: We also run `python scripts/populate_hmdb_cids.py ~/Desktop` etc to copy the PubChem
     /// CIDs and ChEBI, DrugBank and KEGG accessions from the XML into the SDF prior to loading.
     /// Requires you to have the .sdf and the associated XML in the selected directory.
@@ -118,7 +119,7 @@ pub struct State {
     /// Download `chebi_3_stars.sdf.gz`. (3 stars implies they are vetted, I believe). Don't
     /// use the Lite version; we need the additional metadata fields e.g. PubChem CID that aren't
     /// in it. Like with the built-in HMDB database, load it using the GUI. (No pre-processing required, unlike
-    /// HMDB)
+    /// HMDB). Upload it to the release as `ChEBI.parquet`.
     pub chebi_mol_db: Option<ParquetMolDb>,
     /// The open project: its file and name. Its contents are the rest of `State`.
     pub project: Option<crate::project::Project>,
@@ -513,7 +514,7 @@ pub struct StateVolatile {
     pub representations: crate::drawing::representations::RepresentationCache,
     pub dialogs: FileDialogs,
     pub thread_receivers: ThreadReceivers,
-    /// Prevents repeatedly starting the built-in database worker if an embedded database is
+    /// Prevents repeatedly starting the built-in database worker if a built-in database is
     /// absent or failed to decode.
     pub builtin_mol_db_load_started: bool,
     /// Session restoration starts after egui has produced its first frame, instead of delaying
@@ -634,7 +635,7 @@ impl StateVolatile {
     }
 }
 
-/// Which molecule database the UI is acting on. The ones embedded in the binary live in
+/// Which molecule database the UI is acting on. The built-in ones live in
 /// `State::hmdb_mol_db` and `State::chebi_mol_db`, and the rest, which the user opened, in
 /// `StateVolatile::parquet_dbs`.
 #[derive(Clone, Copy, Debug, PartialEq)]

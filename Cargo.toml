@@ -83,13 +83,10 @@ serde_json = "1.0"
 serde_yaml = "0.9"
 flate2 = "1.1" # Preview and load compressed model outputs while preserving raw files.
 
-# We use Parquet for molecule databases, e.g. for screening, and a built-in convenience set.
+# We use Parquet for molecule databases, e.g. for screening, and a downloadable convenience set.
 # Parquet is the on-disk format; Arrow is its in-memory format.
 parquet = { version = "60.2", features = ["arrow"] }
 arrow = "60.2"
-# Parquet reads from anything implementing `ChunkReader`; `Bytes` is how we point one at the
-# database embedded in the binary, rather than a file on disk.
-bytes = "1.12"
 
 # `dynamic-loading` rather than `dynamic-linking`: the CUDA driver library is resolved with
 # `dlopen`/`LoadLibrary` on first use instead of being a load-time dependency of the executable.

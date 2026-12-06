@@ -28,7 +28,7 @@ use mol_defs::{
 use crate::{
     file_io::{SessionRestoreItem, SessionRestorePayload, managed_mols, parse_session_history},
     md::gromacs::on_gromacs_md_complete,
-    mol_db::{ParquetMolDb, load_chebi_mol_db, load_hmdb_mol_db},
+    mol_db::{ParquetMolDb, download::MolDbDownload, load_chebi_mol_db, load_hmdb_mol_db},
     mol_editor,
     prefs::OpenType,
     render::MESH_PEP_SOLVENT_SURFACE,
@@ -48,6 +48,8 @@ pub struct ThreadReceivers {
     pub query: Option<Receiver<QueryResult>>,
     /// Built-in molecule databases are decoded only if their popup is opened.
     pub builtin_mol_dbs: Option<Receiver<BuiltinMolDbResult>>,
+    /// Downloading the built-in molecule databases.
+    pub mol_db_download: Option<MolDbDownload>,
     /// Previous-session files are parsed serially on one worker and applied one at a time on the
     /// UI thread. Keeping the failure list alongside the receiver mirrors the worker's lifetime.
     pub session_restore: Option<SessionRestoreReceiver>,
@@ -102,6 +104,7 @@ impl ThreadReceivers {
     pub fn has_pending(&self) -> bool {
         self.query.is_some()
             || self.builtin_mol_dbs.is_some()
+            || self.mol_db_download.is_some()
             || self.session_restore.is_some()
             || !self.mol_pending_data_avail.is_empty()
             || self.pubchem_properties_avail.is_some()
@@ -292,23 +295,33 @@ pub enum BuiltinMolDbResult {
     Chebi(Option<ParquetMolDb>),
 }
 
-/// Decode and index the large embedded databases away from the UI thread. Results are streamed so
-/// the first database can become available without waiting for the second one.
+/// Index the large built-in databases away from the UI thread. Results are streamed so the first
+/// database can become available without waiting for the second one. Ones already loaded are
+/// skipped, e.g. when reloading after a download.
 pub fn start_builtin_mol_db_load(state: &mut State) {
     if state.volatile.builtin_mol_db_load_started {
         return;
     }
 
     state.volatile.builtin_mol_db_load_started = true;
+
+    let load_hmdb = state.hmdb_mol_db.is_none();
+    let load_chebi = state.chebi_mol_db.is_none();
+    let dir = state.volatile.prefs_dir.clone();
+
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        if tx
-            .send(BuiltinMolDbResult::Hmdb(load_hmdb_mol_db()))
-            .is_err()
+        if load_hmdb
+            && tx
+                .send(BuiltinMolDbResult::Hmdb(load_hmdb_mol_db(&dir)))
+                .is_err()
         {
             return;
         }
-        let _ = tx.send(BuiltinMolDbResult::Chebi(load_chebi_mol_db()));
+
+        if load_chebi {
+            let _ = tx.send(BuiltinMolDbResult::Chebi(load_chebi_mol_db(&dir)));
+        }
     });
     state.volatile.thread_receivers.builtin_mol_dbs = Some(rx);
 }
@@ -810,6 +823,40 @@ pub fn handle_thread_rx(
         Some(Ok(BuiltinMolDbResult::Chebi(db))) => state.chebi_mol_db = db,
         Some(Err(TryRecvError::Disconnected)) => {
             state.volatile.thread_receivers.builtin_mol_dbs = None;
+        }
+        Some(Err(TryRecvError::Empty)) | None => {}
+    }
+
+    let mol_db_download_result = state
+        .volatile
+        .thread_receivers
+        .mol_db_download
+        .as_ref()
+        .map(|d| d.rx.try_recv());
+    match mol_db_download_result {
+        Some(Ok(result)) => {
+            state.volatile.thread_receivers.mol_db_download = None;
+
+            match result {
+                Ok(()) => handle_success(
+                    &mut state.ui,
+                    "Downloaded the ChEBI and HMDB databases".to_owned(),
+                ),
+                Err(e) => handle_err(
+                    &mut state.ui,
+                    format!("Error downloading the molecule databases: {e}"),
+                ),
+            }
+
+            // Load whatever arrived; the popup restarts the loader.
+            state.volatile.builtin_mol_db_load_started = false;
+        }
+        Some(Err(TryRecvError::Disconnected)) => {
+            state.volatile.thread_receivers.mol_db_download = None;
+            handle_err(
+                &mut state.ui,
+                "Molecule database download stopped unexpectedly".to_owned(),
+            );
         }
         Some(Err(TryRecvError::Empty)) | None => {}
     }
