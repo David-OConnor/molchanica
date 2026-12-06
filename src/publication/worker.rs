@@ -22,11 +22,13 @@ use super::{Figure, Measurement, RenderEvent, Settings, renderer};
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
-const PRIMITIVE_MESHES: [usize; 4] = [
+const PRIMITIVE_MESHES: [usize; 6] = [
     crate::render::MESH_SPHERE_HIGHRES,
     crate::render::MESH_SPHERE_LOWRES,
     crate::render::MESH_SPHERE_MEDRES,
     crate::render::MESH_BOND,
+    crate::render::MESH_PARTIAL_BOND,
+    crate::render::MESH_PARTIAL_BOND_CAP,
 ];
 
 /// Copy only data required for the frozen figure. Do not clone unused density/surface meshes,
@@ -367,7 +369,10 @@ fn render_job(root: &Path) -> Result<(), String> {
             .meshes
             .get_mut(index)
             .ok_or("Invalid primitive mesh reference")?;
-        *mesh = if index == crate::render::MESH_BOND {
+        *mesh = if matches!(
+            index,
+            crate::render::MESH_BOND | crate::render::MESH_PARTIAL_BOND
+        ) {
             Mesh::new_cylinder(
                 1.,
                 crate::drawing::atoms_bonds::BOND_RADIUS_BASE,

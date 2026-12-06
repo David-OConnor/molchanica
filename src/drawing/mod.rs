@@ -1413,7 +1413,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
             ui.visibility.labels.bond_order.then_some(ui.label_max_dist),
         );
 
-        for ent in entities.iter_mut().filter(|ent| ent.overlay_text.is_none()) {
+        for ent in entities.iter_mut().filter(|ent| ent.opacity == 1.) {
             ent.outline = outline;
         }
 

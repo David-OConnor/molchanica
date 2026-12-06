@@ -48,9 +48,11 @@ pub const MESH_FLOOR_GRID_Z: usize = 13;
 pub const MESH_FLOOR_AXIS_X: usize = 14;
 pub const MESH_FLOOR_AXIS_Z: usize = 15;
 pub const MESH_VOLUME: usize = 16;
+pub const MESH_PARTIAL_BOND: usize = 17;
+pub const MESH_PARTIAL_BOND_CAP: usize = 18;
 
 // We support an arbitrary number of pockets.
-pub const MESH_POCKET_START: usize = 17;
+pub const MESH_POCKET_START: usize = 19;
 
 // pub const SHELL_OPACITY: f32 = 0.01;
 
@@ -227,10 +229,11 @@ pub fn render(state: State) {
             floor::mesh_grid_line(false),
             floor::mesh_axis(true),
             floor::mesh_axis(false),
-            Mesh::default(), // Cube isosurfaces.
-                             // No placeholder for pockets; we add them as required.
-                             // Mesh::new_box(1., 1., 1.), // Placeholder for pocket; populated later.
+            Mesh::default(),                              // Cube isosurfaces.
+            Mesh::new_cylinder(1., BOND_RADIUS_BASE, 14), // Partial bond
+            Mesh::new_sphere(1., 1),                      // Partial bond cap
         ],
+        single_sided_transparent_meshes: vec![MESH_PARTIAL_BOND, MESH_PARTIAL_BOND_CAP],
         entities: Vec::new(),
         gaussians: Vec::new(),
         camera,
