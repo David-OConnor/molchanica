@@ -376,15 +376,15 @@ pub(super) fn heading(
         });
 }
 
-/// A dropdown over a keyword enum.
+/// A dropdown over a keyword enum, or over `in` some of its values.
 macro_rules! keyword_combo {
-    ($ui:expr, $label:expr, $id:expr, $value:expr, $ty:ty, $help:expr) => {{
+    ($ui:expr, $label:expr, $id:expr, $value:expr, in $options:expr, $help:expr) => {{
         $ui.horizontal(|ui| {
             ui.label($label).on_hover_text($help);
             ComboBox::from_id_salt($id)
                 .selected_text($value.label())
                 .show_ui(ui, |ui| {
-                    for option in <$ty>::ALL {
+                    for option in $options {
                         let response = ui.selectable_value($value, *option, option.label());
                         if !option.help().is_empty() {
                             response.on_hover_text(option.help());
@@ -395,6 +395,9 @@ macro_rules! keyword_combo {
                 .on_hover_text($help);
         });
     }};
+    ($ui:expr, $label:expr, $id:expr, $value:expr, $ty:ty, $help:expr) => {
+        keyword_combo!($ui, $label, $id, $value, in <$ty>::ALL, $help)
+    };
 }
 pub(super) use keyword_combo;
 

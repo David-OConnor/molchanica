@@ -314,7 +314,7 @@ pub fn find_executable(tool: Tool) -> io::Result<PathBuf> {
     })
 }
 
-/// In the bundle directory, then on `PATH`.
+/// In the bundle directory, then on `PATH`. g-xTB's `xtb` on `PATH` would be xTB's.
 fn find_native_executable(spec: &ToolSpec) -> Option<PathBuf> {
     if let Some(root) = spec.bundle_root() {
         for directory in [root.clone(), root.join("bin")] {
@@ -323,6 +323,10 @@ fn find_native_executable(spec: &ToolSpec) -> Option<PathBuf> {
             }
         }
     }
+    if spec.tool == Tool::Gxtb {
+        return None;
+    }
+
     find_on_path(spec.executable)
 }
 

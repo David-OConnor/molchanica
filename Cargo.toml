@@ -54,6 +54,10 @@ hartree = "0.2.3"
 rustiq-chem-core = "=0.1.0-beta.2"
 # axtb: GFN2-xTB, for the quantum chemistry window. Alternative to calling the `xTB` executable.
 axtb = "0.2"
+axtb-gxtb = "0.2.0"
+## Experimental / no crate yet. GPU-enabled alternative to axtb (And xTB)
+# Not ready yet; wait for a release
+#tb = { git = "https://github.com/atomag/tb.rs/" }
 
 # todo: Consider also tblite??
 

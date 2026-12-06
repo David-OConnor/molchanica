@@ -235,6 +235,7 @@ impl PrefsByte for Option<Tool> {
             Some(Tool::RustIq) => 5,
             Some(Tool::Hartree) => 6,
             Some(Tool::Axtb) => 7,
+            Some(Tool::Gxtb) => 8,
             _ => 0,
         }
     }
@@ -248,6 +249,7 @@ impl PrefsByte for Option<Tool> {
             5 => Some(Tool::RustIq),
             6 => Some(Tool::Hartree),
             7 => Some(Tool::Axtb),
+            8 => Some(Tool::Gxtb),
             _ => None,
         }
     }

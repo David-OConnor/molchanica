@@ -48,7 +48,7 @@ use crate::{
         tool_form::{FieldGroup, FieldKind, FormContract, FormField, Preset},
     },
     file_io::sequence::{load_sequences, seq_exts_open},
-    quantum_chem::{orca::MolTarget, runs::RecentRun},
+    quantum_chem::{orca::MolTarget, runs::RecentRun, xtb_qc::XtbProgram},
     state::{ComputationGuard, ComputationType, Computations, State},
     ui::{
         COL_SPACING, COLOR_ACTION, COLOR_AMBER, COLOR_HIGHLIGHT, ROW_SPACING,
@@ -194,6 +194,7 @@ impl ToolWindowKind {
                 Tool::PyScf,
                 Tool::Orca,
                 Tool::Xtb,
+                Tool::Gxtb,
                 Tool::Axtb,
                 Tool::RustIq,
                 Tool::Hartree,
@@ -1070,6 +1071,8 @@ pub(crate) struct ToolWindow {
     pub(super) orca: OrcaForm,
     /// The xTB backend's form, for the quantum chemistry window.
     pub(super) xtb: XtbForm,
+    /// The g-xTB program's form; the same as xTB's.
+    pub(super) gxtb: XtbForm,
     pub(super) axtb: AxtbForm,
     pub(super) rustiq: RustiqForm,
     pub(super) hartree: HartreeForm,
@@ -1124,7 +1127,8 @@ impl ToolWindow {
             boltz_outputs: HashMap::new(),
             footer_height: 0.,
             orca: OrcaForm::default(),
-            xtb: XtbForm::default(),
+            xtb: XtbForm::new(XtbProgram::Xtb),
+            gxtb: XtbForm::new(XtbProgram::Gxtb),
             axtb: AxtbForm::default(),
             rustiq: RustiqForm::default(),
             hartree: HartreeForm::default(),
@@ -1145,7 +1149,9 @@ impl ToolWindow {
                 // ORCA runs in parallel only through MPI.
                 Tool::Orca if !crate::quantum_chem::orca::parallel_ready() => 1,
                 // Small molecules run fastest on few threads.
-                Tool::Xtb | Tool::Axtb => crate::quantum_chem::default_threads().min(8),
+                Tool::Xtb | Tool::Gxtb | Tool::Axtb => {
+                    crate::quantum_chem::default_threads().min(8)
+                }
                 _ => crate::quantum_chem::default_threads(),
             }
         }
@@ -1165,6 +1171,7 @@ impl ToolWindow {
 
         self.orca.params.nprocs = self.threads[&Tool::Orca];
         self.xtb.params.threads = self.threads[&Tool::Xtb];
+        self.gxtb.params.threads = self.threads[&Tool::Gxtb];
         self.axtb.params.threads = self.threads[&Tool::Axtb];
         self.rustiq.params.threads = self.threads[&Tool::RustIq];
         self.hartree.params.threads = self.threads[&Tool::Hartree];
@@ -1178,6 +1185,7 @@ impl ToolWindow {
         let mut current = vec![
             (Tool::Orca, self.orca.params.nprocs),
             (Tool::Xtb, self.xtb.params.threads),
+            (Tool::Gxtb, self.gxtb.params.threads),
             (Tool::Axtb, self.axtb.params.threads),
             (Tool::RustIq, self.rustiq.params.threads),
             (Tool::Hartree, self.hartree.params.threads),
@@ -1537,7 +1545,11 @@ impl ToolWindow {
             return None;
         }
         if self.tool == Tool::Xtb {
-            self.draw_xtb(remote, ui);
+            self.draw_xtb(XtbProgram::Xtb, remote, ui);
+            return None;
+        }
+        if self.tool == Tool::Gxtb {
+            self.draw_xtb(XtbProgram::Gxtb, remote, ui);
             return None;
         }
         if self.tool == Tool::Axtb {
@@ -1918,22 +1930,34 @@ impl ToolWindow {
         }
     }
 
-    /// The xTB backend's form and controls.
-    fn draw_xtb(&mut self, remote: bool, ui: &mut Ui) {
+    /// The form for `program`: xTB's or g-xTB's.
+    pub(super) fn xtb_form(&mut self, program: XtbProgram) -> &mut XtbForm {
+        match program {
+            XtbProgram::Xtb => &mut self.xtb,
+            XtbProgram::Gxtb => &mut self.gxtb,
+        }
+    }
+
+    /// The xTB or g-xTB backend's form and controls.
+    fn draw_xtb(&mut self, program: XtbProgram, remote: bool, ui: &mut Ui) {
         let busy = self.busy();
         self.progress_ui(ui);
 
+        let footer_height = self.footer_height;
         ui.add_enabled_ui(!busy, |ui| {
-            let use_geometry =
-                quantum_chem::xtb::form_ui(&mut self.xtb, &self.sources, self.footer_height, ui);
+            let form = match program {
+                XtbProgram::Xtb => &mut self.xtb,
+                XtbProgram::Gxtb => &mut self.gxtb,
+            };
+            let use_geometry = quantum_chem::xtb::form_ui(form, &self.sources, footer_height, ui);
             if let Some(from) = use_geometry {
-                self.request = Some(QcRequest::XtbGeometry(from));
+                self.request = Some(QcRequest::XtbGeometry(program, from));
             }
         });
 
-        let not_ready = self.xtb.not_ready();
+        let not_ready = self.xtb_form(program).not_ready();
         if self.local_footer(remote, busy, not_ready, ui) {
-            self.request = Some(QcRequest::XtbRun);
+            self.request = Some(QcRequest::XtbRun(program));
         }
     }
 
@@ -2494,9 +2518,13 @@ impl ToolWindow {
                 Err(error) => self.error = Some(error.to_string()),
             }
         }
-        if *tool == Tool::Xtb {
-            if let Some(apply) =
-                quantum_chem::orca::summary_ui(&result.details, "xTB calculation", lists, ui)
+        if matches!(tool, Tool::Xtb | Tool::Gxtb) {
+            let heading = if *tool == Tool::Gxtb {
+                "g-xTB calculation"
+            } else {
+                "xTB calculation"
+            };
+            if let Some(apply) = quantum_chem::orca::summary_ui(&result.details, heading, lists, ui)
             {
                 self.request = Some(QcRequest::Apply(apply));
             }
@@ -2630,8 +2658,10 @@ impl ToolWindow {
                         load = Some(path.clone());
                     }
 
-                    if matches!(tool, Tool::Psi4 | Tool::PyScf | Tool::Orca | Tool::Xtb)
-                        && crate::volume::is_cube(path)
+                    if matches!(
+                        tool,
+                        Tool::Psi4 | Tool::PyScf | Tool::Orca | Tool::Xtb | Tool::Gxtb
+                    ) && crate::volume::is_cube(path)
                         && ui
                             .button(RichText::new("Open in viewer").color(COLOR_ACTION))
                             .clicked()
@@ -2896,7 +2926,7 @@ fn output_label(tool: Tool, result: &AdapterResult, path: &Path) -> String {
     }
     let native_label = match tool {
         Tool::Orca => Some(quantum_chem::orca::output_name(path)),
-        Tool::Xtb => Some(quantum_chem::xtb::output_name(path)),
+        Tool::Xtb | Tool::Gxtb => Some(quantum_chem::xtb::output_name(path)),
         Tool::Axtb => Some(quantum_chem::axtb::output_name(path)),
         Tool::RustIq => Some(quantum_chem::rustiq::output_name(path)),
         Tool::Hartree => Some(quantum_chem::hartree::output_name(path)),
@@ -2964,7 +2994,7 @@ fn primary_file(tool: Tool, result: &AdapterResult) -> Option<PathBuf> {
     if tool == Tool::Orca {
         return quantum_chem::orca::primary_file(&result.details, &result.files);
     }
-    if tool == Tool::Xtb {
+    if matches!(tool, Tool::Xtb | Tool::Gxtb) {
         return quantum_chem::xtb::primary_file(&result.details, &result.files);
     }
     if tool == Tool::Axtb {
