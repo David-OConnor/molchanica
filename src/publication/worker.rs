@@ -96,6 +96,7 @@ struct Label {
     size: f32,
     color: (u8, u8, u8, u8),
     monospace: bool,
+    bold: bool,
 }
 
 #[derive(Encode, Decode)]
@@ -155,6 +156,7 @@ impl Job {
                         size: t.size,
                         color: t.color,
                         monospace: t.font_family == egui::FontFamily::Monospace,
+                        bold: t.bold,
                     }),
                 })
                 .collect(),
@@ -191,6 +193,7 @@ impl Job {
                             egui::FontFamily::Proportional
                         },
                         max_dist: None,
+                        bold: t.bold,
                     }),
                     ..Default::default()
                 })

@@ -1,6 +1,7 @@
-use egui::{DragValue, ScrollArea, Ui};
+use egui::{DragValue, RichText, ScrollArea, Ui};
 
 use super::{Pair, Results, Row};
+use crate::ui::COLOR_ACTION;
 
 struct Change {
     pair: Pair,
@@ -86,11 +87,7 @@ impl BondAnalysis {
 }
 
 impl Results {
-    pub(super) fn bond_analysis_ui(
-        &mut self,
-        ui: &mut Ui,
-        selected: &[Pair],
-    ) -> Option<(Pair, usize)> {
+    pub(super) fn bond_analysis_ui(&mut self, ui: &mut Ui) -> Option<(Pair, usize)> {
         let mut jump = None;
         ui.separator();
         let analysis = &mut self.analysis;
@@ -114,7 +111,9 @@ impl Results {
             if ui
                 .add_enabled(
                     analysis.low < analysis.high && self.rows.len() > 1,
-                    egui::Button::new("Check for bond creation or breaks"),
+                    egui::Button::new(
+                        RichText::new("Check for bond creation or breaks").color(COLOR_ACTION),
+                    ),
                 )
                 .clicked()
             {
@@ -192,7 +191,7 @@ impl Results {
             ui.label("Run the check to apply the new thresholds.");
         }
 
-        if let &[a, b] = selected {
+        if let &[a, b] = self.shown.as_slice() {
             let pairs = [a, b];
             if self
                 .analysis

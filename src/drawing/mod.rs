@@ -109,6 +109,16 @@ const LIPID_COLOR: Color = (1.0, 1.0, 0.);
 const LIPID_BLEND_AMT: f32 = 0.3;
 pub const BLEND_AMT_MD_GROUP: f32 = 0.72;
 
+/// MD group tints for the first non-primary groups (usually ligands). Hot hues contrast with
+/// protein C (green), N (blue), and O (pink-red). Orange and magenta first, as they're the most
+/// distinct pair. Post-blend, carbon gets ~0.76 red, so these stay vivid against a dark background.
+const MD_GROUP_HOT_COLORS: [Color; 4] = [
+    (1.0, 0.25, 0.0), // Orange
+    (1.0, 0.0, 0.8),  // Magenta
+    (1.0, 0.65, 0.0), // Gold
+    (1.0, 0.0, 0.1),  // Red
+];
+
 pub const WATER_OPACITY: f32 = 1.;
 pub const PHARMACOPHORE_OPACITY: f32 = 0.3;
 pub const RADIUS_PHARMACOPHORE_HINT: f32 = 0.25;
@@ -200,6 +210,7 @@ fn text_overlay(
                 color: LABEL_COLOR_ATOM,
                 font_family: FontFamily::Proportional,
                 max_dist: Some(ui.label_max_dist),
+                bold: false,
             });
         }
     }
@@ -224,6 +235,7 @@ fn text_overlay(
                 color: LABEL_COLOR_ATOM,
                 font_family: FontFamily::Proportional,
                 max_dist: None,
+                bold: false,
             });
         }
     }
@@ -248,6 +260,7 @@ fn text_overlay(
             color,
             font_family: FontFamily::Proportional,
             max_dist: None,
+            bold: false,
         });
     }
 }
@@ -748,6 +761,17 @@ pub fn color_alternating_contrast(i: usize, min: usize, max: usize) -> Color {
         (c, 0.0, x)
     };
     (r + m, g + m, b + m)
+}
+
+/// Tint for MD group `i` of `count` tinted groups. Hot colors first, then Viridis for the rest.
+pub fn color_md_group(i: usize, count: usize) -> Color {
+    if let Some(color) = MD_GROUP_HOT_COLORS.get(i) {
+        return *color;
+    }
+
+    let n_hot = MD_GROUP_HOT_COLORS.len();
+
+    color_viridis(i - n_hot, 0, count.saturating_sub(n_hot + 1))
 }
 
 pub fn color_viridis_float(i: f32, min: f32, max: f32) -> Color {
@@ -1486,6 +1510,7 @@ fn draw_mol_pharmacophore(
                 color: LABEL_COLOR_ATOM,
                 font_family: FontFamily::Proportional,
                 max_dist: Some(ui.label_max_dist),
+                bold: false,
             });
         }
 

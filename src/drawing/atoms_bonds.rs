@@ -593,9 +593,10 @@ pub fn bond_entities(
         label.class = mol_type.entity_type() as u32;
         label.overlay_text = Some(TextOverlay {
             text: format!("{order:.2}"),
-            size: 24.,
+            size: 20.,
             color: (255, 221, 143, 255),
             max_dist: Some(max_dist),
+            bold: true,
             ..Default::default()
         });
         result.push(label);

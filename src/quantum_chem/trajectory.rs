@@ -17,7 +17,7 @@ use std::{
 };
 
 use dynamics::snapshot::Snapshot;
-use egui::{ComboBox, DragValue, RichText, ScrollArea, Ui};
+use egui::{ComboBox, DragValue, RichText, ScrollArea, TextEdit, Ui};
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::MolType;
 use na_seq::Element;
@@ -213,21 +213,128 @@ struct Results {
     title: String,
     index: &'static str,
     directory: PathBuf,
-    atoms: Vec<Element>,
+    atoms: Vec<(Element, u32)>,
     rows: Vec<Row>,
     pairs: Vec<Pair>,
-    shown: BTreeSet<Pair>,
+    shown: Vec<Pair>,
+    serial_input: [String; 2],
+    bond_input_error: Option<String>,
 }
 
 impl Results {
     fn label(&self, (a, b): Pair) -> String {
-        format!(
-            "{}{}–{}{}",
-            self.atoms[a].to_letter(),
-            a + 1,
-            self.atoms[b].to_letter(),
-            b + 1
-        )
+        format!("{}–{}", self.atom_label(a), self.atom_label(b))
+    }
+
+    fn atom_label(&self, i: usize) -> String {
+        let (element, serial) = self.atoms[i];
+
+        format!("{}{serial}", element.to_letter())
+    }
+
+    fn entered_pair(&self) -> Result<Pair, String> {
+        let atom_index = |text: &str| {
+            let serial = text
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| "Enter two atom serial numbers.".to_owned())?;
+            let mut indices = self
+                .atoms
+                .iter()
+                .enumerate()
+                .filter(|(_, atom)| atom.1 == serial);
+            let (index, _) = indices
+                .next()
+                .ok_or_else(|| format!("Atom serial {serial} is not in the selected molecule."))?;
+            if indices.next().is_some() {
+                return Err(format!(
+                    "Atom serial {serial} occurs more than once in the selected molecule."
+                ));
+            }
+
+            Ok(index)
+        };
+
+        let a = atom_index(&self.serial_input[0])?;
+        let b = atom_index(&self.serial_input[1])?;
+        if a == b {
+            return Err("Enter two different atom serial numbers.".into());
+        }
+
+        Ok((a.min(b), a.max(b)))
+    }
+
+    fn bonds_ui(&mut self, ui: &mut Ui) {
+        egui::menu::MenuButton::new("Bonds")
+            .config(
+                egui::menu::MenuConfig::new()
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+            )
+            .ui(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Atom serials");
+                    for (input, hint) in self.serial_input.iter_mut().zip(["First", "Second"]) {
+                        if ui
+                            .add(
+                                TextEdit::singleline(input)
+                                    .hint_text(hint)
+                                    .desired_width(62.),
+                            )
+                            .changed()
+                        {
+                            self.bond_input_error = None;
+                        }
+                    }
+                    if ui.button("Add pair").clicked() {
+                        match self.entered_pair() {
+                            Ok(pair) => {
+                                if !self.shown.contains(&pair) {
+                                    self.shown.push(pair);
+                                }
+                                self.bond_input_error = None;
+                            }
+                            Err(error) => self.bond_input_error = Some(error),
+                        }
+                    }
+                });
+                if let Some(error) = &self.bond_input_error {
+                    ui.label(error);
+                }
+
+                let mut remove = None;
+                ScrollArea::vertical()
+                    .id_salt("shown_bonds")
+                    .max_height(160.)
+                    .show(ui, |ui| {
+                        for &pair in &self.shown {
+                            ui.horizontal(|ui| {
+                                ui.label(self.label(pair));
+                                if ui.small_button("Remove").clicked() {
+                                    remove = Some(pair);
+                                }
+                            });
+                        }
+                    });
+                if let Some(pair) = remove {
+                    self.shown.retain(|&shown| shown != pair);
+                }
+
+                ui.collapsing("Ligand atom serials", |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("ligand_atoms")
+                        .max_height(160.)
+                        .show_rows(
+                            ui,
+                            ui.text_style_height(&egui::TextStyle::Body),
+                            self.atoms.len(),
+                            |ui, visible| {
+                                for i in visible {
+                                    ui.label(self.atom_label(i));
+                                }
+                            },
+                        );
+                });
+            });
     }
 
     fn cells(&self, row: &Row, pairs: &[Pair]) -> Vec<String> {
@@ -600,10 +707,17 @@ fn analyze(
         title,
         index: method.index(),
         directory,
-        atoms,
+        atoms: mol
+            .mol
+            .atoms
+            .into_iter()
+            .map(|a| (a.element, a.serial_number))
+            .collect(),
         rows,
         pairs,
         shown,
+        serial_input: Default::default(),
+        bond_input_error: None,
     };
     result.save("results.tsv", &result.pairs)?;
 
@@ -645,28 +759,9 @@ impl Workflow {
                 };
                 ui.label(&results.title);
                 ui.horizontal(|ui| {
-                    ui.menu_button("Bonds", |ui| {
-                        ScrollArea::vertical().max_height(280.).show(ui, |ui| {
-                            for &p in &results.pairs {
-                                let mut checked = results.shown.contains(&p);
-                                if ui.checkbox(&mut checked, results.label(p)).changed() {
-                                    if checked {
-                                        results.shown.insert(p);
-                                    } else {
-                                        results.shown.remove(&p);
-                                    }
-                                }
-                            }
-                        });
-                    });
+                    results.bonds_ui(ui);
                     if ui.button("Save displayed columns").clicked() {
-                        let pairs = results
-                            .pairs
-                            .iter()
-                            .copied()
-                            .filter(|p| results.shown.contains(p))
-                            .collect::<Vec<_>>();
-                        self.message = match results.save("selected.tsv", &pairs) {
+                        self.message = match results.save("selected.tsv", &results.shown) {
                             Ok(path) => format!("Saved {}", path.display()),
                             Err(e) => format!("Save failed: {e}"),
                         };
@@ -675,33 +770,26 @@ impl Workflow {
                         "An omitted index can be below the backend’s reporting threshold.",
                     );
                 });
-                let mut pairs: Vec<_> = results
-                    .pairs
-                    .iter()
-                    .copied()
-                    .filter(|p| results.shown.contains(p))
-                    .collect();
-                let jump = results.bond_analysis_ui(ui, &pairs);
+                let jump = results.bond_analysis_ui(ui);
                 if let Some((pair, _)) = jump
-                    && results.shown.insert(pair)
+                    && !results.shown.contains(&pair)
                 {
-                    pairs = results
-                        .pairs
-                        .iter()
-                        .copied()
-                        .filter(|p| results.shown.contains(p))
-                        .collect();
+                    results.shown.push(pair);
                 }
+
+                let pairs = &results.shown;
                 let headers = results.headers(&pairs);
                 ScrollArea::horizontal().show(ui, |ui| {
                     let mut table = egui_extras::TableBuilder::new(ui)
-                        .id_salt(("md_qc_table", &pairs))
+                        .id_salt(("md_qc_table", pairs))
                         .striped(true)
-                        .max_scroll_height(450.)
+                        .auto_shrink([true, false])
                         .columns(egui_extras::Column::auto(), headers.len());
+
                     if let Some((_, row)) = jump {
                         table = table.scroll_to_row(row, Some(egui::Align::Center));
                     }
+
                     table
                         .header(22., |mut header| {
                             for column in headers {
@@ -712,7 +800,7 @@ impl Workflow {
                         })
                         .body(|body| {
                             body.rows(20., results.rows.len(), |mut row| {
-                                for cell in results.cells(&results.rows[row.index()], &pairs) {
+                                for cell in results.cells(&results.rows[row.index()], pairs) {
                                     row.col(|ui| {
                                         ui.label(cell);
                                     });

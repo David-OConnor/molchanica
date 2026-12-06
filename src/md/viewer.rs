@@ -26,7 +26,7 @@ use na_seq::Element;
 
 use crate::{
     drawing::{
-        BLEND_AMT_MD_GROUP, blend_color, color_viridis, draw_md_hydrogen_bonds, draw_mol,
+        BLEND_AMT_MD_GROUP, blend_color, color_md_group, draw_md_hydrogen_bonds, draw_mol,
         draw_water,
     },
     mol_manip::ManipMode,
@@ -1058,7 +1058,7 @@ pub fn draw_mols(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdat
         let group_tint = if group_i == 0 {
             None
         } else {
-            Some(color_viridis(group_i - 1, 0, num_tinted_groups))
+            Some(color_md_group(group_i - 1, num_tinted_groups))
         };
 
         match mol.mol_type {
