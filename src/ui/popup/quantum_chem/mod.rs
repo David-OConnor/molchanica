@@ -55,7 +55,10 @@ use crate::{
         KCAL_PER_HARTREE,
         axtb_qc::{AxtbJob, AxtbMethod, AxtbParams, AxtbTask},
         hartree_qc::HartreeJob,
-        orca::{Choice, MolTarget, OrcaJob, overridden, read_xyz_positions, xyz_rows},
+        orca::{
+            Choice, JobFile, JobFileSource, MolTarget, OrcaJob, overridden, read_xyz_positions,
+            referenced_files, xyz_rows,
+        },
         rustiq::RustiqJob,
         xtb_qc::{XtbJob, XtbProgram},
     },
@@ -93,6 +96,8 @@ pub(super) enum QcRequest {
     FormGeometry(GeometryFrom),
     /// Put these molecules' atoms in the ORCA geometry.
     OrcaGeometry(GeometryFrom),
+    /// Put these molecules' atoms in the ORCA NEB product, or a file its input refers to.
+    OrcaAtoms(orca::GeometrySlot, GeometryFrom),
     /// Write the ORCA input text from its parameters.
     OrcaText,
     OrcaRun,
@@ -522,6 +527,15 @@ fn handle_request(
                 ),
             }
         }
+        QcRequest::OrcaAtoms(slot, from) => {
+            let geometry = geometry(state, from);
+            let window = state.ui.tool_windows.quantum_chem();
+
+            match geometry {
+                Ok(geometry) => window.orca.set_atoms(slot, &geometry.atoms, geometry.name),
+                Err(error) => window.set_error(error.to_owned()),
+            }
+        }
         QcRequest::OrcaText => {
             let window = state.ui.tool_windows.quantum_chem();
             let text = window.orca.params.make_input(window.orca.title());
@@ -543,10 +557,23 @@ fn handle_request(
                     form.title(),
                     form.target(),
                 )),
-                orca::InputMode::Text => Ok(OrcaJob::from_text(form.text.clone(), "text")),
-                orca::InputMode::Upload => fs::read_to_string(form.input_file.trim())
-                    .map(|text| OrcaJob::from_text(text, "upload"))
-                    .map_err(|error| format!("Couldn't read the input file: {error}")),
+                orca::InputMode::Text => {
+                    form.sync_files();
+                    Ok(OrcaJob::from_text(
+                        form.text.clone(),
+                        "text",
+                        form.job_files(),
+                    ))
+                }
+                orca::InputMode::Upload => {
+                    let path = Path::new(form.input_file.trim());
+                    fs::read_to_string(path)
+                        .map(|text| {
+                            let files = files_beside(&text, path.parent());
+                            OrcaJob::from_text(text, "upload", files)
+                        })
+                        .map_err(|error| format!("Couldn't read the input file: {error}"))
+                }
             };
 
             match job {
@@ -688,6 +715,23 @@ fn handle_request(
         },
         QcRequest::Apply(apply) => apply_result(state, apply, redraw),
     }
+}
+
+/// The files an ORCA input refers to by name that are in `folder`, to copy to the run folder.
+fn files_beside(input: &str, folder: Option<&Path>) -> Vec<JobFile> {
+    let folder = folder.unwrap_or(Path::new("."));
+
+    referenced_files(input)
+        .into_iter()
+        .filter_map(|name| {
+            let source = folder.join(&name);
+
+            source.is_file().then(|| JobFile {
+                name,
+                source: JobFileSource::Copy(source),
+            })
+        })
+        .collect()
 }
 
 /// Apply a run's geometry or charges to the molecule it was made from.

@@ -228,8 +228,38 @@ keyword_enum! {
         Nmr => ("NMR shieldings", "NMR", "NMR chemical shieldings, and spin–spin couplings where requested."),
         ConformerSearch => ("Conformer search (GOAT)", "GOAT", "Global conformer search. Use a fast method, e.g. GFN2-xTB; it runs many optimizations."),
         Dynamics => ("Molecular dynamics", "MD", "Ab-initio MD. Much slower than force-field MD, but bonds may form and break."),
+        Neb => ("Reaction path (NEB)", "", "Nudged elastic band from the molecule (reactant) to a product with the same atoms, in the same order. Variants find the climbing image or the transition state."),
     }
 }
+
+keyword_enum! {
+    /// The NEB variant.
+    NebKind {
+        Neb => ("NEB", "NEB", "Minimum energy path only."),
+        NebCi => ("Climbing image (NEB-CI)", "NEB-CI", "The highest image climbs to the saddle point."),
+        #[default]
+        NebTs => ("Transition state (NEB-TS)", "NEB-TS", "CI-NEB, then a TS optimization from the climbing image."),
+        FastNebTs => ("Fast NEB-TS", "FAST-NEB-TS", "One NEB iteration, then a TS optimization. Cheap; less robust."),
+        LooseNebTs => ("Loose NEB-TS", "LOOSE-NEB-TS", "Looser NEB convergence, then a TS optimization."),
+        TightNebTs => ("Tight NEB-TS", "TIGHT-NEB-TS", "Tighter NEB convergence, then a TS optimization."),
+        ZoomNeb => ("Zoom NEB", "ZOOM-NEB", "NEB, then a finer NEB around the peak."),
+        ZoomNebCi => ("Zoom NEB-CI", "ZOOM-NEB-CI", "CI-NEB, then a finer CI-NEB around the peak."),
+        ZoomNebTs => ("Zoom NEB-TS", "ZOOM-NEB-TS", "NEB, a finer NEB around the peak, then a TS optimization."),
+    }
+}
+
+impl NebKind {
+    /// Whether it ends with a TS optimization.
+    pub fn finds_ts(self) -> bool {
+        matches!(
+            self,
+            Self::NebTs | Self::FastNebTs | Self::LooseNebTs | Self::TightNebTs | Self::ZoomNebTs
+        )
+    }
+}
+
+/// The NEB product file, as the input names it.
+pub const NEB_PRODUCT: &str = "product.xyz";
 
 impl OrcaTask {
     /// Whether it optimizes the geometry, so takes the optimization settings.
@@ -651,6 +681,14 @@ pub struct OrcaParams {
     pub md_steps: u32,
     pub md_temp_k: f32,
     pub md_thermostat: MdThermostat,
+    /// For [`OrcaTask::Neb`].
+    pub neb_kind: NebKind,
+    pub neb_images: u32,
+    pub neb_preopt: bool,
+    /// Frequencies at the TS, for variants that find one.
+    pub neb_freq: bool,
+    /// The product's `* xyz` rows, in the reactant's atom order. Written to [`NEB_PRODUCT`].
+    pub neb_product: String,
     /// Set from the saved prefs, or the cores, when the quantum chemistry window first opens.
     pub nprocs: u32,
     /// MB per core. 0 for ORCA's default.
@@ -703,6 +741,11 @@ impl Default for OrcaParams {
             md_steps: 200,
             md_temp_k: 300.,
             md_thermostat: MdThermostat::default(),
+            neb_kind: NebKind::default(),
+            neb_images: 8,
+            neb_preopt: false,
+            neb_freq: true,
+            neb_product: String::new(),
             nprocs: 1,
             maxcore_mb: 0,
             plots: OrcaPlots::default(),
@@ -736,6 +779,60 @@ pub fn xyz_rows(atoms: &[(Element, Vec3)]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// An XYZ file of `* xyz` rows. Comment and blank rows are left out.
+pub fn xyz_file(rows: &str, comment: &str) -> String {
+    let rows: Vec<&str> = rows
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    let comment = comment.replace(['\r', '\n'], " ");
+
+    format!("{}\n{comment}\n{}\n", rows.len(), rows.join("\n"))
+}
+
+/// Whether `name` is a file name alone, so it stays in the run folder.
+pub fn is_bare_file_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
+}
+
+/// Files an input refers to by bare name, in order: e.g. `reactant.xyz` in
+/// `* xyzfile 0 1 reactant.xyz`, or `"product.xyz"` in a block. ORCA reads them from the run folder.
+pub fn referenced_files(input: &str) -> Vec<String> {
+    static COORDS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"(?i)^\s*\*\s*(?:xyzfile|gzmtfile|pdbfile)\s+\S+\s+\S+\s+"?([^\s"]+)"#)
+            .unwrap()
+    });
+    static QUOTED: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"(?i)"([^"]+\.(?:xyz|allxyz|hess|gbw|gzmt|pdb))""#).unwrap()
+    });
+
+    let mut names: Vec<String> = Vec::new();
+    for line in input.lines() {
+        let line = line.split('#').next().unwrap_or_default();
+        let coords = COORDS.captures(line).map(|caps| caps[1].to_owned());
+        let quoted = QUOTED.captures_iter(line).map(|caps| caps[1].to_owned());
+
+        for name in coords.into_iter().chain(quoted) {
+            if is_bare_file_name(&name) && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+
+    names
+}
+
+/// The `%geom Convergence` value matching an optimization threshold.
+fn geom_convergence(thresh: GeomOptThresh) -> &'static str {
+    match thresh {
+        GeomOptThresh::Loose => "Loose",
+        GeomOptThresh::Opt => "Normal",
+        GeomOptThresh::Tight => "Tight",
+        GeomOptThresh::VeryTight => "VeryTight",
+    }
 }
 
 /// Whether the geometry is a Gaussian-style Z-matrix, i.e. its first atom is an element alone.
@@ -903,6 +1000,45 @@ impl OrcaParams {
         None
     }
 
+    /// Why the NEB product can't be used, if it can't. `reactant`: the geometry's elements.
+    pub fn neb_error(&self, reactant: &[Option<Element>]) -> Option<&'static str> {
+        if self.task != OrcaTask::Neb {
+            return None;
+        }
+
+        if self.neb_product.trim().is_empty() {
+            return Some("Set the product geometry.");
+        }
+        if geometry_positions(&self.neb_product).is_none() {
+            return Some("Give the product as rows of element, then x, y, z in Å.");
+        }
+        if geometry_elements(&self.neb_product) != reactant {
+            return Some("The product needs the molecule's atoms, in the same order.");
+        }
+
+        None
+    }
+
+    /// Files the input refers to by name, as `(name, contents)`, written to the run folder.
+    pub fn input_files(&self, title: &str) -> Vec<(String, String)> {
+        if self.task != OrcaTask::Neb {
+            return Vec::new();
+        }
+
+        vec![(
+            NEB_PRODUCT.to_owned(),
+            xyz_file(&self.neb_product, &format!("{title} product")),
+        )]
+    }
+
+    /// The task, as results describe it.
+    fn task_label(&self) -> String {
+        match self.task {
+            OrcaTask::Neb => format!("Reaction path ({})", self.neb_kind.keyword()),
+            task => task.label().to_owned(),
+        }
+    }
+
     /// The `!` keyword lines.
     pub fn keyword_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
@@ -939,6 +1075,14 @@ impl OrcaParams {
             }
             OrcaTask::Frequencies => vec![frequency.keyword().to_owned()],
             OrcaTask::Charges => vec![self.charge_scheme.keyword().to_owned()],
+            OrcaTask::Neb => {
+                let mut keywords = vec![self.neb_kind.keyword().to_owned()];
+                if self.neb_kind.finds_ts() && self.neb_freq {
+                    keywords.push(frequency.keyword().to_owned());
+                }
+
+                keywords
+            }
             task => vec![task.keyword().to_owned()],
         };
         lines.push(task);
@@ -997,9 +1141,27 @@ impl OrcaParams {
             blocks.push("%xtb\n  XTBINPUTSTRING2 \"--molden\"\nend".into());
         }
 
+        if self.task == OrcaTask::Neb {
+            let mut block = format!("%neb\n  NEB_END_XYZFILE \"{NEB_PRODUCT}\"\n");
+            if self.neb_preopt {
+                block.push_str("  PreOpt true\n");
+            }
+            let _ = writeln!(block, "  NImages {}", self.neb_images.max(1));
+            block.push_str("end");
+            blocks.push(block);
+        }
+
         let mut geom = Vec::new();
-        if self.task.optimizes() && self.opt_max_iter > 0 {
+        // For NEB, these apply to pre-optimizing the ends, and to the TS optimization.
+        let neb = self.task == OrcaTask::Neb;
+        if (self.task.optimizes() || neb) && self.opt_max_iter > 0 {
             geom.push(format!("  MaxIter {}", self.opt_max_iter));
+        }
+        if neb && self.opt_thresh != GeomOptThresh::Opt {
+            geom.push(format!(
+                "  Convergence {}",
+                geom_convergence(self.opt_thresh)
+            ));
         }
         if self.task == OrcaTask::TransitionState {
             geom.push("  Calc_Hess true".to_owned());
@@ -1220,6 +1382,11 @@ impl OrcaParams {
                 Some(format!("{BASE}.xyz"))
             }
             OrcaTask::ConformerSearch => Some(format!("{BASE}.globalminimum.xyz")),
+            // The TS optimization's result.
+            OrcaTask::Neb if self.neb_kind.finds_ts() => Some(format!("{BASE}.xyz")),
+            OrcaTask::Neb if matches!(self.neb_kind, NebKind::NebCi | NebKind::ZoomNebCi) => {
+                Some(format!("{BASE}_NEB-CI_converged.xyz"))
+            }
             _ => None,
         }
     }
@@ -1326,6 +1493,19 @@ impl MolTarget {
     }
 }
 
+/// What to put in the run folder under a [`JobFile`]'s name.
+pub enum JobFileSource {
+    Text(String),
+    /// Copied from disk.
+    Copy(PathBuf),
+}
+
+/// A file the input refers to by name, put in the run folder before ORCA starts.
+pub struct JobFile {
+    pub name: String,
+    pub source: JobFileSource,
+}
+
 /// One ORCA run, ready to start.
 pub struct OrcaJob {
     pub input: String,
@@ -1336,6 +1516,7 @@ pub struct OrcaJob {
     pub summary: Value,
     /// For the computation status display.
     pub activity: String,
+    files: Vec<JobFile>,
     geometry_file: Option<String>,
     esp_grid_points: Option<u32>,
 }
@@ -1343,11 +1524,21 @@ pub struct OrcaJob {
 impl OrcaJob {
     /// `target`: the molecule the geometry came from, if it still matches it.
     pub fn from_params(params: &OrcaParams, title: &str, target: Option<MolTarget>) -> Self {
+        let files = params
+            .input_files(title)
+            .into_iter()
+            .map(|(name, text)| JobFile {
+                name,
+                source: JobFileSource::Text(text),
+            })
+            .collect();
+
         Self {
             input: params.make_input(title),
             mode: "parameters",
+            files,
             summary: json!({
-                "task": params.task.label(),
+                "task": params.task_label(),
                 "method": params.method(),
                 "basis": if params.uses_basis() { params.basis() } else { String::new() },
                 "charge": params.charge,
@@ -1362,8 +1553,8 @@ impl OrcaJob {
         }
     }
 
-    /// From an input written or chosen by the user.
-    pub fn from_text(input: String, mode: &'static str) -> Self {
+    /// From an input written or chosen by the user. `files`: those it refers to by name.
+    pub fn from_text(input: String, mode: &'static str, files: Vec<JobFile>) -> Self {
         let esp_grid_points = input
             .lines()
             .find_map(|line| line.strip_prefix(ESP_REQUEST)?.trim().parse().ok())
@@ -1372,6 +1563,7 @@ impl OrcaJob {
         Self {
             input,
             mode,
+            files,
             target: None,
             summary: json!({}),
             activity: "running an input".to_owned(),
@@ -1494,6 +1686,28 @@ pub(super) fn run_in(
     let input = directory.join(format!("{BASE}.inp"));
     let output = directory.join(format!("{BASE}.out"));
     fs::write(&input, &job.input)?;
+
+    for file in &job.files {
+        if !is_bare_file_name(&file.name) || file.name.eq_ignore_ascii_case(&format!("{BASE}.inp"))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Can't put {} in the run folder.", file.name),
+            ));
+        }
+
+        let path = directory.join(&file.name);
+        let written = match &file.source {
+            JobFileSource::Text(text) => fs::write(&path, text),
+            JobFileSource::Copy(source) => fs::copy(source, &path).map(|_| ()),
+        };
+        written.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("Couldn't write {}: {error}", file.name),
+            )
+        })?;
+    }
 
     let mut command = Command::new(&executable);
     if job.summary["method"] == "XTB0" {
@@ -1762,8 +1976,48 @@ pub fn parse_output(text: &str) -> Value {
     if let Some(modes) = frequencies(text) {
         details["vibrational_modes"] = Value::Array(modes);
     }
+    if let Some(images) = neb_path(text) {
+        details["neb_path"] = Value::Array(images);
+    }
 
     details
+}
+
+/// The NEB path's images, from the last path summary: each one's label (its index, or `TS`),
+/// distance along the path in Å where given, energy, energy relative to the first in kcal/mol, and
+/// marker, e.g. `CI`.
+fn neb_path(text: &str) -> Option<Vec<Value>> {
+    let mut images = Vec::new();
+
+    // A few header lines, then rows like `4  0.932  -14.40562  34.08  0.00057  0.00018 <= CI`.
+    // NEB-TS's summary has no distance column, and adds a `TS` row.
+    for line in last_section(text, "PATH SUMMARY")?.take(400) {
+        let (values, marker) = match line.split_once("<=") {
+            Some((values, marker)) => (values, marker.trim()),
+            None => (line, ""),
+        };
+        let mut words = values.split_whitespace();
+        let label = words.next().unwrap_or_default();
+        let numbers: Option<Vec<f64>> = words.map(|word| word.parse().ok()).collect();
+
+        let row = numbers.filter(|_| label == "TS" || label.parse::<u32>().is_ok());
+        let (distance, energy, relative) = match row.as_deref() {
+            Some(&[distance, energy, relative, _, _]) => (Some(distance), energy, relative),
+            Some(&[energy, relative, _, _]) => (None, energy, relative),
+            _ if images.is_empty() => continue,
+            _ => break,
+        };
+
+        images.push(json!({
+            "image": label,
+            "distance_angstrom": distance,
+            "energy_hartree": energy,
+            "relative_kcal_mol": relative,
+            "marker": marker,
+        }));
+    }
+
+    (!images.is_empty()).then_some(images)
 }
 
 /// Read the corrected scan energies and the geometry at their maximum.
