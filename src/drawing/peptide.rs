@@ -150,6 +150,7 @@ fn ribbon_text_overlay_entities(
                 color,
                 font_family: FontFamily::Proportional,
                 max_dist: None,
+                bold: false,
             });
 
             ent.class = EntityClass::Protein as u32;
@@ -182,6 +183,7 @@ fn ribbon_text_overlay_entities(
                 color: LABEL_COLOR_ATOM,
                 font_family: FontFamily::Proportional,
                 max_dist: None,
+                bold: false,
             });
             ent.class = EntityClass::Protein as u32;
             result.push(ent);
@@ -257,6 +259,7 @@ fn residue_text_overlay_entities(
             color: LABEL_COLOR_ATOM,
             font_family: FontFamily::Monospace,
             max_dist: None,
+            bold: false,
         });
         entity.opacity = 0.;
         entity.class = EntityClass::Protein as u32;

@@ -228,6 +228,7 @@ pub fn atom_sn_label(atom: &Atom, ui: &StateUi) -> TextOverlay {
         color: LABEL_COLOR_ATOM,
         font_family: FontFamily::Proportional,
         max_dist: Some(ui.label_max_dist),
+        bold: false,
     }
 }
 
