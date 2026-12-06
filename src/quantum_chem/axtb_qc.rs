@@ -50,7 +50,7 @@ const MOLDEN: &str = "orbitals.molden";
 const CANCELLED: &str = "Run cancelled";
 
 /// Wiberg bond orders below this aren't reported.
-const BOND_ORDER_THRESHOLD: f64 = 0.1;
+pub(super) const BOND_ORDER_THRESHOLD: f64 = 0.1;
 
 /// GFN2-xTB's parameters end at radon.
 const MAX_ATOMIC_NUMBER: u8 = 86;

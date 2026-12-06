@@ -1,5 +1,8 @@
 //! Single-point ligand energies and bond indices along a loaded trajectory.
 
+mod bond_changes;
+
+use bond_changes::BondAnalysis;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -111,7 +114,7 @@ impl Method {
                     geometry: geometry.clone(),
                     charge,
                     multiplicity,
-                    mayer_thresh: 0.01,
+                    mayer_thresh: MAYER_CUTOFF as f32,
                     ..Default::default()
                 };
                 params.plots.wavefunction = false;
@@ -166,6 +169,8 @@ impl Method {
     }
 }
 
+const MAYER_CUTOFF: f64 = 0.01;
+
 type Pair = (usize, usize);
 type Orders = BTreeMap<Pair, f64>;
 
@@ -185,7 +190,26 @@ struct Row {
     orders: Orders,
 }
 
+impl Row {
+    fn length(&self, (a, b): Pair) -> f64 {
+        (self.positions[a] - self.positions[b]).magnitude()
+    }
+
+    fn location(&self) -> String {
+        let mut text = format!("Frame {}", self.number);
+        if let Some(step) = self.step {
+            text.push_str(&format!(" · step {step}"));
+        }
+        if let Some(time) = self.time {
+            text.push_str(&format!(" · {time:.5} ps"));
+        }
+
+        text
+    }
+}
+
 struct Results {
+    analysis: BondAnalysis,
     title: String,
     index: &'static str,
     directory: PathBuf,
@@ -213,14 +237,11 @@ impl Results {
             row.time.map_or_else(|| "—".into(), |t| format!("{t:.5}")),
             format!("{:.9}", row.energy),
         ];
-        for &(a, b) in pairs {
-            cells.push(format!(
-                "{:.4}",
-                (row.positions[a] - row.positions[b]).magnitude()
-            ));
+        for &pair in pairs {
+            cells.push(format!("{:.4}", row.length(pair)));
             cells.push(
                 row.orders
-                    .get(&(a, b))
+                    .get(&pair)
                     .map_or_else(|| "—".into(), |v| format!("{v:.4}")),
             );
         }
@@ -233,7 +254,7 @@ impl Results {
             .map(String::from)
             .to_vec();
         for &p in pairs {
-            cells.push(format!("{} (Å)", self.label(p)));
+            cells.push(format!("{} length (Å)", self.label(p)));
             cells.push(format!("{} {}", self.label(p), self.index));
         }
 
@@ -569,7 +590,13 @@ fn analyze(
     let mut pairs: Vec<_> = candidates.into_iter().collect();
     pairs.sort_by(|a, b| score(b).total_cmp(&score(a)));
     let shown = pairs.iter().take(5).copied().collect();
+    let cutoff = match method {
+        Method::Native => MAYER_CUTOFF,
+        Method::Axtb => axtb_qc::BOND_ORDER_THRESHOLD,
+        Method::Xtb(_) | Method::Orca(_) => 0.1, // xTB wbo file cutoff.
+    };
     let result = Results {
+        analysis: BondAnalysis::new(&rows, &pairs, cutoff),
         title,
         index: method.index(),
         directory,
@@ -648,19 +675,34 @@ impl Workflow {
                         "An omitted index can be below the backend’s reporting threshold.",
                     );
                 });
-                let pairs: Vec<_> = results
+                let mut pairs: Vec<_> = results
                     .pairs
                     .iter()
                     .copied()
                     .filter(|p| results.shown.contains(p))
                     .collect();
+                let jump = results.bond_analysis_ui(ui, &pairs);
+                if let Some((pair, _)) = jump
+                    && results.shown.insert(pair)
+                {
+                    pairs = results
+                        .pairs
+                        .iter()
+                        .copied()
+                        .filter(|p| results.shown.contains(p))
+                        .collect();
+                }
                 let headers = results.headers(&pairs);
                 ScrollArea::horizontal().show(ui, |ui| {
-                    egui_extras::TableBuilder::new(ui)
+                    let mut table = egui_extras::TableBuilder::new(ui)
                         .id_salt(("md_qc_table", &pairs))
                         .striped(true)
                         .max_scroll_height(450.)
-                        .columns(egui_extras::Column::auto(), headers.len())
+                        .columns(egui_extras::Column::auto(), headers.len());
+                    if let Some((_, row)) = jump {
+                        table = table.scroll_to_row(row, Some(egui::Align::Center));
+                    }
+                    table
                         .header(22., |mut header| {
                             for column in headers {
                                 header.col(|ui| {
