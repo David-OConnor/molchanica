@@ -71,13 +71,15 @@ const
 // What the program writes beside itself. See `data_root` in src/external_tools/paths.rs.
 function DataItems: TArrayOfString;
 begin
-  SetArrayLength(Result, 6);
+  SetArrayLength(Result, 8);
   Result[0] := 'molchanica_prefs.mca';
   Result[1] := 'managed_molecules';
   Result[2] := 'molecule_diagrams';
   Result[3] := 'gpu_cache';
   Result[4] := 'process_executables';
   Result[5] := 'datasets';
+  Result[6] := 'hmdb.parquet';
+  Result[7] := 'ChEBI.parquet';
 end;
 
 // An all-users install from an older setup script launches a copy that can't save prefs. Removing

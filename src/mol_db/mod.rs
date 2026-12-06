@@ -12,6 +12,8 @@
 //! already loaded from the first. `index_and_idents` loads the idents of every row (caching them),
 //! for UI display alongside the eagerly-loaded index.
 
+pub mod download;
+
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
@@ -25,7 +27,6 @@ use arrow::{
     datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
 };
-use bytes::Bytes;
 use mol_defs::{
     molecules::{
         MolIdent,
@@ -42,7 +43,7 @@ use parquet::{
     },
     basic::Compression,
     errors::ParquetError,
-    file::{properties::WriterProperties, reader::ChunkReader},
+    file::properties::WriterProperties,
 };
 
 use crate::{
@@ -68,19 +69,12 @@ const COL_METADATA: &str = "metadata";
 const BATCH_SIZE_READ: usize = 8_192;
 const BATCH_SIZE_WRITE: usize = 2_048;
 
-// We include a collection of common small molecules with the application, so they can
-// be loaded without internet queries. Missing files leave the corresponding database unavailable.
-#[cfg(embedded_hmdb)]
-pub static HMDB_MOL_DB: &[u8] = include_bytes!("../../hmdb.parquet");
-#[cfg(not(embedded_hmdb))]
-pub static HMDB_MOL_DB: &[u8] = &[];
+// Read-only databases of common small molecules, downloaded on demand into the data root (beside the
+// executable and prefs file); see `download`. A missing file leaves that database unavailable.
+pub const HMDB_DB_FILE: &str = "hmdb.parquet";
+pub const CHEBI_DB_FILE: &str = "ChEBI.parquet";
 
-#[cfg(embedded_chebi)]
-pub static CHEBI_MOL_DB: &[u8] = include_bytes!("../../ChEBI.parquet");
-#[cfg(not(embedded_chebi))]
-pub static CHEBI_MOL_DB: &[u8] = &[];
-
-/// Name shown in the UI for the database embedded in the binary; it has no filename.
+/// Names shown in the UI for the built-in databases.
 pub const HMDB_DB_NAME: &str = "HMDB (built in)";
 pub const CHEBI_DB_NAME: &str = "ChEBI (built in)";
 
@@ -363,25 +357,32 @@ pub struct MolIdentsMeta {
     pub metadata: HashMap<String, String>,
 }
 
-/// Where a database's parquet data lives. Databases on disk can be added to and deleted from; the
-/// ones embedded in the binary are fixed at compile time, so they're read-only.
+/// Where a database's parquet data lives. Databases the user opens can be added to and deleted
+/// from; the built-in ones (HMDB, ChEBI) are read-only.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DbSource {
     File(PathBuf),
-    /// Shipped with the application; see [`HMDB_MOL_DB`] and [`CHEBI_MOL_DB`]. Carries a display
-    /// name, since more than one DB is embedded and they otherwise have no filename to tell apart.
-    Embedded {
-        bytes: &'static [u8],
+    /// Downloaded from the Molchanica release; see [`HMDB_DB_FILE`] and [`CHEBI_DB_FILE`].
+    BuiltIn {
+        path: PathBuf,
         name: &'static str,
     },
 }
 
 impl DbSource {
-    /// The file this DB was loaded from, or `None` for an embedded one.
+    /// The file this DB is read from.
+    pub fn file(&self) -> &Path {
+        match self {
+            Self::File(p) => p,
+            Self::BuiltIn { path, .. } => path,
+        }
+    }
+
+    /// The file this DB was opened from by the user, or `None` for a built-in one.
     pub fn path(&self) -> Option<&Path> {
         match self {
             Self::File(p) => Some(p),
-            Self::Embedded { .. } => None,
+            Self::BuiltIn { .. } => None,
         }
     }
 
@@ -392,28 +393,24 @@ impl DbSource {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.to_string_lossy().into_owned()),
-            Self::Embedded { name, .. } => (*name).to_owned(),
+            Self::BuiltIn { name, .. } => (*name).to_owned(),
         }
     }
 
-    /// Whether this DB can be modified. The embedded ones can't.
+    /// Whether this DB can be modified. The built-in ones can't.
     pub fn writable(&self) -> bool {
         matches!(self, Self::File(_))
     }
 
-    /// Whether there is anything to read: a file that hasn't been created yet has no rows, and
-    /// neither does an embedded DB that wasn't built into this binary.
+    /// Whether there is anything to read: a file that hasn't been created yet has no rows.
     fn readable(&self) -> bool {
-        match self {
-            Self::File(p) => p.exists(),
-            Self::Embedded { bytes, .. } => !bytes.is_empty(),
-        }
+        self.file().exists()
     }
 }
 
 /// Struct representing the whole DB; used to open, update it, load data from disk in general.
 pub struct ParquetMolDb {
-    /// The parquet file on disk, or the bytes embedded in the binary.
+    /// The parquet file on disk.
     pub source: DbSource,
     /// Lightweight metadata index loaded eagerly on open: smiles: MolMeta.
     /// Does NOT include the heavy `mol_data`, `idents`, or `metadata` columns; those are read from
@@ -439,10 +436,12 @@ impl ParquetMolDb {
         Self::open_source(DbSource::File(path.to_owned()))
     }
 
-    /// Open a read-only database embedded in the binary. Pass [`HMDB_MOL_DB`] or [`CHEBI_MOL_DB`]
-    /// with the matching display name.
-    pub fn from_embedded(bytes: &'static [u8], name: &'static str) -> io::Result<Self> {
-        Self::open_source(DbSource::Embedded { bytes, name })
+    /// Open a read-only built-in database, e.g. [`HMDB_DB_FILE`], with its display name.
+    pub fn from_builtin(path: &Path, name: &'static str) -> io::Result<Self> {
+        Self::open_source(DbSource::BuiltIn {
+            path: path.to_owned(),
+            name,
+        })
     }
 
     /// Open a DB from either kind of source. `DbSource` is `Send`, so this is how a background
@@ -461,7 +460,7 @@ impl ParquetMolDb {
         Ok(res)
     }
 
-    /// The file this DB was loaded from, or `None` for the embedded one.
+    /// The file this DB was opened from by the user, or `None` for a built-in one.
     pub fn path(&self) -> Option<&Path> {
         self.source.path()
     }
@@ -471,8 +470,8 @@ impl ParquetMolDb {
         self.source.name()
     }
 
-    /// Errors if this DB can't be modified, i.e. it's the one embedded in the binary. Called by
-    /// every operation that rewrites the file.
+    /// Errors if this DB can't be modified, i.e. it's a built-in one. Called by every operation
+    /// that rewrites the file.
     fn check_writable(&self) -> io::Result<()> {
         if self.source.writable() {
             return Ok(());
@@ -776,7 +775,7 @@ impl ParquetMolDb {
         let mut reader = open_reader(&self.source, &cols)?;
 
         while let Some(batch) = reader.next().transpose().map_err(arrow_err_to_io)? {
-            // Avoid repeated HashMap growth while indexing large embedded databases.
+            // Avoid repeated HashMap growth while indexing large databases.
             self.index_meta.reserve(batch.num_rows());
             let smiles_col = str_col(&batch, COL_SMILES)?;
             let cid_col = u32_col(&batch, COL_PUBCHEM_CID)?;
@@ -1211,19 +1210,8 @@ fn merge_row(rows: &mut Vec<StoredMol>, row_i: &mut HashMap<String, usize>, row:
 /// read. Note that the resulting batches keep the file's column order, not `cols`'; look
 /// columns up by name. (See `str_col` etc)
 fn open_reader(source: &DbSource, cols: &[&str]) -> io::Result<ParquetRecordBatchReader> {
-    match source {
-        DbSource::File(path) => reader_from_chunks(File::open(path)?, cols),
-        DbSource::Embedded { bytes, .. } => reader_from_chunks(Bytes::from_static(bytes), cols),
-    }
-}
-
-/// The half of `open_reader` that doesn't care where the bytes came from. `ChunkReader` is what
-/// parquet reads through; both `File` and `Bytes` implement it.
-fn reader_from_chunks<R: ChunkReader + 'static>(
-    chunks: R,
-    cols: &[&str],
-) -> io::Result<ParquetRecordBatchReader> {
-    let builder = ParquetRecordBatchReaderBuilder::try_new(chunks).map_err(parquet_err_to_io)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(source.file())?)
+        .map_err(parquet_err_to_io)?;
 
     let schema = builder.schema().clone();
 
@@ -1244,18 +1232,10 @@ fn reader_from_chunks<R: ChunkReader + 'static>(
 /// Whether this DB has all the named columns. Files written before a column was added to the
 /// schema don't have it.
 fn has_cols(source: &DbSource, cols: &[&str]) -> io::Result<bool> {
-    let schema = match source {
-        DbSource::File(path) => ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)
-            .map_err(parquet_err_to_io)?
-            .schema()
-            .clone(),
-        DbSource::Embedded { bytes, .. } => {
-            ParquetRecordBatchReaderBuilder::try_new(Bytes::from_static(bytes))
-                .map_err(parquet_err_to_io)?
-                .schema()
-                .clone()
-        }
-    };
+    let schema = ParquetRecordBatchReaderBuilder::try_new(File::open(source.file())?)
+        .map_err(parquet_err_to_io)?
+        .schema()
+        .clone();
 
     Ok(cols.iter().all(|c| schema.index_of(c).is_ok()))
 }
@@ -1267,7 +1247,7 @@ fn has_idents_meta_cols(source: &DbSource) -> io::Result<bool> {
 }
 
 /// Whether this DB has the ChEBI and HMDB accession columns. The two were added together, so one
-/// flag covers both; the databases built into the binary predate them.
+/// flag covers both; the built-in databases predate them.
 fn has_chebi_hmdb_cols(source: &DbSource) -> io::Result<bool> {
     has_cols(source, &[COL_CHEBI_ID, COL_HMDB_ID])
 }
@@ -1424,16 +1404,16 @@ impl State {
     }
 }
 
-/// Load a read-only database embedded in the binary. Returns `None` if it wasn't built into this
-/// binary, or is unreadable; it's a convenience, and its absence shouldn't stop the app from
-/// starting.
-pub fn load_embedded_mol_db(bytes: &'static [u8], name: &'static str) -> Option<ParquetMolDb> {
-    if bytes.is_empty() {
-        eprintln!("No {name} molecule database embedded in this build.");
+/// Load a read-only built-in database from `dir` (the data root). Returns `None` if it hasn't been
+/// downloaded, or is unreadable.
+pub fn load_builtin_mol_db(dir: &Path, file: &str, name: &'static str) -> Option<ParquetMolDb> {
+    let path = dir.join(file);
+    if !path.is_file() {
+        println!("The {name} molecule database isn't downloaded; expected at {path:?}");
         return None;
     }
 
-    match ParquetMolDb::from_embedded(bytes, name) {
+    match ParquetMolDb::from_builtin(&path, name) {
         Ok(db) => {
             println!(
                 "Loaded the built-in {name} molecule database: {} molecules",
@@ -1448,14 +1428,14 @@ pub fn load_embedded_mol_db(bytes: &'static [u8], name: &'static str) -> Option<
     }
 }
 
-/// Load the built-in HMDB database; see [`load_embedded_mol_db`].
-pub fn load_hmdb_mol_db() -> Option<ParquetMolDb> {
-    load_embedded_mol_db(HMDB_MOL_DB, HMDB_DB_NAME)
+/// Load the built-in HMDB database; see [`load_builtin_mol_db`].
+pub fn load_hmdb_mol_db(dir: &Path) -> Option<ParquetMolDb> {
+    load_builtin_mol_db(dir, HMDB_DB_FILE, HMDB_DB_NAME)
 }
 
-/// Load the built-in ChEBI database; see [`load_embedded_mol_db`].
-pub fn load_chebi_mol_db() -> Option<ParquetMolDb> {
-    load_embedded_mol_db(CHEBI_MOL_DB, CHEBI_DB_NAME)
+/// Load the built-in ChEBI database; see [`load_builtin_mol_db`].
+pub fn load_chebi_mol_db(dir: &Path) -> Option<ParquetMolDb> {
+    load_builtin_mol_db(dir, CHEBI_DB_FILE, CHEBI_DB_NAME)
 }
 
 #[cfg(test)]
@@ -1555,22 +1535,25 @@ mod tests {
     /// accession columns, and neither stores the ident in its `idents` column.
     #[test]
     fn built_in_dbs_yield_their_accessions() {
-        for (bytes, name, has_ident) in [
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+        for (file, name, has_ident) in [
             (
-                HMDB_MOL_DB,
+                HMDB_DB_FILE,
                 HMDB_DB_NAME,
                 (|i: &MolIdent| matches!(i, MolIdent::Hmdb(_))) as fn(&MolIdent) -> bool,
             ),
-            (CHEBI_MOL_DB, CHEBI_DB_NAME, |i: &MolIdent| {
+            (CHEBI_DB_FILE, CHEBI_DB_NAME, |i: &MolIdent| {
                 matches!(i, MolIdent::Chebi(_))
             }),
         ] {
-            // A build without the database embedded has nothing to check.
-            if bytes.is_empty() {
+            // Nothing to check without the database in the project root.
+            let path = dir.join(file);
+            if !path.is_file() {
                 continue;
             }
 
-            let db = ParquetMolDb::from_embedded(bytes, name).unwrap();
+            let db = ParquetMolDb::from_builtin(&path, name).unwrap();
             let smiles = db.index_meta.keys().next().unwrap().clone();
 
             let mut mols = [db.load_mol(&smiles).unwrap()];
@@ -1584,7 +1567,7 @@ mod tests {
         }
     }
 
-    /// The databases built into the binary predate these idents: their rows carry the accession
+    /// The built-in databases predate these idents: their rows carry the accession
     /// only in the metadata tags the source files were loaded with. Those rows must still yield the
     /// ident, without the DB being rebuilt.
     #[test]

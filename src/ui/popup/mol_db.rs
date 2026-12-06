@@ -4,8 +4,8 @@
 //! Regarding the built-in databases, see notes in the `State` struct on the fields for these databases
 //! on how we build them: We download official files from the DB source manually, then load them as
 //! databases in the GUI, the same way a user would. Then name the `.parquet` filess appropriatley, and
-//! place them in the project dir. Note that for HMDB, we run a python script on the data prior to loading
-//! it to populate Pubchem CID.
+//! upload them to the `molecule-db-v1` GitHub release; users download them from this popup. Note that
+//! for HMDB, we run a python script on the data prior to loading it to populate Pubchem CID.
 
 use std::{path::Path, slice};
 
@@ -15,7 +15,10 @@ use mol_defs::molecules::{MoleculeGeneric, small::hmdb_accession};
 
 use crate::{
     button, label,
-    mol_db::{CHEBI_DB_NAME, CHEBI_MOL_DB, HMDB_DB_NAME, HMDB_MOL_DB, MolMeta, ParquetMolDb},
+    mol_db::{
+        CHEBI_DB_FILE, CHEBI_DB_NAME, HMDB_DB_FILE, HMDB_DB_NAME, MolMeta, ParquetMolDb,
+        download::{self, DownloadProgress},
+    },
     prefs::OpenType,
     state::{DbSel, PopupState, State},
     threads::start_builtin_mol_db_load,
@@ -72,7 +75,7 @@ pub(in crate::ui) fn parquet_db(
     updates: &mut EngineUpdates,
     ui: &mut Ui,
 ) {
-    // The embedded files are large; opening this popup is the first point at which the user needs
+    // The built-in files are large; opening this popup is the first point at which the user needs
     // them. Decoding happens in the same receiver-driven background system as other long calls.
     start_builtin_mol_db_load(state);
 
@@ -109,8 +112,8 @@ pub(in crate::ui) fn parquet_db(
 
     // Display DB-specific data if there is an active one.
     if let Some(db_sel) = state.volatile.parquet_db_active {
-        // The DB the selection points at may be gone: a loaded one was closed, or this build has no
-        // embedded DB.
+        // The DB the selection points at may be gone: a loaded one was closed, or a built-in one
+        // isn't downloaded.
         let db_valid = match db_sel {
             DbSel::Hmdb => state.hmdb_mol_db.is_some(),
             DbSel::Chebi => state.chebi_mol_db.is_some(),
@@ -134,7 +137,7 @@ pub(in crate::ui) fn parquet_db(
 
         ui.add_space(ROW_SPACING);
 
-        // The built-in DBs are fixed at compile time: no adding, and no per-row delete button.
+        // The built-in DBs are read-only: no adding, and no per-row delete button.
         // Taken from the DB itself rather than the selection, so the two can't disagree.
         let editable = match db_sel {
             DbSel::Hmdb => false,
@@ -189,7 +192,7 @@ pub(in crate::ui) fn parquet_db(
             } else {
                 label!(
                     ui,
-                    "This database ships with the application. Warning: ChEBI and HMDB mols are 2D.",
+                    "This built-in database is read-only. Warning: ChEBI and HMDB mols are 2D.",
                     Color32::GRAY
                 );
             }
@@ -375,22 +378,28 @@ pub(in crate::ui) fn db_selector(state: &mut State, ui: &mut Ui) {
     // `state`.
     let mut select = None;
 
-    // The built-in DBs, each present only if this build has it embedded; see `State::hmdb_mol_db`
-    // and `State::chebi_mol_db`. They have no file path (they're baked into the binary), so unlike
-    // the loaded DBs below there's no path tail to show.
-    for (sel, db, bytes, name) in [
-        (DbSel::Hmdb, &state.hmdb_mol_db, HMDB_MOL_DB, HMDB_DB_NAME),
+    let downloading = state.volatile.thread_receivers.mol_db_download.is_some();
+    // Whether a built-in DB file is absent from the data root, so we offer to download it.
+    let mut missing = false;
+
+    // The built-in DBs, each present only if downloaded; see `State::hmdb_mol_db` and
+    // `State::chebi_mol_db`. They live in the data root, so unlike the loaded DBs below there's no
+    // path tail to show.
+    for (sel, db, file, name) in [
+        (DbSel::Hmdb, &state.hmdb_mol_db, HMDB_DB_FILE, HMDB_DB_NAME),
         (
             DbSel::Chebi,
             &state.chebi_mol_db,
-            CHEBI_MOL_DB,
+            CHEBI_DB_FILE,
             CHEBI_DB_NAME,
         ),
     ] {
         let Some(db) = db else {
-            if bytes.is_empty() {
-                label!(ui, format!("{name}: database not bundled."), Color32::GRAY);
-            } else if state.volatile.builtin_mol_db_load_started
+            if !state.volatile.prefs_dir.join(file).is_file() {
+                missing = true;
+                label!(ui, format!("{name}: not downloaded."), Color32::GRAY);
+            } else if !downloading
+                && state.volatile.builtin_mol_db_load_started
                 && state.volatile.thread_receivers.builtin_mol_dbs.is_none()
             {
                 label!(
@@ -421,14 +430,37 @@ pub(in crate::ui) fn db_selector(state: &mut State, ui: &mut Ui) {
                 ui,
                 "Select",
                 color,
-                "Select this as the active database. This one ships with the application, and is \
-                 read-only."
+                "Select this as the active database. This one is built in, and is read-only."
             )
             .clicked()
             {
                 select = Some(sel);
             }
         });
+    }
+
+    let mut start_download = false;
+    if let Some(download) = &state.volatile.thread_receivers.mol_db_download {
+        let progress = download.progress.lock().unwrap().clone();
+        label!(ui, download_status(&progress), Color32::GRAY);
+    } else if missing
+        && button!(
+            ui,
+            "Download ChEBI and HMDB databases",
+            COLOR_ACTION,
+            format!(
+                "Download the ChEBI and HMDB molecule databases (about 150 MB) to {}",
+                state.volatile.prefs_dir.display()
+            )
+        )
+        .clicked()
+    {
+        start_download = true;
+    }
+
+    if start_download {
+        state.volatile.thread_receivers.mol_db_download =
+            Some(download::start(&state.volatile.prefs_dir));
     }
 
     let mut close_db = None;
@@ -487,7 +519,7 @@ pub(in crate::ui) fn db_selector(state: &mut State, ui: &mut Ui) {
                     _ => (),
                 }
 
-                // The embedded DB has no path, and was never in the open history.
+                // A built-in DB has no path, and was never in the open history.
                 if let Some(path) = db.path() {
                     for history in &mut state.to_save.open_history {
                         if OpenType::ParquetDb == history.type_ && history.path == path {
@@ -532,8 +564,8 @@ fn db_summary_table(
 ) -> Option<RowAction> {
     let index_meta = &db.index_meta;
 
-    // Said explicitly rather than drawing nothing: an empty built-in DB means the parquet file
-    // embedded at build time had no rows, which is otherwise indistinguishable from a UI bug.
+    // Said explicitly rather than drawing nothing: an empty built-in DB means the downloaded parquet
+    // file had no rows, which is otherwise indistinguishable from a UI bug.
     if index_meta.is_empty() {
         ui.add_space(ROW_SPACING);
         label!(ui, "This database contains no molecules.", Color32::GRAY);
@@ -824,6 +856,22 @@ fn cell<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
         },
     )
     .inner
+}
+
+/// e.g. "Downloading hmdb.parquet: 34 / 87 MB".
+fn download_status(progress: &DownloadProgress) -> String {
+    const MB: u64 = 1_000_000;
+
+    if progress.file.is_empty() {
+        return "Downloading molecule databases…".to_owned();
+    }
+
+    let done = progress.bytes_done / MB;
+
+    match progress.bytes_total {
+        Some(total) => format!("Downloading {}: {done} / {} MB", progress.file, total / MB),
+        None => format!("Downloading {}: {done} MB", progress.file),
+    }
 }
 
 /// A database's name for the list, without the trailing `.parquet` extension. Names without it
