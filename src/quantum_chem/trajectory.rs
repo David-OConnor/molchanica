@@ -2,7 +2,6 @@
 
 mod bond_changes;
 
-use bond_changes::BondAnalysis;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -16,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+use bond_changes::BondAnalysis;
 use dynamics::snapshot::Snapshot;
 use egui::{ComboBox, DragValue, RichText, ScrollArea, TextEdit, Ui};
 use lin_alg::f64::Vec3;

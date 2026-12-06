@@ -27,7 +27,7 @@ use crate::{
         SIZE_SFC_DOT, active_site_view, active_site_view_bond, atoms_bonds,
         atoms_bonds::{
             ATOM_SHININESS, BALL_RADIUS_WATER_O, BALL_STICK_RADIUS, BALL_STICK_RADIUS_H,
-            draw_hydrogen_bond,
+            draw_hydrogen_bond, is_aromatic_ring_edge,
         },
         effective_mol_view_peptide,
     },
@@ -874,12 +874,12 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
         hydrogen_is.push(atom.element == Element::Hydrogen);
     }
 
-    // Aromatic-only adjacency list for ring centroid BFS.
+    // Aromatic ring adjacency for the centroid search.
     let aromatic_adj = {
         let n = mol.common.atoms.len();
         let mut adj = vec![Vec::new(); n];
         for b in &mol.common.bonds {
-            if atoms_bonds::bond_mesh_type(b) == BondType::Aromatic {
+            if is_aromatic_ring_edge(b) {
                 adj[b.atom_0].push(b.atom_1);
                 adj[b.atom_1].push(b.atom_0);
             }
@@ -979,7 +979,7 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
         let posit_1: Vec3 = atom_1_posit.into();
 
         // For determining how to orient multiple-bonds.
-        let neighbor_posit = if atoms_bonds::bond_mesh_type(bond) == BondType::Aromatic {
+        let neighbor_posit = if bond.bond_type == BondType::Aromatic {
             let centroid: Vec3 = aromatic_ring_centroid(
                 &aromatic_adj,
                 &mol.common.atom_posits,

@@ -19,7 +19,7 @@ use super::{
     memory_gib,
     orca::{
         GeometryInfo, GeometrySource, GeometrySources, InputMode, heading, keyword_combo,
-        molecule_ui,
+        molecule_heading, molecule_ui,
     },
 };
 use crate::{
@@ -275,13 +275,7 @@ fn parameters_ui(
     two_columns: bool,
     ui: &mut Ui,
 ) -> Option<GeometryFrom> {
-    let geometry = GeometryInfo {
-        atom_count: form.elements.len(),
-        has_hydrogens: form.elements.contains(&Some(Element::Hydrogen)),
-        source: form
-            .source()
-            .map(|source| (source.name.clone(), source.charge_sum)),
-    };
+    let geometry = GeometryInfo::new(&form.elements, form.source(), &form.params.geometry);
     let elements = &form.elements;
     let params = &mut form.params;
 
@@ -321,7 +315,7 @@ fn system_sections_ui(
 ) -> Option<GeometryFrom> {
     let mut use_geometry = None;
 
-    heading("rustiq", "Molecule", "", ui, |ui| {
+    molecule_heading("rustiq", geometry, ui, |ui| {
         use_geometry = molecule_ui(
             &mut params.geometry,
             &mut params.charge,

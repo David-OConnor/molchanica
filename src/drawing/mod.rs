@@ -4,7 +4,7 @@
 use std::{fmt, fmt::Display, io, io::ErrorKind, str::FromStr, sync::OnceLock};
 
 use bincode::{Decode, Encode};
-use bio_files::{BondType, ResidueType};
+use bio_files::ResidueType;
 use egui::{Color32, FontFamily};
 use graphics::{EngineUpdates, Entity, Mesh, Outline, Scene, TextOverlay, UP_VEC};
 use lin_alg::{
@@ -22,9 +22,9 @@ use crate::{
     drawing::{
         atoms_bonds::{
             ATOM_SHININESS, BALL_RADIUS_WATER_H, BALL_RADIUS_WATER_O, BALL_STICK_RADIUS,
-            BALL_STICK_RADIUS_H, BODY_SHINYNESS, MD_SOLVENT_ATOM_RADIUS_SCALE,
-            WATER_BOND_THICKNESS, draw_hydrogen_bond, hide_md_wrapped_covalent_bond,
-            use_md_compact_solvent_style,
+            BALL_STICK_RADIUS_H, BODY_SHINYNESS, BondMesh, MD_SOLVENT_ATOM_RADIUS_SCALE,
+            WATER_BOND_THICKNESS, bond_mesh, draw_hydrogen_bond, hide_md_wrapped_covalent_bond,
+            is_aromatic_ring_edge, use_md_compact_solvent_style,
         },
         viridis_lut::VIRIDIS,
     },
@@ -281,7 +281,11 @@ fn text_overlay_bond(
     mol_label_size: f32,
     ui: &StateUi,
 ) {
-    for (entity, i_atom) in entities.iter_mut().zip([bond.atom_0, bond.atom_1]) {
+    for (entity, i_atom) in entities
+        .iter_mut()
+        .take_while(|entity| entity.overlay_text.is_none())
+        .zip([bond.atom_0, bond.atom_1])
+    {
         if labeled[i_atom] {
             continue;
         }
@@ -1201,13 +1205,12 @@ pub fn draw_mol_with_pharmacophore_visibility(
         return result;
     }
 
-    // Aromatic-only adjacency list used for ring centroid BFS (so it finds the aromatic ring,
-    // not a shorter fused non-aromatic ring).
+    // Aromatic ring adjacency for the centroid search.
     let aromatic_adj = {
         let n = mol.common().atoms.len();
         let mut adj = vec![Vec::new(); n];
         for b in &mol.common().bonds {
-            if atoms_bonds::bond_mesh_type(b) == BondType::Aromatic {
+            if is_aromatic_ring_edge(b) {
                 adj[b.atom_0].push(b.atom_1);
                 adj[b.atom_1].push(b.atom_0);
             }
@@ -1237,8 +1240,8 @@ pub fn draw_mol_with_pharmacophore_visibility(
 
         // For determining how to orient multiple-bonds. Only run for relevant bonds to save
         // computation.
-        let neighbor_posit = match atoms_bonds::bond_mesh_type(bond) {
-            BondType::Aromatic => {
+        let neighbor_posit = match bond_mesh(bond) {
+            BondMesh::Aromatic => {
                 let mut hydrogen_is = Vec::with_capacity(mol.common().atoms.len());
                 for atom in &mol.common().atoms {
                     hydrogen_is.push(atom.element == Element::Hydrogen);
@@ -1254,7 +1257,7 @@ pub fn draw_mol_with_pharmacophore_visibility(
                 .unwrap_or_else(|| mol.common().atom_posits[0].into());
                 (centroid, false)
             }
-            BondType::Double | BondType::Triple => {
+            BondMesh::Sticks { count: 2.., .. } => {
                 let mut hydrogen_is = Vec::with_capacity(mol.common().atoms.len());
                 for atom in &mol.common().atoms {
                     hydrogen_is.push(atom.element == Element::Hydrogen);
@@ -1435,7 +1438,11 @@ pub fn draw_mol_with_pharmacophore_visibility(
             } else if editor_atom_sns {
                 // As in `text_overlay_bond`: the first entity is nearest `atom_0`, and the second
                 // nearest `atom_1`.
-                for (entity, i_atom) in entities.iter_mut().zip([bond.atom_0, bond.atom_1]) {
+                for (entity, i_atom) in entities
+                    .iter_mut()
+                    .take_while(|entity| entity.overlay_text.is_none())
+                    .zip([bond.atom_0, bond.atom_1])
+                {
                     if atoms_labeled[i_atom] {
                         continue;
                     }

@@ -221,8 +221,7 @@ fn pep_bond_radius(
 
     pick::bond_radius(
         view,
-        crate::drawing::atoms_bonds::bond_mesh_type(bond),
-        bond.is_backbone,
+        bond,
         MolType::Peptide,
         atom_0.element == Hydrogen || atom_1.element == Hydrogen,
     )
@@ -649,13 +648,7 @@ fn small_mol_radii(
     let atom = move |_: usize, a: &Atom| pick::atom_radius(view, a);
     let bond = move |_: usize, b: &Bond, a0: &Atom, a1: &Atom| {
         let to_h = a0.element == Hydrogen || a1.element == Hydrogen;
-        pick::bond_radius(
-            view,
-            crate::drawing::atoms_bonds::bond_mesh_type(b),
-            b.is_backbone,
-            mol_type,
-            to_h,
-        )
+        pick::bond_radius(view, b, mol_type, to_h)
     };
 
     (atom, bond)

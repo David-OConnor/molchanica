@@ -167,7 +167,7 @@ pub(in crate::ui) fn parquet_db(
         let mut add_lig = None;
 
         ui.horizontal_wrapped(|ui| {
-           if editable {
+            if editable {
                 if button!(
                     ui,
                     "Add mols from dir",

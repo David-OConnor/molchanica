@@ -1,9 +1,8 @@
 //! Casts the cursor ray against the shapes atoms and bonds are drawn with.
 
-use bio_files::BondType;
 use graphics::Scene;
 use lin_alg::f32::Vec3;
-use mol_defs::molecules::{Atom, MolType};
+use mol_defs::molecules::{Atom, Bond, MolType};
 use na_seq::Element::Hydrogen;
 
 use crate::drawing::{
@@ -196,14 +195,13 @@ pub fn atom_radius(view: MoleculeView, atom: &Atom) -> Option<f32> {
 /// Radius to pick a bond with, enclosing its drawn cylinders. None if the view doesn't draw it.
 pub fn bond_radius(
     view: MoleculeView,
-    bond_type: BondType,
-    is_backbone: bool,
+    bond: &Bond,
     mol_type: MolType,
     to_hydrogen: bool,
 ) -> Option<f32> {
     match view {
         MoleculeView::SpaceFill | MoleculeView::Ribbon => None,
-        MoleculeView::Backbone if !is_backbone => None,
-        _ => Some(bond_extent_radius(bond_type, mol_type, to_hydrogen)),
+        MoleculeView::Backbone if !bond.is_backbone => None,
+        _ => bond_extent_radius(bond, mol_type, to_hydrogen),
     }
 }

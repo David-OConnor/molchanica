@@ -84,7 +84,7 @@ keyword_enum! {
     AxtbMethod {
         #[default]
         Gfn2 => ("GFN2-xTB", "gfn2", "xTB's default. Multipole electrostatics and D4 dispersion. H–Rn."),
-        Gxtb => ("g-xTB", "gxtb-v2.0.1", "g-xTB 2.0.1, as g-xTB's release runs it. Approximates ωB97M-V/def2-TZVPPD, H–Lr. Costlier and more accurate than GFN2-xTB."),
+        Gxtb => ("g-xTB 2.0.1", "gxtb-v2.0.1", "The current g-xTB, as the g-xTB 2.0.1 program runs it. Approximates ωB97M-V/def2-TZVPPD, H–Lr. Costlier and more accurate than GFN2-xTB."),
         GxtbV11 => ("g-xTB v1.1", "gxtb-v1.1", "The preprint's g-xTB, as the g-xTB 1.1.0 program runs it. Numerical Hessians."),
     }
 }

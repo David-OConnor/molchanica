@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use bio_files::orca::basis_sets::BasisSet;
 use egui::{
-    Button, CollapsingHeader, Color32, ComboBox, DragValue, Grid, RichText, ScrollArea, TextEdit,
-    Ui,
+    Align, Button, CollapsingHeader, Color32, ComboBox, DragValue, FontSelection, Grid, RichText,
+    ScrollArea, TextEdit, TextStyle, Ui, text::LayoutJob,
 };
 use egui_file_dialog::{FileDialogConfig, Filter};
 use lin_alg::f64::Vec3;
@@ -88,11 +88,16 @@ impl GeometrySource {
         }
     }
 
+    /// Whether `geometry` is still the rows taken, whitespace aside.
+    pub fn unedited(&self, geometry: &str) -> bool {
+        self.rows.split_whitespace().eq(geometry.split_whitespace())
+    }
+
     /// The molecule to apply results to. Its atom IDs are left out if `geometry` has been edited
     /// since, as bond orders then can't be mapped to its atoms.
     pub fn target(&self, geometry: &str) -> Option<MolTarget> {
         let mut target = self.target.clone()?;
-        if !self.rows.split_whitespace().eq(geometry.split_whitespace()) {
+        if !self.unedited(geometry) {
             target.atom_ids.clear();
         }
 
@@ -376,6 +381,32 @@ pub(super) fn heading(
         });
 }
 
+/// The Molecule section's [`heading`], naming the molecule the geometry is, while unedited.
+pub(super) fn molecule_heading(
+    id: &str,
+    geometry: &GeometryInfo,
+    ui: &mut Ui,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let title = "Molecule";
+
+    // As the header's own text.
+    let font = FontSelection::Style(TextStyle::Button);
+    let style = ui.style();
+    let mut text = LayoutJob::default();
+    RichText::new(title).append_to(&mut text, style, font.clone(), Align::Center);
+    if let Some(name) = &geometry.exact_name {
+        RichText::new(format!("   {name}"))
+            .color(Color32::GREEN)
+            .append_to(&mut text, style, font, Align::Center);
+    }
+
+    CollapsingHeader::new(text)
+        .id_salt((id, title))
+        .default_open(true)
+        .show(ui, add_contents);
+}
+
 /// A dropdown over a keyword enum, or over `in` some of its values.
 macro_rules! keyword_combo {
     ($ui:expr, $label:expr, $id:expr, $value:expr, in $options:expr, $help:expr) => {{
@@ -420,6 +451,21 @@ pub(super) struct GeometryInfo {
     pub has_hydrogens: bool,
     /// The molecule it came from, and the sum of its partial charges.
     pub source: Option<(String, Option<f32>)>,
+    /// The molecule it came from, while the rows are unedited.
+    pub exact_name: Option<String>,
+}
+
+impl GeometryInfo {
+    pub fn new(elements: &[Option<Element>], source: Option<&GeometrySource>, rows: &str) -> Self {
+        Self {
+            atom_count: elements.len(),
+            has_hydrogens: elements.contains(&Some(Element::Hydrogen)),
+            source: source.map(|source| (source.name.clone(), source.charge_sum)),
+            exact_name: source
+                .filter(|source| source.unedited(rows))
+                .map(|source| source.name.clone()),
+        }
+    }
 }
 
 /// The geometry's atoms, for naming and measuring scan coordinates.
@@ -448,13 +494,7 @@ fn parameters_ui(
     pick_hessian: &mut bool,
     ui: &mut Ui,
 ) -> Option<GeometryFrom> {
-    let geometry = GeometryInfo {
-        atom_count: form.elements.len(),
-        has_hydrogens: form.elements.contains(&Some(Element::Hydrogen)),
-        source: form
-            .source()
-            .map(|source| (source.name.clone(), source.charge_sum)),
-    };
+    let geometry = GeometryInfo::new(&form.elements, form.source(), &form.params.geometry);
     let electrons = form
         .elements
         .iter()
@@ -507,7 +547,7 @@ fn system_sections_ui(
 ) -> Option<GeometryFrom> {
     let mut use_geometry = None;
 
-    heading("orca", "Molecule", "", ui, |ui| {
+    molecule_heading("orca", geometry, ui, |ui| {
         use_geometry = molecule_ui(
             &mut params.geometry,
             &mut params.charge,

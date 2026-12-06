@@ -10,7 +10,10 @@ use serde_json::Value;
 
 use super::{
     GeometryFrom, InputPreview, TWO_COLUMN_MIN_WIDTH, choice_override, input_preview_ui,
-    orca::{GeometryInfo, GeometrySource, GeometrySources, heading, keyword_combo, molecule_ui},
+    orca::{
+        GeometryInfo, GeometrySource, GeometrySources, heading, keyword_combo, molecule_heading,
+        molecule_ui,
+    },
     rustiq::orbital_energies_ui,
     zero_is_default,
 };
@@ -150,13 +153,7 @@ fn parameters_ui(
     two_columns: bool,
     ui: &mut Ui,
 ) -> Option<GeometryFrom> {
-    let geometry = GeometryInfo {
-        atom_count: form.elements.len(),
-        has_hydrogens: form.elements.contains(&Some(Element::Hydrogen)),
-        source: form
-            .source()
-            .map(|source| (source.name.clone(), source.charge_sum)),
-    };
+    let geometry = GeometryInfo::new(&form.elements, form.source(), &form.params.geometry);
     let params = &mut form.params;
 
     let use_geometry = if two_columns {
@@ -194,7 +191,7 @@ fn system_sections_ui(
 ) -> Option<GeometryFrom> {
     let mut use_geometry = None;
 
-    heading("axtb", "Molecule", "", ui, |ui| {
+    molecule_heading("axtb", geometry, ui, |ui| {
         use_geometry = molecule_ui(
             &mut params.geometry,
             &mut params.charge,
