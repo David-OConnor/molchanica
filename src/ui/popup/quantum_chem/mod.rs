@@ -1,6 +1,7 @@
 //! The quantum chemistry window. Psi4 and PySCF run through the shared tool runner; ORCA, xTB,
-//! axtb, RustiQ, and Hartree through their own forms ([`orca`], [`xtb`], [`axtb`], [`rustiq`],
-//! [`hartree`]) and the same runner's progress, history, and results browser.
+//! g-xTB, axtb, RustiQ, and Hartree through their own forms ([`orca`], [`xtb`] for both xTB and
+//! g-xTB, [`axtb`], [`rustiq`], [`hartree`]) and the same runner's progress, history, and results
+//! browser.
 
 pub(super) mod axtb;
 pub(super) mod bond_orders;
@@ -52,11 +53,11 @@ use crate::{
     },
     quantum_chem::{
         KCAL_PER_HARTREE,
-        axtb_qc::{AxtbJob, AxtbParams, AxtbTask},
+        axtb_qc::{AxtbJob, AxtbMethod, AxtbParams, AxtbTask},
         hartree_qc::HartreeJob,
         orca::{Choice, MolTarget, OrcaJob, overridden, read_xyz_positions, xyz_rows},
         rustiq::RustiqJob,
-        xtb_qc::XtbJob,
+        xtb_qc::{XtbJob, XtbProgram},
     },
     selection::Selection,
     state::State,
@@ -65,11 +66,12 @@ use crate::{
 };
 
 /// The backends this window offers.
-const BACKENDS: [Tool; 7] = [
+const BACKENDS: [Tool; 8] = [
     Tool::Psi4,
     Tool::PyScf,
     Tool::Orca,
     Tool::Xtb,
+    Tool::Gxtb,
     Tool::Axtb,
     Tool::RustIq,
     Tool::Hartree,
@@ -94,9 +96,9 @@ pub(super) enum QcRequest {
     /// Write the ORCA input text from its parameters.
     OrcaText,
     OrcaRun,
-    /// Put these molecules' atoms in the xTB geometry.
-    XtbGeometry(GeometryFrom),
-    XtbRun,
+    /// Put these molecules' atoms in the xTB or g-xTB geometry.
+    XtbGeometry(XtbProgram, GeometryFrom),
+    XtbRun(XtbProgram),
     /// Put these molecules' atoms in the axtb geometry.
     AxtbGeometry(GeometryFrom),
     AxtbRun,
@@ -189,7 +191,7 @@ pub(super) fn window(
     if state.to_save.quantum_compute_target == ComputeTarget::Remote {
         if matches!(
             tool,
-            Tool::Orca | Tool::Xtb | Tool::Axtb | Tool::RustIq | Tool::Hartree
+            Tool::Orca | Tool::Xtb | Tool::Gxtb | Tool::Axtb | Tool::RustIq | Tool::Hartree
         ) {
             ui.label(
                 RichText::new(format!(
@@ -395,7 +397,7 @@ fn geometry(state: &State, from: GeometryFrom) -> Result<Geometry, &'static str>
     })
 }
 
-/// Runs a GFN2-xTB single point with the built-in axtb.
+/// Runs a g-xTB single point with the built-in axtb.
 pub(in crate::ui) fn start_quick_density(state: &mut State, ui: &Ui) {
     let tool = Tool::Axtb;
 
@@ -437,19 +439,21 @@ pub(in crate::ui) fn start_quick_density(state: &mut State, ui: &Ui) {
     );
 }
 
-/// A GFN2-xTB single point with axtb.
+/// A g-xTB single point with axtb.
 fn run_quick_density(
     geometry: Geometry,
     threads: u32,
     control: &RunControl,
 ) -> io::Result<AdapterResult> {
-    let params = AxtbParams {
+    let mut params = AxtbParams {
         task: AxtbTask::SinglePoint,
         threads,
         molden: true,
         geometry: xyz_rows(&geometry.atoms),
         ..Default::default()
     };
+    params.set_method(AxtbMethod::Gxtb);
+
     let job = AxtbJob::new(&params, &geometry.name, geometry.target)?;
 
     crate::quantum_chem::axtb_qc::run(job, control)
@@ -466,7 +470,7 @@ fn handle_request(
     match request {
         QcRequest::FormGeometry(from)
         | QcRequest::OrcaGeometry(from)
-        | QcRequest::XtbGeometry(from)
+        | QcRequest::XtbGeometry(_, from)
         | QcRequest::AxtbGeometry(from)
         | QcRequest::RustiqGeometry(from)
         | QcRequest::HartreeGeometry(from) => {
@@ -486,7 +490,7 @@ fn handle_request(
                 QcRequest::FormGeometry(_) => {
                     window.set_form_geometry(rows, &geometry.name, geometry.target)
                 }
-                QcRequest::XtbGeometry(_) => window.xtb.set_geometry(
+                QcRequest::XtbGeometry(program, _) => window.xtb_form(program).set_geometry(
                     rows,
                     geometry.name,
                     geometry.target,
@@ -557,10 +561,10 @@ fn handle_request(
                 Err(error) => window.set_error(error),
             }
         }
-        QcRequest::XtbRun => {
+        QcRequest::XtbRun(program) => {
             let computations = &state.volatile.ongoing_computations;
             let window = state.ui.tool_windows.quantum_chem();
-            let form = &mut window.xtb;
+            let form = window.xtb_form(program);
             form.refresh();
 
             let name = form.source_name().map(str::to_owned);

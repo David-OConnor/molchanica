@@ -2,6 +2,9 @@
 //! results folder, and reading results back. GFN-FF MD is in [`crate::quantum_chem::xtb`]; the UI is in
 //! `ui::popup::quantum_chem::xtb`.
 //!
+//! Also runs g-xTB's release: a modified xtb build, run with `--gxtb`, which keeps (older)
+//! GFNn-xTB methods.
+//!
 //! [xTB docs](https://xtb-docs.readthedocs.io/en/latest/)
 
 use std::{env, fmt::Write as _, fs, io, path::Path, process::Command};
@@ -21,6 +24,7 @@ use crate::{
 };
 
 pub const DOCS: &str = "https://xtb-docs.readthedocs.io/en/latest";
+pub const GXTB_DOCS: &str = "https://github.com/grimme-lab/g-xtb#usage";
 
 const GEOMETRY: &str = "geometry.xyz";
 const OUTPUT: &str = "xtb.out";
@@ -35,13 +39,77 @@ const DEBYE_PER_AU: f64 = 2.541_746_5;
 /// Vibrational modes below this, in cm⁻¹, are the projected-out translations and rotations.
 const ZERO_FREQUENCY: f64 = 0.1;
 
+/// Which xtb build runs: xTB's release, or g-xTB's. Both executables are named `xtb`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XtbProgram {
+    #[default]
+    Xtb,
+    Gxtb,
+}
+
+impl XtbProgram {
+    pub fn tool(self) -> Tool {
+        match self {
+            Self::Xtb => Tool::Xtb,
+            Self::Gxtb => Tool::Gxtb,
+        }
+    }
+
+    /// The results folder's name, and the run's `tool_slug`.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Xtb => "xtb",
+            Self::Gxtb => "gxtb",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Xtb => "xTB",
+            Self::Gxtb => "g-xTB",
+        }
+    }
+
+    /// The methods this build runs. g-xTB's GFNn-xTB are older than xTB's.
+    pub fn methods(self) -> &'static [XtbMethod] {
+        match self {
+            Self::Xtb => &[XtbMethod::Gfn2, XtbMethod::Gfn1, XtbMethod::Gfn0],
+            Self::Gxtb => &[
+                XtbMethod::Gxtb,
+                XtbMethod::Gfn2,
+                XtbMethod::Gfn1,
+                XtbMethod::Gfn0,
+            ],
+        }
+    }
+}
+
 keyword_enum! {
-    /// The GFN-xTB parametrization. The keyword is `--gfn`'s value.
+    /// The parametrization. The keyword is `--gfn`'s value; g-xTB's is its own flag.
     XtbMethod {
         #[default]
         Gfn2 => ("GFN2-xTB", "2", "xTB's default, and its most accurate. Multipole electrostatics and D4 dispersion."),
         Gfn1 => ("GFN1-xTB", "1", "The first parametrization. Also reports CM5 charges."),
         Gfn0 => ("GFN0-xTB", "0", "Not self-consistent. The fastest, and least accurate."),
+        Gxtb => ("g-xTB", "--gxtb", "Approximates ωB97M-V/def2-TZVPPD, H–Lr. Costlier and more accurate than GFN2-xTB. Preliminary: results change between versions."),
+    }
+}
+
+impl XtbMethod {
+    /// In K. g-xTB's program uses integer occupations.
+    pub fn default_etemp(self) -> f32 {
+        match self {
+            Self::Gxtb => 0.,
+            _ => 300.,
+        }
+    }
+
+    /// The implicit solvent models this method has.
+    pub fn solvations(self) -> &'static [XtbSolvation] {
+        match self {
+            Self::Gxtb => &[XtbSolvation::None, XtbSolvation::Gbe, XtbSolvation::Cosmo],
+            _ => GFN_SOLVATIONS,
+        }
     }
 }
 
@@ -81,8 +149,14 @@ keyword_enum! {
         None => ("None (gas phase)", "", ""),
         Alpb => ("ALPB", "--alpb", "Analytical linearized Poisson–Boltzmann. Recommended."),
         Gbsa => ("GBSA", "--gbsa", "Generalized Born with surface area. Fewer solvents than ALPB."),
+        Gbe => ("GBE", "--gbe", "g-xTB's generalized Born electrostatics. Preliminary: electrostatics only, and can be unstable in optimizations."),
+        Cosmo => ("COSMO", "--cosmo", "g-xTB's COSMO. Preliminary: without the solute's response, so gradients are inconsistent."),
     }
 }
+
+/// GFN2-xTB's models, which axtb has.
+pub const GFN_SOLVATIONS: &[XtbSolvation] =
+    &[XtbSolvation::None, XtbSolvation::Alpb, XtbSolvation::Gbsa];
 
 const fn solvent(value: &'static str, label: &'static str) -> Choice {
     Choice {
@@ -147,6 +221,7 @@ const GBSA_GFN2_ONLY: &[&str] = &["dmf", "hexane"];
 /// Everything "Set parameters here" sets.
 #[derive(Clone, Debug, PartialEq)]
 pub struct XtbParams {
+    pub program: XtbProgram,
     pub method: XtbMethod,
     pub task: XtbTask,
     pub opt_level: OptLevel,
@@ -179,6 +254,7 @@ pub struct XtbParams {
 impl Default for XtbParams {
     fn default() -> Self {
         Self {
+            program: XtbProgram::default(),
             method: XtbMethod::default(),
             task: XtbTask::default(),
             opt_level: OptLevel::default(),
@@ -203,8 +279,37 @@ impl Default for XtbParams {
 }
 
 impl XtbParams {
+    /// Defaults for `program`, with its own method first.
+    pub fn for_program(program: XtbProgram) -> Self {
+        let method = program.methods()[0];
+
+        Self {
+            program,
+            method,
+            electronic_temp: method.default_etemp(),
+            ..Default::default()
+        }
+    }
+
+    /// Change the method, moving settings left at the old one's defaults to the new one's.
+    pub fn set_method(&mut self, method: XtbMethod) {
+        if self.electronic_temp == self.method.default_etemp() {
+            self.electronic_temp = method.default_etemp();
+        }
+        if !method.solvations().contains(&self.solvation) {
+            self.solvation = XtbSolvation::None;
+        }
+
+        self.method = method;
+    }
+
     pub fn solvent(&self) -> &str {
         overridden(&self.solvent, &self.solvent_custom)
+    }
+
+    /// g-xTB has no cube output.
+    pub fn writes_cube(&self) -> bool {
+        self.density_cube && self.method() != XtbMethod::Gxtb
     }
 
     pub fn optimizes(&self) -> bool {
@@ -234,7 +339,7 @@ impl XtbParams {
     /// The xcontrol input, if one is needed.
     pub fn xcontrol(&self) -> Option<String> {
         let mut text = String::new();
-        if self.density_cube {
+        if self.writes_cube() {
             let spin = if self.multiplicity > 1 {
                 "\n   spin density=true"
             } else {
@@ -258,12 +363,15 @@ impl XtbParams {
 
     /// Command-line arguments, after the program.
     pub fn args(&self) -> Vec<String> {
-        let mut args = vec![
-            GEOMETRY.to_owned(),
-            "--gfn".into(),
-            self.method().keyword().into(),
-            self.task.keyword().into(),
-        ];
+        let method = self.method();
+        let mut args = vec![GEOMETRY.to_owned()];
+        if method == XtbMethod::Gxtb {
+            args.push(method.keyword().into());
+        } else {
+            args.extend(["--gfn".into(), method.keyword().into()]);
+        }
+        args.push(self.task.keyword().into());
+
         if self.optimizes() {
             args.push(self.opt_level.keyword().into());
             if self.opt_cycles > 0 {
@@ -271,17 +379,19 @@ impl XtbParams {
             }
         }
 
-        args.extend([
-            "--chrg".into(),
-            self.charge.to_string(),
-            "--uhf".into(),
-            self.multiplicity.saturating_sub(1).to_string(),
-        ]);
+        args.extend(["--chrg".into(), self.charge.to_string()]);
+        // Any `--uhf` makes g-xTB's wavefunction unrestricted.
+        if method != XtbMethod::Gxtb || self.multiplicity != 1 {
+            args.extend([
+                "--uhf".into(),
+                self.multiplicity.saturating_sub(1).to_string(),
+            ]);
+        }
         if self.solvation != XtbSolvation::None {
             args.extend([self.solvation.keyword().into(), self.solvent().into()]);
         }
 
-        if self.electronic_temp != 300. {
+        if self.electronic_temp != method.default_etemp() {
             args.extend(["--etemp".into(), self.electronic_temp.to_string()]);
         }
         if self.accuracy != 1. {
@@ -334,6 +444,25 @@ impl XtbParams {
     /// `electrons`: of the neutral molecule, where known.
     pub fn warnings(&self, electrons: Option<i64>) -> Vec<String> {
         let mut warnings = Vec::new();
+
+        let method = self.method();
+        if !self.program.methods().contains(&method) {
+            warnings.push(format!(
+                "{} doesn't run {}.",
+                self.program.name(),
+                method.label()
+            ));
+        }
+        if !method.solvations().contains(&self.solvation) {
+            warnings.push(format!(
+                "{} has no {} solvation.",
+                method.label(),
+                self.solvation.label()
+            ));
+        }
+        if self.density_cube && !self.writes_cube() {
+            warnings.push("g-xTB doesn't write cube files.".to_owned());
+        }
 
         let solvent = self.solvent().trim().to_ascii_lowercase();
         if self.solvation == XtbSolvation::Gbsa {
@@ -413,6 +542,7 @@ pub fn xyz(geometry: &str, title: &str, max_atoms: usize) -> String {
 
 /// One xTB run, ready to start.
 pub struct XtbJob {
+    program: XtbProgram,
     args: Vec<String>,
     xyz: String,
     xcontrol: Option<String>,
@@ -450,6 +580,7 @@ impl XtbJob {
         }
 
         Ok(Self {
+            program: params.program,
             args: params.args(),
             xyz: xyz(&params.geometry, title, usize::MAX),
             xcontrol: params.xcontrol(),
@@ -479,15 +610,20 @@ impl XtbJob {
     }
 }
 
-/// GFN0 needs its separately distributed parameter file.
+/// GFN0 needs its separately distributed parameter file, beside xTB's install.
 pub(super) fn gfn0_data_path(command: &mut Command) {
+    if let Ok(exe) = find_executable(Tool::Xtb) {
+        gfn0_data_path_for(command, &exe);
+    }
+}
+
+/// GFN0's parameter file, from the install `executable` is in.
+fn gfn0_data_path_for(command: &mut Command, executable: &Path) {
     if env::var_os("XTBPATH").is_some() {
         return;
     }
 
-    if let Ok(exe) = find_executable(Tool::Xtb)
-        && let Some(root) = exe.parent().and_then(Path::parent)
-    {
+    if let Some(root) = executable.parent().and_then(Path::parent) {
         let dir = root.join("share").join("xtb");
         if dir.join("param_gfn0-xtb.txt").is_file() {
             command.env("XTBPATH", dir);
@@ -495,13 +631,15 @@ pub(super) fn gfn0_data_path(command: &mut Command) {
     }
 }
 
-/// Run xTB to completion, keeping its files. Blocking; call it from a worker thread.
+/// Run xTB or g-xTB to completion, keeping its files. Blocking; call it from a worker thread.
 pub fn run(job: XtbJob, control: &RunControl) -> io::Result<AdapterResult> {
+    let program = job.program;
+
     run_in(
         job,
         control,
-        create_results_dir("xtb")?,
-        &find_executable(Tool::Xtb)?,
+        create_results_dir(program.slug())?,
+        &find_executable(program.tool())?,
     )
 }
 
@@ -520,7 +658,7 @@ pub(super) fn run_in(
 
     let mut command = Command::new(executable);
     if job.method == XtbMethod::Gfn0 {
-        gfn0_data_path(&mut command);
+        gfn0_data_path_for(&mut command, executable);
     }
 
     command
@@ -541,7 +679,7 @@ pub(super) fn run_in(
     let output = directory.join(OUTPUT);
     let execution = run_tool_logged(
         &mut command,
-        Tool::Xtb,
+        job.program.tool(),
         "a quantum chemistry calculation",
         Some(control),
         Some(&output),
@@ -577,7 +715,7 @@ pub(super) fn run_in(
     files.retain(|path| path.file_name().is_some_and(|name| name != "result.json"));
     files.sort();
 
-    details["tool_slug"] = json!("xtb");
+    details["tool_slug"] = json!(job.program.slug());
     details["input_mode"] = json!("parameters");
     details["summary"] = job.summary;
     details["run_log_dir"] = json!(directory);

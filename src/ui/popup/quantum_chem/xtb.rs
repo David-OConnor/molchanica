@@ -1,6 +1,6 @@
-//! The xTB backend of the quantum chemistry window: its input form, and how its results are
-//! listed. Runs and output parsing are in [`crate::quantum_chem::xtb_qc`]; the results summary is shared with
-//! ORCA's.
+//! The xTB and g-xTB backends of the quantum chemistry window: their input form, and how their
+//! results are listed. Runs and output parsing are in [`crate::quantum_chem::xtb_qc`]; the results
+//! summary is shared with ORCA's.
 
 use std::path::{Path, PathBuf};
 
@@ -16,7 +16,10 @@ use super::{
 use crate::{
     quantum_chem::{
         orca::{MolTarget, electron_count, geometry_elements},
-        xtb_qc::{DOCS, OptLevel, SOLVENTS, XtbMethod, XtbParams, XtbSolvation, XtbTask},
+        xtb_qc::{
+            DOCS, GXTB_DOCS, OptLevel, SOLVENTS, XtbMethod, XtbParams, XtbProgram, XtbSolvation,
+            XtbTask,
+        },
     },
     ui::COLOR_AMBER,
 };
@@ -26,7 +29,7 @@ const PREVIEW_MAX_ATOMS: usize = 300;
 
 const GEOMETRY_HELP: &str = "One atom per row: element, then x, y, z in Å.";
 
-/// The xTB form's state.
+/// The xTB or g-xTB form's state.
 #[derive(Default)]
 pub(in crate::ui::popup) struct XtbForm {
     pub params: XtbParams,
@@ -40,6 +43,13 @@ pub(in crate::ui::popup) struct XtbForm {
 }
 
 impl XtbForm {
+    pub fn new(program: XtbProgram) -> Self {
+        Self {
+            params: XtbParams::for_program(program),
+            ..Default::default()
+        }
+    }
+
     /// Why Run is unavailable, if it is.
     pub fn not_ready(&self) -> Option<String> {
         if self.params.geometry.trim().is_empty() {
@@ -118,9 +128,14 @@ pub(in crate::ui::popup) fn form_ui(
         use_geometry = Some(GeometryFrom::Active);
     }
 
+    let (preview_id, scroll_id) = match form.params.program {
+        XtbProgram::Xtb => ("xtb_input_preview", "xtb_form_scroll"),
+        XtbProgram::Gxtb => ("gxtb_input_preview", "gxtb_form_scroll"),
+    };
+
     // Fill the window, less the footer.
     let height = ui.available_height() - footer_height - ui.spacing().item_spacing.y;
-    input_preview_ui(&form.preview, "xtb_input_preview", height, ui);
+    input_preview_ui(&form.preview, preview_id, height, ui);
 
     // What the preview left, including the gap below it. See `orca::form_ui`.
     let height = ui.available_height() - footer_height - ui.spacing().item_spacing.y;
@@ -128,7 +143,7 @@ pub(in crate::ui::popup) fn form_ui(
     // Decided outside the scroll area, so its scroll bar coming and going can't flip it.
     let two_columns = ui.available_width() >= TWO_COLUMN_MIN_WIDTH;
     ScrollArea::vertical()
-        .id_salt("xtb_form_scroll")
+        .id_salt(scroll_id)
         .max_height(height)
         .auto_shrink([true, false])
         .show(ui, |ui| {
@@ -196,9 +211,10 @@ fn system_sections_ui(
     geometry: &GeometryInfo,
     ui: &mut Ui,
 ) -> Option<GeometryFrom> {
+    let id = params.program.slug();
     let mut use_geometry = None;
 
-    heading("xtb", "Molecule", "", ui, |ui| {
+    heading(id, "Molecule", "", ui, |ui| {
         use_geometry = molecule_ui(
             &mut params.geometry,
             &mut params.charge,
@@ -211,74 +227,77 @@ fn system_sections_ui(
         );
     });
 
-    heading(
-        "xtb",
-        "Calculation",
-        &format!("{DOCS}/commandline.html"),
-        ui,
-        |ui| {
+    let docs = match params.program {
+        XtbProgram::Xtb => format!("{DOCS}/commandline.html"),
+        XtbProgram::Gxtb => GXTB_DOCS.to_owned(),
+    };
+    heading(id, "Calculation", &docs, ui, |ui| {
+        keyword_combo!(
+            ui,
+            "Task",
+            (id, "task"),
+            &mut params.task,
+            XtbTask,
+            params.task.help()
+        );
+
+        if params.optimizes() {
+            ui.indent((id, "task_options"), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Convergence")
+                        .on_hover_text(params.opt_level.help());
+                    ComboBox::from_id_salt((id, "opt_level"))
+                        .selected_text(params.opt_level.label())
+                        .show_ui(ui, |ui| {
+                            for level in OptLevel::ALL {
+                                ui.selectable_value(&mut params.opt_level, *level, level.label())
+                                    .on_hover_text(level.help());
+                            }
+                        });
+                    ui.add_space(8.);
+                    ui.label("Max steps")
+                        .on_hover_text("Maximum optimization cycles. 0 for xTB's choice.");
+                    ui.add(
+                        DragValue::new(&mut params.opt_cycles)
+                            .range(0..=10_000)
+                            .custom_formatter(zero_is_default),
+                    );
+                });
+            });
+        }
+
+        let task_sets_method = params.task_sets_method();
+        let mut method = params.method;
+        ui.add_enabled_ui(!task_sets_method, |ui| {
             keyword_combo!(
                 ui,
-                "Task",
-                "xtb_task",
-                &mut params.task,
-                XtbTask,
-                params.task.help()
+                "Method",
+                (id, "method"),
+                &mut method,
+                in params.program.methods(),
+                params.method.help()
             );
+        });
+        if method != params.method {
+            params.set_method(method);
+        }
+        if task_sets_method {
+            ui.label(RichText::new("xTB computes IPs and EAs with GFN1-xTB.").small());
+        }
+    });
 
-            if params.optimizes() {
-                ui.indent("xtb_task_options", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Convergence")
-                            .on_hover_text(params.opt_level.help());
-                        ComboBox::from_id_salt("xtb_opt_level")
-                            .selected_text(params.opt_level.label())
-                            .show_ui(ui, |ui| {
-                                for level in OptLevel::ALL {
-                                    ui.selectable_value(
-                                        &mut params.opt_level,
-                                        *level,
-                                        level.label(),
-                                    )
-                                    .on_hover_text(level.help());
-                                }
-                            });
-                        ui.add_space(8.);
-                        ui.label("Max steps")
-                            .on_hover_text("Maximum optimization cycles. 0 for xTB's choice.");
-                        ui.add(
-                            DragValue::new(&mut params.opt_cycles)
-                                .range(0..=10_000)
-                                .custom_formatter(zero_is_default),
-                        );
-                    });
-                });
-            }
-
-            let task_sets_method = params.task_sets_method();
-            ui.add_enabled_ui(!task_sets_method, |ui| {
-                keyword_combo!(
-                    ui,
-                    "Method",
-                    "xtb_method",
-                    &mut params.method,
-                    XtbMethod,
-                    params.method.help()
-                );
-            });
-            if task_sets_method {
-                ui.label(RichText::new("xTB computes IPs and EAs with GFN1-xTB.").small());
-            }
-        },
-    );
-
-    heading("xtb", "Solvation", &format!("{DOCS}/gbsa.html"), ui, |ui| {
+    let docs = match params.method() {
+        XtbMethod::Gxtb => GXTB_DOCS.to_owned(),
+        _ => format!("{DOCS}/gbsa.html"),
+    };
+    let solvations = params.method().solvations();
+    heading(id, "Solvation", &docs, ui, |ui| {
         keyword_combo!(
             ui,
             "Model",
-            "xtb_solvation",
+            (id, "solvation"),
             &mut params.solvation,
-            XtbSolvation,
+            in solvations,
             "Implicit solvent model."
         );
         if params.solvation != XtbSolvation::None {
@@ -286,7 +305,7 @@ fn system_sections_ui(
                 ui.label("Solvent");
                 choice_override(
                     ui,
-                    "xtb_solvent",
+                    &format!("{id}_solvent"),
                     SOLVENTS,
                     &mut params.solvent,
                     &mut params.solvent_custom,
@@ -300,8 +319,10 @@ fn system_sections_ui(
 
 /// SCC settings, resources, outputs, and anything else to pass to xTB.
 fn setup_sections_ui(params: &mut XtbParams, ui: &mut Ui) {
+    let id = params.program.slug();
+
     heading(
-        "xtb",
+        id,
         "SCC and numerics",
         &format!("{DOCS}/sp.html"),
         ui,
@@ -309,7 +330,7 @@ fn setup_sections_ui(params: &mut XtbParams, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 ui.label("Electronic temperature (K)").on_hover_text(
                     "Fermi smearing of orbital occupations. Raise it, e.g. to 1000 K, for SCCs \
-                     that don't converge.",
+                     that don't converge. g-xTB's default is 0 K; GFN-xTB's, 300 K.",
                 );
                 ui.add(
                     DragValue::new(&mut params.electronic_temp)
@@ -334,7 +355,7 @@ fn setup_sections_ui(params: &mut XtbParams, ui: &mut Ui) {
         },
     );
 
-    heading("xtb", "Resources", "", ui, |ui| {
+    heading(id, "Resources", "", ui, |ui| {
         ui.horizontal(|ui| {
             ui.label("CPU threads")
                 .on_hover_text("Small molecules run fastest on few threads.");
@@ -343,24 +364,29 @@ fn setup_sections_ui(params: &mut XtbParams, ui: &mut Ui) {
     });
 
     heading(
-        "xtb",
+        id,
         "Outputs",
         &format!("{DOCS}/properties.html"),
         ui,
         |ui| {
             ui.checkbox(&mut params.molden, "Save orbital coefficients (Molden)")
-                .on_hover_text("xTB's minimal-basis orbitals, for orbital and density plots.");
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut params.density_cube, "Electron density (Cube)")
-                    .on_hover_text("Also the spin density, for open shells.");
-                if params.density_cube {
-                    ui.label("Grid spacing (bohr)");
-                    ui.add(
-                        DragValue::new(&mut params.cube_step)
-                            .range(0.05..=2.)
-                            .speed(0.01),
-                    );
-                }
+                .on_hover_text("The minimal-basis orbitals, for orbital and density plots.");
+
+            let cube = params.method() != XtbMethod::Gxtb;
+            ui.add_enabled_ui(cube, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut params.density_cube, "Electron density (Cube)")
+                        .on_hover_text("Also the spin density, for open shells.")
+                        .on_disabled_hover_text("g-xTB doesn't write cube files.");
+                    if params.density_cube {
+                        ui.label("Grid spacing (bohr)");
+                        ui.add(
+                            DragValue::new(&mut params.cube_step)
+                                .range(0.05..=2.)
+                                .speed(0.01),
+                        );
+                    }
+                });
             });
             ui.label(
                 RichText::new("Charges, Wiberg bond orders, and the dipole are always reported.")
@@ -370,7 +396,7 @@ fn setup_sections_ui(params: &mut XtbParams, ui: &mut Ui) {
     );
 
     heading(
-        "xtb",
+        id,
         "Additional input",
         &format!("{DOCS}/xcontrol.html"),
         ui,

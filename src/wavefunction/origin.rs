@@ -43,6 +43,8 @@ fn program(slug: &str) -> Option<&'static str> {
     Some(match slug {
         "orca" => "ORCA",
         "xtb" => "xtb",
+        "gxtb" => "g-xTB",
+        "axtb" => "axtb",
         "psi4" => "Psi4",
         "pyscf" => "PySCF",
         _ => return None,
@@ -51,7 +53,7 @@ fn program(slug: &str) -> Option<&'static str> {
 
 const BUILT_IN: &str = "Built-in basis";
 
-/// ORCA and xtb runs: `result.json` beside the Molden file.
+/// ORCA, xtb, g-xTB, and axtb runs: `result.json` beside the Molden file.
 fn from_result(dir: &Path) -> Option<Origin> {
     let envelope: Value = serde_json::from_slice(&fs::read(dir.join("result.json")).ok()?).ok()?;
     let result = &envelope["result"];
@@ -68,7 +70,10 @@ fn from_result(dir: &Path) -> Option<Origin> {
     let method = text("method");
 
     let basis = match slug {
-        "xtb" => Some(BUILT_IN.to_owned()),
+        "xtb" | "gxtb" | "axtb" if method.as_deref().is_some_and(|m| m.starts_with("g-xTB")) => {
+            Some("q-vSZP".to_owned())
+        }
+        "xtb" | "gxtb" | "axtb" => Some(BUILT_IN.to_owned()),
         "orca" => text("basis").or_else(|| {
             method
                 .as_deref()

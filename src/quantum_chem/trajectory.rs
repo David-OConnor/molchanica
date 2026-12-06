@@ -23,8 +23,9 @@ use mol_defs::molecules::MolType;
 use na_seq::Element;
 
 use super::{
-    axtb_qc, default_threads, orca,
-    xtb_qc::{self, XtbMethod},
+    axtb_qc::{self, AxtbMethod},
+    default_threads, orca,
+    xtb_qc::{self, XtbMethod, XtbProgram},
 };
 use crate::{
     external_tools::{RunControl, Tool, find_executable},
@@ -33,20 +34,28 @@ use crate::{
     ui::COLOR_ACTION,
 };
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Method {
-    #[default]
-    Axtb,
+    Axtb(AxtbMethod),
     Xtb(XtbMethod),
+    /// g-xTB's program, running g-xTB.
+    Gxtb,
     Orca(XtbMethod),
     Native,
+}
+
+impl Default for Method {
+    fn default() -> Self {
+        Self::Axtb(AxtbMethod::Gfn2)
+    }
 }
 
 impl Method {
     fn label(self) -> String {
         match self {
-            Self::Axtb => "axtb / GFN2-xTB".into(),
+            Self::Axtb(m) => format!("axtb / {}", m.label()),
             Self::Xtb(m) => format!("xTB / {}", m.label()),
+            Self::Gxtb => "g-xTB program".into(),
             Self::Orca(m) => format!("ORCA / {}", m.label()),
             Self::Native => "ORCA / GFN2-xTB (native)".into(),
         }
@@ -69,9 +78,11 @@ impl Method {
         control: &RunControl,
     ) -> io::Result<(f64, Orders)> {
         let threads = default_threads();
-        let xtb = |method, path: PathBuf, executable: &Path| {
+        let xtb = |program, method: XtbMethod, path: PathBuf, executable: &Path| {
             let params = xtb_qc::XtbParams {
+                program,
                 method,
+                electronic_temp: method.default_etemp(),
                 geometry: geometry.clone(),
                 charge,
                 multiplicity,
@@ -88,8 +99,8 @@ impl Method {
         };
 
         let result = match self {
-            Self::Axtb => {
-                let params = axtb_qc::AxtbParams {
+            Self::Axtb(m) => {
+                let mut params = axtb_qc::AxtbParams {
                     geometry: geometry.clone(),
                     charge,
                     multiplicity,
@@ -97,13 +108,21 @@ impl Method {
                     molden: false,
                     ..Default::default()
                 };
+                params.set_method(m);
+
                 axtb_qc::run_in(
                     axtb_qc::AxtbJob::new(&params, "MD frame", None)?,
                     control,
                     dir.into(),
                 )?
             }
-            Self::Xtb(m) => xtb(m, dir.into(), &find_executable(Tool::Xtb)?)?,
+            Self::Xtb(m) => xtb(XtbProgram::Xtb, m, dir.into(), &find_executable(Tool::Xtb)?)?,
+            Self::Gxtb => xtb(
+                XtbProgram::Gxtb,
+                XtbMethod::Gxtb,
+                dir.into(),
+                &find_executable(Tool::Gxtb)?,
+            )?,
             Self::Native | Self::Orca(_) => {
                 let method = match self {
                     Self::Orca(m) => format!("XTB{}", m.keyword()),
@@ -147,7 +166,7 @@ impl Method {
             let executable = Path::new(path);
             let path = dir.join("bond-indices");
             fs::create_dir(&path)?;
-            xtb(m, path, executable)?.details
+            xtb(XtbProgram::Xtb, m, path, executable)?.details
         } else {
             result.details
         };
@@ -439,10 +458,13 @@ pub fn controls(state: &mut State, ui: &mut Ui) {
             .selected_text(workflow.method.label())
             .show_ui(ui, |ui| {
                 for m in [
-                    Method::Axtb,
+                    Method::Axtb(AxtbMethod::Gfn2),
+                    Method::Axtb(AxtbMethod::Gxtb),
+                    Method::Axtb(AxtbMethod::GxtbV11),
                     Method::Xtb(XtbMethod::Gfn0),
                     Method::Xtb(XtbMethod::Gfn1),
                     Method::Xtb(XtbMethod::Gfn2),
+                    Method::Gxtb,
                     Method::Orca(XtbMethod::Gfn0),
                     Method::Orca(XtbMethod::Gfn1),
                     Method::Orca(XtbMethod::Gfn2),
@@ -699,8 +721,8 @@ fn analyze(
     let shown = pairs.iter().take(5).copied().collect();
     let cutoff = match method {
         Method::Native => MAYER_CUTOFF,
-        Method::Axtb => axtb_qc::BOND_ORDER_THRESHOLD,
-        Method::Xtb(_) | Method::Orca(_) => 0.1, // xTB wbo file cutoff.
+        Method::Axtb(_) => axtb_qc::BOND_ORDER_THRESHOLD,
+        Method::Xtb(_) | Method::Gxtb | Method::Orca(_) => 0.1, // xTB wbo file cutoff.
     };
     let result = Results {
         analysis: BondAnalysis::new(&rows, &pairs, cutoff),

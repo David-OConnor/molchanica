@@ -35,6 +35,8 @@ pub enum Tool {
     PyScf,
     Orca,
     Xtb,
+    /// g-xTB's release: a modified xtb, also named `xtb`, installed beside xTB.
+    Gxtb,
     Gemmi,
     /// RustiQ's Hartree–Fock and MP2, compiled in. Not in [`Self::ALL`]: there is nothing to
     /// install or probe.
@@ -49,7 +51,7 @@ pub enum Tool {
 impl Tool {
     /// Every tool, in the order the status panel lists them: prediction and design first, then the
     /// simulation and file-format helpers. Libraries compiled into Molchanica are left out.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::OpenDde,
         Self::Boltz2,
         Self::Chai1,
@@ -66,6 +68,7 @@ impl Tool {
         Self::PyScf,
         Self::Orca,
         Self::Xtb,
+        Self::Gxtb,
         Self::Gemmi,
     ];
 
@@ -201,10 +204,11 @@ const HARTREE: LibraryInfo = LibraryInfo {
 };
 
 const AXTB: LibraryInfo = LibraryInfo {
-    name: "axtb (GFN2-xTB)",
-    summary: "GFN2-xTB in native rust; does not require installing xTB.",
+    name: "axtb (GFN2-xTB, g-xTB)",
+    summary: "GFN2-xTB and g-xTB in native rust; does not require installing xTB or g-xTB.",
     links: &[
         ("API", "https://docs.rs/axtb"),
+        ("g-xTB API", "https://docs.rs/axtb-gxtb"),
         ("Source", "https://github.com/atomsforhumanity/axtb"),
     ],
     license: License::Lgpl3OrLater,
@@ -744,6 +748,25 @@ pub static REGISTRY: &[ToolSpec] = &[
         version_marker: "xtb version",
         slow_probe: false,
     },
+    // g-xTB, and its older GFNn-xTB, in the quantum chemistry window; see `xtb_qc`. Never from
+    // `PATH`, where `xtb` is xTB's.
+    ToolSpec {
+        tool: Tool::Gxtb,
+        catalog_slug: "gxtb",
+        kind: ToolKind::Executable,
+        adapter: ToolAdapter::External,
+        executable: "xtb",
+        exe_override_env: Some("GXTB_EXECUTABLE"),
+        root_override_env: None,
+        bundle_root_override_env: None,
+        bundle_subdir: Some("gxtb"),
+        required_assets: &[],
+        molchanica_managed: true,
+        install_hint: MANAGED_HINT,
+        version_args: &["--version"],
+        version_marker: "xtb version",
+        slow_probe: false,
+    },
     // Opens MTZ and structure-factor mmCIF files; see `file_io`.
     ToolSpec {
         tool: Tool::Gemmi,
@@ -798,7 +821,7 @@ pub static REGISTRY: &[ToolSpec] = &[
         version_marker: "",
         slow_probe: false,
     },
-    // GFN2-xTB in the quantum chemistry window; see `quantum_chem::axtb_qc`.
+    // GFN2-xTB and g-xTB in the quantum chemistry window; see `quantum_chem::axtb_qc`.
     ToolSpec {
         tool: Tool::Axtb,
         catalog_slug: "axtb",

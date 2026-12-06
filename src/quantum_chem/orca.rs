@@ -190,6 +190,7 @@ macro_rules! keyword_enum {
         }
 
         impl $name {
+            #[allow(dead_code)]
             pub const ALL: &[Self] = &[$(Self::$variant),+];
 
             pub fn label(self) -> &'static str {

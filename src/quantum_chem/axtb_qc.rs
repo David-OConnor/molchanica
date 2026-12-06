@@ -1,10 +1,11 @@
-//! GFN2-xTB in-process, through axtb: a Rust port of xtb that reproduces its numbers. No xTB
-//! install. Results go in a kept run folder, as xTB's do. The UI is in
-//! `ui::popup::quantum_chem::axtb`.
+//! GFN2-xTB and g-xTB in-process, through axtb and axtb-gxtb: Rust ports of xtb and g-xTB that
+//! reproduce their numbers. No xTB or g-xTB install. Results go in a kept run folder, as xTB's do.
+//! The UI is in `ui::popup::quantum_chem::axtb`.
 //!
 //! axtb has no input format, so there's only "Set parameters here"; the equivalent xtb command is
 //! shown and logged. axtb has no geometry optimizer, so Hartree's (RFO in redundant internal
-//! coordinates) drives it.
+//! coordinates) drives it. g-xTB has no implicit solvent; GFN2-xTB's solvation energy is added to
+//! it.
 
 use std::{
     fmt::Write as _,
@@ -36,11 +37,12 @@ use crate::{
         orca::{
             MolTarget, collect_files, create_results_dir, electron_count, keyword_enum, overridden,
         },
-        xtb_qc::{self, OptLevel, XtbMethod, XtbParams, XtbSolvation, XtbTask},
+        xtb_qc::{self, OptLevel, XtbMethod, XtbParams, XtbProgram, XtbSolvation, XtbTask},
     },
 };
 
 pub const DOCS: &str = "https://docs.rs/axtb/latest/axtb/";
+pub const GXTB_DOCS: &str = "https://docs.rs/axtb-gxtb/latest/axtb_gxtb/";
 
 const GEOMETRY: &str = "geometry.xyz";
 const FINAL_GEOMETRY: &str = "final.xyz";
@@ -53,7 +55,9 @@ const CANCELLED: &str = "Run cancelled";
 pub(super) const BOND_ORDER_THRESHOLD: f64 = 0.1;
 
 /// GFN2-xTB's parameters end at radon.
-const MAX_ATOMIC_NUMBER: u8 = 86;
+const MAX_GFN2_ATOMIC_NUMBER: u8 = 86;
+/// g-xTB's end at lawrencium.
+const MAX_GXTB_ATOMIC_NUMBER: u8 = 103;
 
 /// In cm⁻¹. An optimized geometry with a mode below this is a saddle: step off it and optimize
 /// again. xTB's optimizer usually rolls off on its own, from its energy criterion; Hartree's has
@@ -76,11 +80,58 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// The method. The keyword is its axtb name.
+    AxtbMethod {
+        #[default]
+        Gfn2 => ("GFN2-xTB", "gfn2", "xTB's default. Multipole electrostatics and D4 dispersion. H–Rn."),
+        Gxtb => ("g-xTB", "gxtb-v2.0.1", "g-xTB 2.0.1, as g-xTB's release runs it. Approximates ωB97M-V/def2-TZVPPD, H–Lr. Costlier and more accurate than GFN2-xTB."),
+        GxtbV11 => ("g-xTB v1.1", "gxtb-v1.1", "The preprint's g-xTB, as the g-xTB 1.1.0 program runs it. Numerical Hessians."),
+    }
+}
+
+impl AxtbMethod {
+    fn gxtb_version(self) -> Option<axtb_gxtb::Version> {
+        match self {
+            Self::Gfn2 => None,
+            Self::Gxtb => Some(axtb_gxtb::Version::V2_0_1),
+            Self::GxtbV11 => Some(axtb_gxtb::Version::V1_1),
+        }
+    }
+
+    pub fn is_gxtb(self) -> bool {
+        self.gxtb_version().is_some()
+    }
+
+    /// In K. g-xTB uses integer occupations.
+    pub fn default_etemp(self) -> f32 {
+        match self {
+            Self::Gfn2 => 300.,
+            _ => axtb_gxtb::calculator::ETEMP as f32,
+        }
+    }
+
+    pub fn default_scc_iters(self) -> u32 {
+        match self {
+            Self::Gfn2 => 250,
+            Self::Gxtb => axtb_gxtb::scf::MAX_ITER as u32,
+            Self::GxtbV11 => axtb_gxtb::options::MAX_ITER_V1_1 as u32,
+        }
+    }
+
+    fn max_atomic_number(self) -> u8 {
+        match self {
+            Self::Gfn2 => MAX_GFN2_ATOMIC_NUMBER,
+            _ => MAX_GXTB_ATOMIC_NUMBER,
+        }
+    }
+}
+
+keyword_enum! {
     /// Numerical conventions.
     AxtbConventions {
         #[default]
-        Axtb => ("axtb", "", "CODATA 2022 constants, with the bugs found in xtb fixed."),
-        Xtb => ("xtb 6.8.0", "", "Reproduces the xtb 6.8.0 program's numbers, quirks included."),
+        Axtb => ("axtb", "", "CODATA 2022 constants, with the bugs found in the reference programs fixed."),
+        Program => ("Reference program", "", "Reproduces the reference program's numbers, quirks included: xtb 6.8.0 for GFN2-xTB; g-xTB 2.0.1 or 1.1.0 for g-xTB."),
     }
 }
 
@@ -88,7 +139,16 @@ impl From<AxtbConventions> for axtb::Conventions {
     fn from(conventions: AxtbConventions) -> Self {
         match conventions {
             AxtbConventions::Axtb => Self::Axtb,
-            AxtbConventions::Xtb => Self::Xtb,
+            AxtbConventions::Program => Self::Xtb,
+        }
+    }
+}
+
+impl From<AxtbConventions> for axtb_gxtb::Conventions {
+    fn from(conventions: AxtbConventions) -> Self {
+        match conventions {
+            AxtbConventions::Axtb => Self::Axtb,
+            AxtbConventions::Program => Self::Gxtb,
         }
     }
 }
@@ -96,6 +156,7 @@ impl From<AxtbConventions> for axtb::Conventions {
 /// Everything "Set parameters here" sets.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AxtbParams {
+    pub method: AxtbMethod,
     pub task: AxtbTask,
     pub opt_level: OptLevel,
     /// Maximum optimization steps. 0 for automatic.
@@ -121,6 +182,7 @@ pub struct AxtbParams {
 impl Default for AxtbParams {
     fn default() -> Self {
         Self {
+            method: AxtbMethod::default(),
             task: AxtbTask::default(),
             opt_level: OptLevel::default(),
             opt_cycles: 0,
@@ -141,6 +203,18 @@ impl Default for AxtbParams {
 }
 
 impl AxtbParams {
+    /// Change the method, moving settings left at the old one's defaults to the new one's.
+    pub fn set_method(&mut self, method: AxtbMethod) {
+        if self.electronic_temp == self.method.default_etemp() {
+            self.electronic_temp = method.default_etemp();
+        }
+        if self.max_scc_iters == self.method.default_scc_iters() {
+            self.max_scc_iters = method.default_scc_iters();
+        }
+
+        self.method = method;
+    }
+
     pub fn solvent(&self) -> &str {
         overridden(&self.solvent, &self.solvent_custom)
     }
@@ -158,9 +232,11 @@ impl AxtbParams {
         xtb_qc::geometry_error(&self.geometry)
     }
 
-    /// The same calculation as xTB parameters, for the equivalent command and its checks.
+    /// The same calculation as GFN2-xTB parameters, for the equivalent command and its checks.
+    /// With g-xTB, the GFN2-xTB that adds the solvation.
     fn as_xtb(&self) -> XtbParams {
         XtbParams {
+            program: XtbProgram::Xtb,
             method: XtbMethod::Gfn2,
             task: match self.task {
                 AxtbTask::SinglePoint => XtbTask::SinglePoint,
@@ -185,24 +261,67 @@ impl AxtbParams {
         }
     }
 
-    /// The xtb command that runs the same calculation. Its numbers match with the xtb 6.8.0
+    /// The xtb command that runs the same calculation, if one does: xTB's for GFN2-xTB, g-xTB's
+    /// for g-xTB 2.0.1, in the gas phase. Its numbers match with the reference program's
     /// conventions.
-    pub fn command(&self) -> String {
-        let args: Vec<String> = self
-            .as_xtb()
+    pub fn command(&self) -> Option<String> {
+        let mut params = self.as_xtb();
+        match self.method {
+            AxtbMethod::Gfn2 => {}
+            AxtbMethod::Gxtb => {
+                params.program = XtbProgram::Gxtb;
+                params.method = XtbMethod::Gxtb;
+                params.solvation = XtbSolvation::None;
+            }
+            AxtbMethod::GxtbV11 => return None,
+        }
+
+        let args: Vec<String> = params
             .args()
             .into_iter()
             .filter(|arg| arg != "--json")
             .collect();
 
-        format!("xtb {}", args.join(" "))
+        Some(format!("xtb {}", args.join(" ")))
+    }
+
+    /// How g-xTB is solvated, where it is.
+    fn solvation_note(&self) -> Option<String> {
+        if !self.method.is_gxtb() || self.solvation == XtbSolvation::None {
+            return None;
+        }
+
+        let model = format!("{} ({})", self.solvation.label(), self.solvent().trim());
+        Some(format!(
+            "Solvation: g-xTB has none, so GFN2-xTB's is added at each step: \
+             E(GFN2-xTB, {model}) − E(GFN2-xTB)."
+        ))
+    }
+
+    /// What the run log and preview say about the equivalent program run.
+    fn equivalent(&self) -> String {
+        let mut text = match self.command() {
+            Some(command) => format!("Equivalent xtb command:\n{command}"),
+            None => "No xtb build runs g-xTB v1.1; the g-xTB 1.1.0 program does.".to_owned(),
+        };
+        if let Some(note) = self.solvation_note() {
+            text.push('\n');
+            text.push_str(&note);
+        }
+
+        text
     }
 
     /// The equivalent xtb command and the geometry, with rows past `max_atoms` left out.
     pub fn preview(&self, title: &str, max_atoms: usize) -> String {
+        let equivalent: String = self
+            .equivalent()
+            .lines()
+            .map(|line| format!("# {line}\n"))
+            .collect();
+
         format!(
-            "# Equivalent xtb command\n{}\n\n# {GEOMETRY}\n{}",
-            self.command(),
+            "{equivalent}\n# {GEOMETRY}\n{}",
             xtb_qc::xyz(&self.geometry, title, max_atoms),
         )
     }
@@ -216,12 +335,23 @@ impl AxtbParams {
             .and_then(electron_count);
         let mut warnings = self.as_xtb().warnings(electrons);
 
-        if elements
-            .iter()
-            .flatten()
-            .any(|element| element.atomic_number() > MAX_ATOMIC_NUMBER)
-        {
-            warnings.push("GFN2-xTB has parameters for H–Rn only.".to_owned());
+        let max_z = |max| {
+            elements
+                .iter()
+                .flatten()
+                .any(|element| element.atomic_number() > max)
+        };
+        if max_z(self.method.max_atomic_number()) {
+            warnings.push(match self.method {
+                AxtbMethod::Gfn2 => "GFN2-xTB has parameters for H–Rn only.".to_owned(),
+                _ => "g-xTB has parameters for H–Lr only.".to_owned(),
+            });
+        } else if self.solvation_note().is_some() && max_z(MAX_GFN2_ATOMIC_NUMBER) {
+            warnings
+                .push("Solvation uses GFN2-xTB, which has parameters for H–Rn only.".to_owned());
+        }
+        if !xtb_qc::GFN_SOLVATIONS.contains(&self.solvation) {
+            warnings.push(format!("axtb has no {} solvation.", self.solvation.label()));
         }
 
         warnings
@@ -312,42 +442,89 @@ impl AxtbJob {
         })
     }
 
-    fn calculator(&self, charge: i32, uhf: usize) -> io::Result<Calculator> {
+    /// GFN2-xTB, g-xTB, or g-xTB with GFN2-xTB's solvation energy added.
+    fn calculator(&self, charge: i32, uhf: usize) -> io::Result<Box<dyn Method>> {
         let params = &self.params;
-        let solvation = match params.solvation {
+        let model = match params.solvation {
             XtbSolvation::None => None,
-            model => Some(SolvationSpec {
-                model: if model == XtbSolvation::Gbsa {
-                    SolvationModel::Gbsa
-                } else {
-                    SolvationModel::Alpb
-                },
-                solvent: params.solvent().trim().to_owned(),
-                state: ReferenceState::Gsolv,
-            }),
+            XtbSolvation::Alpb => Some(SolvationModel::Alpb),
+            XtbSolvation::Gbsa => Some(SolvationModel::Gbsa),
+            other => {
+                return Err(io::Error::other(format!(
+                    "axtb has no {} solvation.",
+                    other.label()
+                )));
+            }
         };
-        let options = Options {
-            scf: ScfSettings {
-                accuracy: params.accuracy as f64,
-                max_iter: Some(params.max_scc_iters.max(1) as usize),
-                etemp: Some(params.electronic_temp as f64),
-                restart: None,
-            },
-            threads: params.threads.max(1) as usize,
-            conventions: params.conventions.into(),
-            solvation,
-            ..Options::default()
+        let solvation = model.map(|model| SolvationSpec {
+            model,
+            solvent: params.solvent().trim().to_owned(),
+            state: ReferenceState::Gsolv,
+        });
+        let scf = ScfSettings {
+            accuracy: params.accuracy as f64,
+            max_iter: Some(params.max_scc_iters.max(1) as usize),
+            etemp: Some(params.electronic_temp as f64),
+            restart: None,
+        };
+        let threads = params.threads.max(1) as usize;
+        let (numbers, positions, charge) = (&self.numbers, &self.positions, charge as f64);
+
+        let Some(version) = params.method.gxtb_version() else {
+            let options = Options {
+                scf,
+                threads,
+                conventions: params.conventions.into(),
+                solvation,
+                ..Options::default()
+            };
+            let calculator = Calculator::new(
+                Hamiltonian::Gfn2,
+                numbers,
+                positions,
+                charge,
+                Some(uhf),
+                options,
+            );
+
+            return Ok(Box::new(calculator.map_err(axtb_error)?));
         };
 
-        Calculator::new(
-            Hamiltonian::Gfn2,
-            &self.numbers,
-            &self.positions,
-            charge as f64,
-            Some(uhf),
-            options,
-        )
-        .map_err(axtb_error)
+        let Some(solvation) = solvation else {
+            let options = axtb_gxtb::Options {
+                scf,
+                conventions: params.conventions.into(),
+                threads,
+                ..Default::default()
+            };
+            let calculator =
+                axtb_gxtb::Calculator::new(version, numbers, positions, charge, Some(uhf), options);
+
+            return Ok(Box::new(calculator.map_err(axtb_error)?));
+        };
+
+        // Left at a default, each part keeps its own: g-xTB's, and GFN2-xTB's for the solvation.
+        let method = params.method;
+        let options = axtb_gxtb::CompositeOptions {
+            version,
+            solvation,
+            scf: ScfSettings {
+                etemp: scf
+                    .etemp
+                    .filter(|_| params.electronic_temp != method.default_etemp()),
+                max_iter: scf
+                    .max_iter
+                    .filter(|_| params.max_scc_iters != method.default_scc_iters()),
+                ..scf
+            },
+            threads,
+            conventions: params.conventions.into(),
+            ..Default::default()
+        };
+        let calculator =
+            axtb_gxtb::CompositeCalculator::new(numbers, positions, charge, Some(uhf), options);
+
+        Ok(Box::new(calculator.map_err(axtb_error)?))
     }
 
     /// For Hartree's optimizer, which builds internal coordinates from it.
@@ -418,10 +595,11 @@ pub(super) fn run_in(
 
     let mut log = Log(File::create(directory.join(OUTPUT))?);
     log.line(format!(
-        "axtb GFN2-xTB, in Molchanica\nConventions: {}\nCPU threads: {}\n\nEquivalent xtb command:\n{}",
+        "axtb {}, in Molchanica\nConventions: {}\nCPU threads: {}\n\n{}",
+        job.params.method.label(),
         job.params.conventions.label(),
         job.params.threads.max(1),
-        job.params.command(),
+        job.params.equivalent(),
     ));
 
     // On its own thread, so an abort returns at once; the calculation stops at its next check.
@@ -502,7 +680,7 @@ pub(super) fn run_in(
 
 /// The potential energy surface, for Hartree's optimizer.
 struct OptSurface<'a> {
-    calculator: &'a mut Calculator,
+    calculator: &'a mut dyn Method,
     control: &'a RunControl,
     /// The last evaluation's positions and gradient: the optimizer asks for the gradient after the
     /// energy at the same positions.
@@ -566,7 +744,7 @@ fn compute(
 
     let mut summary = json!({
         "task": params.task.label(),
-        "method": "GFN2-xTB",
+        "method": params.method.label(),
         "conventions": params.conventions.label(),
         "charge": params.charge,
         "multiplicity": params.multiplicity,
@@ -586,7 +764,7 @@ fn compute(
         let mut converged = false;
         for escape in 0..=MAX_SADDLE_ESCAPES {
             log.stage("Optimizing the geometry", control);
-            let result = optimize(job, &mut calculator, &positions, control)?;
+            let result = optimize(job, calculator.as_mut(), &positions, control)?;
             write_steps(log, &result.history);
             steps += result.iterations;
             converged = result.converged;
@@ -596,7 +774,7 @@ fn compute(
                 break;
             }
 
-            let vib = vib_analysis(job, &mut calculator, &positions, control, log)?;
+            let vib = vib_analysis(job, calculator.as_mut(), &positions, control, log)?;
             let lowest = vib.frequencies.first().copied().unwrap_or_default();
             if lowest > SADDLE_FREQUENCY || escape == MAX_SADDLE_ESCAPES {
                 analysis = Some(vib);
@@ -644,14 +822,16 @@ Imaginary mode at {lowest:.0} cm^-1: stepping along it, then optimizing again."
     report(
         &sp,
         &job.symbols,
+        params.method,
         params.solvation != XtbSolvation::None,
         &mut details,
         log,
     );
 
     if let Some(orbitals) = sp.electronic.as_ref().and_then(|e| e.orbitals.as_ref()) {
+        let title = format!("axtb {}", params.method.label());
         let text = orbitals
-            .to_molden(MoldenFunctions::Spherical, "axtb GFN2-xTB")
+            .to_molden(MoldenFunctions::Spherical, &title)
             .map_err(axtb_error)?;
         fs::write(directory.join(MOLDEN), text)?;
     }
@@ -659,7 +839,7 @@ Imaginary mode at {lowest:.0} cm^-1: stepping along it, then optimizing again."
     if params.frequencies() {
         let analysis = match analysis {
             Some(analysis) => analysis,
-            None => vib_analysis(job, &mut calculator, &positions, control, log)?,
+            None => vib_analysis(job, calculator.as_mut(), &positions, control, log)?,
         };
 
         frequencies(&analysis, sp.energy, &mut details, log);
@@ -690,7 +870,7 @@ Imaginary mode at {lowest:.0} cm^-1: stepping along it, then optimizing again."
 /// Hartree's optimizer on the axtb surface, from `positions`.
 fn optimize(
     job: &AxtbJob,
-    calculator: &mut Calculator,
+    calculator: &mut dyn Method,
     positions: &[[f64; 3]],
     control: &RunControl,
 ) -> io::Result<OptResult> {
@@ -716,7 +896,7 @@ fn optimize(
 /// The Hessian, and the normal modes and thermochemistry from it.
 fn vib_analysis(
     job: &AxtbJob,
-    calculator: &mut Calculator,
+    calculator: &mut dyn Method,
     positions: &[[f64; 3]],
     control: &RunControl,
     log: &mut Log,
@@ -727,7 +907,6 @@ fn vib_analysis(
     let hessian = calculator
         .hessian(positions, &HessianOptions::default())
         .map_err(axtb_error)?;
-    let conventions: axtb::Conventions = job.params.conventions.into();
 
     vibrations::analyze(
         &job.numbers,
@@ -735,7 +914,7 @@ fn vib_analysis(
         &hessian.hessian,
         hessian.dipole_derivatives.as_deref(),
         &VibOptions {
-            conventions: conventions.into(),
+            conventions: calculator.info().analysis.conventions,
             masses: None,
             thermo: Some(ThermoOptions::default()),
         },
@@ -747,6 +926,7 @@ fn vib_analysis(
 fn report(
     sp: &SinglePoint,
     symbols: &[String],
+    method: AxtbMethod,
     solvated: bool,
     details: &mut Value,
     log: &mut Log,
@@ -764,7 +944,11 @@ fn report(
             })
             .collect(),
     );
-    if solvated && let Some(solvation) = sp.term("solvation") {
+    // g-xTB's is GFN2-xTB's, added.
+    let solvation = sp
+        .term("solvation")
+        .or_else(|| sp.term("solvation_correction"));
+    if solvated && let Some(solvation) = solvation {
         details["solvation_hartree"] = json!(solvation);
     }
 
@@ -819,9 +1003,12 @@ fn report(
         }
     }
 
-    details["charges"] = json!({
-        "GFN2-xTB": { "elements": symbols, "values": sp.charges },
-    });
+    let mut charges = serde_json::Map::new();
+    charges.insert(
+        method.label().into(),
+        json!({ "elements": symbols, "values": sp.charges }),
+    );
+    details["charges"] = Value::Object(charges);
     log.line(format!("\n{:>6}  {:>10}", "Atom", "Charge"));
     for (i, (symbol, charge)) in symbols.iter().zip(&sp.charges).enumerate() {
         log.line(format!(

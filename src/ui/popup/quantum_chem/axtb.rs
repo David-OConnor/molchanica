@@ -1,6 +1,6 @@
-//! The axtb backend of the quantum chemistry window: its input form, and how its results are
-//! listed. Runs are in [`crate::quantum_chem::axtb_qc`]; the results summary is shared with
-//! ORCA's.
+//! The axtb backend of the quantum chemistry window, for GFN2-xTB and g-xTB: its input form, and
+//! how its results are listed. Runs are in [`crate::quantum_chem::axtb_qc`]; the results summary
+//! is shared with ORCA's.
 
 use std::path::{Path, PathBuf};
 
@@ -16,9 +16,9 @@ use super::{
 };
 use crate::{
     quantum_chem::{
-        axtb_qc::{AxtbConventions, AxtbParams, AxtbTask, DOCS},
+        axtb_qc::{AxtbConventions, AxtbMethod, AxtbParams, AxtbTask, DOCS, GXTB_DOCS},
         orca::{MolTarget, geometry_elements},
-        xtb_qc::{self, OptLevel, SOLVENTS, XtbSolvation},
+        xtb_qc::{self, GFN_SOLVATIONS, OptLevel, SOLVENTS, XtbSolvation},
     },
     ui::{COLOR_AMBER, popup::flex_lists::PageLists},
 };
@@ -207,7 +207,25 @@ fn system_sections_ui(
         );
     });
 
-    heading("axtb", "Calculation", DOCS, ui, |ui| {
+    let docs = if params.method.is_gxtb() {
+        GXTB_DOCS
+    } else {
+        DOCS
+    };
+    heading("axtb", "Calculation", docs, ui, |ui| {
+        let mut method = params.method;
+        keyword_combo!(
+            ui,
+            "Method",
+            "axtb_method",
+            &mut method,
+            AxtbMethod,
+            params.method.help()
+        );
+        if method != params.method {
+            params.set_method(method);
+        }
+
         keyword_combo!(
             ui,
             "Task",
@@ -249,12 +267,6 @@ fn system_sections_ui(
             });
         }
 
-        ui.horizontal(|ui| {
-            ui.label("Method");
-            ui.label(RichText::new("GFN2-xTB").color(Color32::WHITE))
-                .on_hover_text("axtb implements GFN2-xTB only. GFN1-xTB and GFN0-xTB need xTB.");
-        });
-
         keyword_combo!(
             ui,
             "Conventions",
@@ -276,9 +288,17 @@ fn system_sections_ui(
                 "Model",
                 "axtb_solvation",
                 &mut params.solvation,
-                XtbSolvation,
+                in GFN_SOLVATIONS,
                 "Implicit solvent model."
             );
+            if params.method.is_gxtb() && params.solvation != XtbSolvation::None {
+                ui.label(
+                    RichText::new(
+                        "g-xTB has no solvent model; GFN2-xTB's solvation energy is added.",
+                    )
+                    .small(),
+                );
+            }
             if params.solvation != XtbSolvation::None {
                 ui.horizontal(|ui| {
                     ui.label("Solvent");
@@ -308,7 +328,7 @@ fn setup_sections_ui(params: &mut AxtbParams, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 ui.label("Electronic temperature (K)").on_hover_text(
                     "Fermi smearing of orbital occupations. Raise it, e.g. to 1000 K, for SCCs \
-                     that don't converge.",
+                     that don't converge. g-xTB's default is 0 K; GFN2-xTB's, 300 K.",
                 );
                 ui.add(
                     DragValue::new(&mut params.electronic_temp)
@@ -341,7 +361,7 @@ fn setup_sections_ui(params: &mut AxtbParams, ui: &mut Ui) {
 
     heading("axtb", "Outputs", "", ui, |ui| {
         ui.checkbox(&mut params.molden, "Save orbital coefficients (Molden)")
-            .on_hover_text("GFN2-xTB's minimal-basis orbitals, for orbital and density plots.");
+            .on_hover_text("The minimal-basis orbitals, for orbital and density plots.");
         ui.label(
             RichText::new("Charges, Wiberg bond orders, and the dipole are always reported.")
                 .small(),
