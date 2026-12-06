@@ -124,10 +124,16 @@ fn commands(state: &State) -> Vec<action_search::Command<Run>> {
         .iter()
         .map(|&(label, run)| (run, label, "", true))
         .collect();
-    let contextual: [action_search::Command<Run>; 6] = [
+    let contextual: [action_search::Command<Run>; 7] = [
+        (
+            |state, _, _, _| sidebar::save_in_place(state),
+            "Save active molecule",
+            "",
+            sidebar::can_save_in_place(state),
+        ),
         (
             |state, _, _, _| sidebar::save_active(state),
-            "Save active molecule or sequence",
+            "Save active molecule or sequence as",
             "",
             sidebar::can_save_active(state),
         ),

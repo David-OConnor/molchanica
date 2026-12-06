@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use bio_apis::pubchem;
 use bio_files::md_params::ForceFieldParams;
 use dynamics::{FfMolType, merge_params};
@@ -12,7 +14,7 @@ use crate::{
     button,
     cam::{VIEW_DIR_FRONT, in_front_of_cam, move_mol_to_cam, reset_camera},
     compute_caps,
-    file_io::{save_mol, sequence::save_seq_dialog},
+    file_io::{managed_mols, save_mol, sequence::save_seq_dialog},
     label,
     md::{
         trajectory::{
@@ -22,6 +24,7 @@ use crate::{
         viewer,
         viewer::ViewerMolSet,
     },
+    mol_editor,
     mol_manip::{self, ManipMode, ManipTarget, active_target, set_manip},
     pocket_render::PocketRender,
     properties::{crystal, logp, sol_shrinking_box, water_sol, water_sol_mix},
@@ -146,6 +149,61 @@ pub(super) fn save_active(state: &mut State) {
         if let Err(error) = save_mol(&common, mol_type, &mut state.volatile.dialogs.save) {
             handle_err(&mut state.ui, format!("Problem saving this file: {error}"));
         }
+    }
+}
+
+/// The active molecule's source file, if it can be overwritten in its own format. Excludes
+/// downloaded (managed) files.
+fn in_place_save_path(state: &State) -> Option<PathBuf> {
+    if active_sequence(state).is_some() {
+        return None;
+    }
+
+    let edit_mode = state.volatile.operating_mode == OperatingMode::MolEditor;
+    let (path, peptide) = if edit_mode {
+        (state.mol_editor.mol.common.path.clone()?, false)
+    } else {
+        let mol = state.active_mol()?;
+        (
+            mol.common().path.clone()?,
+            matches!(mol, MolGenericRef::Peptide(_)),
+        )
+    };
+
+    if managed_mols::is_managed_path(&state.volatile.prefs_dir, &path) {
+        return None;
+    }
+
+    // Formats `State::save` and `mol_editor::save` write. Peptides save their source mmCIF.
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let supported = match (edit_mode, peptide) {
+        (true, _) => matches!(ext.as_str(), "sdf" | "mol2" | "xyz" | "pdbqt"),
+        (false, true) => ext == "cif",
+        (false, false) => matches!(ext.as_str(), "sdf" | "mol" | "mol2" | "xyz" | "pdbqt"),
+    };
+
+    supported.then_some(path)
+}
+
+pub(super) fn can_save_in_place(state: &State) -> bool {
+    in_place_save_path(state).is_some()
+}
+
+/// Overwrite the active molecule's source file.
+pub(super) fn save_in_place(state: &mut State) {
+    let Some(path) = in_place_save_path(state) else {
+        return;
+    };
+
+    let result = if state.volatile.operating_mode == OperatingMode::MolEditor {
+        mol_editor::save(state, &path)
+    } else {
+        state.save(&path)
+    };
+
+    match result {
+        Ok(()) => handle_success(&mut state.ui, format!("Saved {}", path.display())),
+        Err(e) => handle_err(&mut state.ui, format!("Problem saving this file: {e}")),
     }
 }
 
@@ -504,8 +562,22 @@ pub(in crate::ui) fn sidebar(
                         ui.close();
                     }
 
+                    let in_place = in_place_save_path(state);
+                    let mut save = ui
+                        .add_enabled(in_place.is_some(), egui::Button::new("Save mol"))
+                        .on_disabled_hover_text(
+                            "The active molecule has no file to overwrite. Use Save mol as.",
+                        );
+                    if let Some(path) = &in_place {
+                        save = save.on_hover_text(format!("Overwrite {}", path.display()));
+                    }
+                    if save.clicked() {
+                        save_in_place(state);
+                        ui.close();
+                    }
+
                     if ui
-                        .add_enabled(can_save_active(state), egui::Button::new("Save mol"))
+                        .add_enabled(can_save_active(state), egui::Button::new("Save mol as"))
                         .on_hover_text("Save the active molecule or sequence to a file.")
                         .clicked()
                     {
