@@ -36,7 +36,7 @@ pub(super) fn is_join_anchor(
             .is_some_and(|join| join.endpoint == (mol_i, atom_i))
 }
 
-pub const BOND_RADIUS_BASE: f32 = 0.10;
+pub const BOND_RADIUS_BASE: f32 = 0.08;
 // These ratios scale the base bond radius above.
 const BOND_RADIUS_LIG_RATIO: f32 = 1.3;
 // Of bond radius.
@@ -58,8 +58,8 @@ const DBL_BOND_OFFSET: f32 = 0.1;
 // Two of these is the separation.
 const TRIPLE_BOND_OFFSET: f32 = 0.1;
 // Of bond radius; each cylinder of a double or triple bond.
-const DBL_BOND_RADIUS_RATIO: f32 = 0.5;
-const TRIPLE_BOND_RADIUS_RATIO: f32 = 0.4;
+const DBL_BOND_RADIUS_RATIO: f32 = 0.7;
+const TRIPLE_BOND_RADIUS_RATIO: f32 = 0.6;
 // Bound the geometry generated from imported bond orders.
 const MAX_RENDERED_BOND_ORDER: f32 = 64.;
 

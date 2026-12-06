@@ -996,6 +996,8 @@ enum FileAction {
     Input(Tool, String),
     OrcaInput,
     OrcaHessian,
+    /// The ORCA NEB product, or a file its input refers to.
+    OrcaFile(quantum_chem::orca::GeometrySlot),
     RustiqInput,
     Export(PathBuf),
     LoadRun(Tool),
@@ -1905,6 +1907,8 @@ impl ToolWindow {
             pick_hessian,
             make_text,
             use_geometry,
+            use_atoms,
+            pick_from_disk,
         } = event;
 
         if pick_file {
@@ -1917,11 +1921,19 @@ impl ToolWindow {
             self.file_action = Some(FileAction::OrcaHessian);
             self.dialog.pick_file();
         }
+        if let Some(slot) = pick_from_disk {
+            quantum_chem::orca::filter_slot_files(self.dialog.config_mut(), &slot);
+            self.file_action = Some(FileAction::OrcaFile(slot));
+            self.dialog.pick_file();
+        }
         if make_text {
             self.request = Some(QcRequest::OrcaText);
         }
         if let Some(from) = use_geometry {
             self.request = Some(QcRequest::OrcaGeometry(from));
+        }
+        if let Some((slot, from)) = use_atoms {
+            self.request = Some(QcRequest::OrcaAtoms(slot, from));
         }
 
         let not_ready = self.orca.not_ready().map(str::to_owned);
@@ -2323,6 +2335,11 @@ impl ToolWindow {
             }
             Some(FileAction::OrcaInput) => self.orca.input_file = path.display().to_string(),
             Some(FileAction::OrcaHessian) => self.orca.params.irc_hessian = Some(path),
+            Some(FileAction::OrcaFile(slot)) => {
+                if let Err(error) = self.orca.set_from_disk(slot, path) {
+                    self.error = Some(error.to_string());
+                }
+            }
             Some(FileAction::RustiqInput) => self.rustiq.input_file = path.display().to_string(),
             Some(FileAction::Export(source)) => {
                 let same_path = source.canonicalize().is_ok_and(|source| {

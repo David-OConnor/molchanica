@@ -105,6 +105,31 @@ impl GeometrySource {
     }
 }
 
+/// A geometry or file of the form's, other than the parameters' geometry.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::ui::popup) enum GeometrySlot {
+    /// The NEB product.
+    Product,
+    /// A file the entered input refers to, by name.
+    File(String),
+}
+
+/// What to put in the run folder under an [`InputFile`]'s name.
+pub(in crate::ui::popup) enum FileSource {
+    /// Copied from disk.
+    Path(PathBuf),
+    /// Molecules' atoms, as an XYZ file. `label` names them.
+    Written { label: String, text: String },
+}
+
+/// A file the entered input refers to by name.
+pub(in crate::ui::popup) struct InputFile {
+    pub name: String,
+    pub source: Option<FileSource>,
+    /// Whether the input still refers to it. Kept while set, e.g. while its name is retyped.
+    referenced: bool,
+}
+
 /// The ORCA form's state.
 #[derive(Default)]
 pub(in crate::ui::popup) struct OrcaForm {
@@ -112,6 +137,10 @@ pub(in crate::ui::popup) struct OrcaForm {
     pub params: OrcaParams,
     /// A complete input, for [`InputMode::Text`].
     pub text: String,
+    /// Files [`Self::text`] refers to by name, and what to put in the run folder for each.
+    pub files: Vec<InputFile>,
+    /// The text [`Self::files`] was last matched to.
+    files_text: String,
     /// For [`InputMode::Upload`].
     pub input_file: String,
     /// The parameters [`Self::text`] was last written from; regenerated on switching to the text
@@ -126,6 +155,11 @@ pub(in crate::ui::popup) struct OrcaForm {
     /// The geometry rows' positions, as of the preview. For measuring scan coordinates.
     positions: Option<Vec<Vec3>>,
     geometry_source: Option<GeometrySource>,
+    /// The NEB product's molecules, and the rows taken from them.
+    product_source: Option<(String, String)>,
+    /// The NEB product's atom count, and why it can't be used, as of the preview.
+    product_count: usize,
+    neb_error: Option<&'static str>,
 }
 
 impl OrcaForm {
@@ -138,8 +172,12 @@ impl OrcaForm {
             InputMode::Parameters => self
                 .params
                 .irc_error(self.elements.len())
+                .or(self.neb_error)
                 .or_else(|| self.params.plot_error()),
             InputMode::Text if self.text.trim().is_empty() => Some("Enter an ORCA input."),
+            InputMode::Text if self.files.iter().any(|file| file.source.is_none()) => {
+                Some("Set each file the input refers to.")
+            }
             InputMode::Upload if self.input_file.trim().is_empty() => {
                 Some("Choose an ORCA input file.")
             }
@@ -147,10 +185,130 @@ impl OrcaForm {
         }
     }
 
-    /// Record that the text was written from the current parameters.
+    /// Record that the text was written from the current parameters, and set the files it refers
+    /// to from them.
     pub fn set_text_from_params(&mut self, text: String) {
+        let product = self.product_name().unwrap_or("Product").to_owned();
+        for (name, contents) in self.params.input_files(self.title()) {
+            let count = contents.lines().next().unwrap_or_default().trim();
+            let label = format!("{product}, {count} atoms");
+            self.set_file(
+                name,
+                FileSource::Written {
+                    label,
+                    text: contents,
+                },
+            );
+        }
+
         self.text = text;
         self.text_source = Some(self.params.clone());
+    }
+
+    /// Match [`Self::files`] to the files the text refers to.
+    pub fn sync_files(&mut self) {
+        if self.files_text == self.text {
+            return;
+        }
+
+        let mut old = std::mem::take(&mut self.files);
+        for name in referenced_files(&self.text) {
+            let source = old
+                .iter()
+                .position(|file| file.name == name)
+                .and_then(|i| old.remove(i).source);
+            self.files.push(InputFile {
+                name,
+                source,
+                referenced: true,
+            });
+        }
+        self.files.extend(
+            old.into_iter()
+                .filter(|file| file.source.is_some())
+                .map(|file| InputFile {
+                    referenced: false,
+                    ..file
+                }),
+        );
+
+        self.files_text = self.text.clone();
+    }
+
+    fn set_file(&mut self, name: String, source: FileSource) {
+        match self.files.iter_mut().find(|file| file.name == name) {
+            Some(file) => file.source = Some(source),
+            None => self.files.push(InputFile {
+                name,
+                source: Some(source),
+                referenced: false,
+            }),
+        }
+        // Rematch, to mark it referenced.
+        self.files_text.clear();
+    }
+
+    /// The files to put in the run folder for the entered input.
+    pub fn job_files(&self) -> Vec<JobFile> {
+        self.files
+            .iter()
+            .filter_map(|file| {
+                let source = match file.source.as_ref()? {
+                    FileSource::Path(path) => JobFileSource::Copy(path.clone()),
+                    FileSource::Written { text, .. } => JobFileSource::Text(text.clone()),
+                };
+
+                Some(JobFile {
+                    name: file.name.clone(),
+                    source,
+                })
+            })
+            .collect()
+    }
+
+    /// Put molecules' atoms in the NEB product, or in a file the input refers to.
+    pub fn set_atoms(&mut self, slot: GeometrySlot, atoms: &[(Element, Vec3)], name: String) {
+        let rows = xyz_rows(atoms);
+
+        match slot {
+            GeometrySlot::Product => self.set_product(rows, name),
+            GeometrySlot::File(file) => {
+                let label = format!("{name}, {} atoms", atoms.len());
+                let text = xyz_file(&rows, &name);
+                self.set_file(file, FileSource::Written { label, text });
+            }
+        }
+    }
+
+    /// Use a file from disk for the NEB product, or for a file the input refers to.
+    pub fn set_from_disk(&mut self, slot: GeometrySlot, path: PathBuf) -> std::io::Result<()> {
+        match slot {
+            GeometrySlot::Product => {
+                let rows = read_xyz_rows(&path)?;
+                let name = path.file_name().map_or_else(
+                    || "Product".to_owned(),
+                    |name| name.to_string_lossy().into(),
+                );
+                self.set_product(rows, name);
+            }
+            GeometrySlot::File(file) => self.set_file(file, FileSource::Path(path)),
+        }
+
+        Ok(())
+    }
+
+    fn set_product(&mut self, rows: String, name: String) {
+        self.product_source = Some((name, rows.clone()));
+        self.params.neb_product = rows;
+    }
+
+    /// The molecules the NEB product came from, while its rows are unedited.
+    fn product_name(&self) -> Option<&str> {
+        let (name, rows) = self.product_source.as_ref()?;
+
+        rows.split_whitespace()
+            .eq(self.params.neb_product.split_whitespace())
+            .then_some(name.as_str())
     }
 
     /// Replace the geometry with molecules' atoms.
@@ -168,19 +326,8 @@ impl OrcaForm {
     }
 
     pub fn set_irc_start(&mut self, geometry: &Path, hessian: PathBuf) -> std::io::Result<()> {
-        let xyz = std::fs::read_to_string(geometry)?;
-        let count = xyz
-            .lines()
-            .next()
-            .and_then(|line| line.trim().parse::<usize>().ok());
-        let rows = xyz.lines().skip(2).collect::<Vec<_>>().join("\n");
-        if count.is_none_or(|count| {
-            count == 0 || geometry_positions(&rows).is_none_or(|rows| rows.len() != count)
-        }) {
-            return Err(std::io::Error::other(
-                "The transition-state XYZ is invalid.",
-            ));
-        }
+        let rows = read_xyz_rows(geometry)
+            .map_err(|_| std::io::Error::other("The transition-state XYZ is invalid."))?;
 
         self.set_geometry(rows, "Transition state".into(), None, None);
         self.params.irc_hessian = Some(hessian);
@@ -221,12 +368,43 @@ impl OrcaForm {
 
         self.elements = geometry_elements(&self.params.geometry);
         self.positions = geometry_positions(&self.params.geometry);
+        self.product_count = geometry_elements(&self.params.neb_product).len();
+        self.neb_error = self.params.neb_error(&self.elements);
         let text = self
             .params
             .make_input_abridged(self.title(), PREVIEW_MAX_ATOMS);
 
         self.preview.set(text);
         self.preview_source = Some(self.params.clone());
+    }
+}
+
+/// The rows of an XYZ file's first frame.
+fn read_xyz_rows(path: &Path) -> std::io::Result<String> {
+    let xyz = std::fs::read_to_string(path)?;
+    let count = xyz
+        .lines()
+        .next()
+        .and_then(|line| line.trim().parse::<usize>().ok())
+        .filter(|&count| count > 0);
+    let rows = count.map(|count| {
+        xyz.lines()
+            .skip(2)
+            .take(count)
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+
+    match (count, rows) {
+        (Some(count), Some(rows))
+            if geometry_positions(&rows).is_some_and(|rows| rows.len() == count) =>
+        {
+            Ok(rows)
+        }
+        _ => Err(std::io::Error::other(format!(
+            "{} isn't a valid XYZ file.",
+            path.display()
+        ))),
     }
 }
 
@@ -242,6 +420,10 @@ pub(in crate::ui::popup) struct FormEvent {
     pub make_text: bool,
     /// Replace the geometry with these molecules'.
     pub use_geometry: Option<GeometryFrom>,
+    /// Put these molecules' atoms in a product or file.
+    pub use_atoms: Option<(GeometrySlot, GeometryFrom)>,
+    /// Choose a file from disk for a product or file.
+    pub pick_from_disk: Option<GeometrySlot>,
 }
 
 /// The input mode selector, and the selected mode's inputs.
@@ -299,11 +481,7 @@ pub(in crate::ui::popup) fn form_ui(
                 .max_height(height)
                 .auto_shrink([true, false])
                 .show(ui, |ui| {
-                    if let Some(from) =
-                        parameters_ui(form, sources, two_columns, &mut event.pick_hessian, ui)
-                    {
-                        event.use_geometry = Some(from);
-                    }
+                    parameters_ui(form, sources, two_columns, &mut event, ui);
                 });
         }
         InputMode::Text => {
@@ -329,14 +507,19 @@ pub(in crate::ui::popup) fn form_ui(
                     .small(),
             );
 
-            // Up to the window's height, less the lines above and the drag bar.
-            let max_height = (height - 52.).max(100.);
+            form.sync_files();
+
+            // Up to the window's height, less the lines above, the drag bar, and the files.
+            let files_height = 26. + 24. * form.files.len() as f32;
+            let max_height = (height - 52. - files_height).max(100.);
             let editor = TextEdit::multiline(&mut form.text)
                 .code_editor()
                 .desired_rows(20)
                 .desired_width(f32::INFINITY);
             let id = ui.make_persistent_id("orca_text");
             resizable_text_edit(ui, id, editor, max_height, max_height);
+
+            input_files_ui(&mut form.files, sources, &mut event, ui);
         }
         InputMode::Upload => {
             ui.horizontal(|ui| {
@@ -351,8 +534,8 @@ pub(in crate::ui::popup) fn form_ui(
             }
             ui.label(
                 RichText::new(
-                    "Runs in a new folder, as input.inp. Give files the input refers to, e.g. \
-                    with xyzfile, as absolute paths.",
+                    "Runs in a new folder, as input.inp. Files it refers to by name, e.g. with \
+                    xyzfile, are copied there from its folder.",
                 )
                 .small(),
             );
@@ -360,6 +543,77 @@ pub(in crate::ui::popup) fn form_ui(
     }
 
     event
+}
+
+/// The files an entered input refers to by name, each from molecules or from disk.
+fn input_files_ui(
+    files: &mut Vec<InputFile>,
+    sources: &GeometrySources,
+    event: &mut FormEvent,
+    ui: &mut Ui,
+) {
+    let help = "Put in the run folder under these names before ORCA starts: written from \
+        molecules' current atoms, or copied from disk.";
+
+    if files.is_empty() {
+        ui.label(
+            RichText::new(
+                "Files the input refers to by name, e.g. * xyzfile 0 1 reactant.xyz, are listed \
+                here, to take from a molecule or from disk.",
+            )
+            .small(),
+        );
+        return;
+    }
+
+    ui.label("Files the input refers to").on_hover_text(help);
+
+    let mut remove = None;
+    Grid::new("orca_input_files").show(ui, |ui| {
+        for (i, file) in files.iter().enumerate() {
+            ui.monospace(&file.name);
+
+            match &file.source {
+                None => {
+                    ui.colored_label(COLOR_AMBER, "Not set");
+                }
+                Some(FileSource::Path(path)) => {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    ui.label(name).on_hover_text(path.display().to_string());
+                }
+                Some(FileSource::Written { label, .. }) => {
+                    ui.label(label);
+                }
+            }
+
+            ui.horizontal(|ui| {
+                let slot = GeometrySlot::File(file.name.clone());
+                let xyz = Path::new(&file.name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("xyz"));
+
+                if xyz && let Some(from) = geometry_buttons(sources, ui) {
+                    event.use_atoms = Some((slot.clone(), from));
+                }
+                if ui.button("Choose file…").clicked() {
+                    event.pick_from_disk = Some(slot);
+                }
+                if !file.referenced
+                    && ui
+                        .small_button("✕")
+                        .on_hover_text("The input no longer refers to this file. Remove it.")
+                        .clicked()
+                {
+                    remove = Some(i);
+                }
+            });
+            ui.end_row();
+        }
+    });
+
+    if let Some(i) = remove {
+        files.remove(i);
+    }
 }
 
 /// A collapsible form section, open at first, with a link to its documentation.
@@ -433,10 +687,11 @@ macro_rules! keyword_combo {
 pub(super) use keyword_combo;
 
 use crate::quantum_chem::orca::{
-    AuxBasis, BASIS_CATEGORIES, ChargeScheme, DftGrid, Dispersion, FreqKind, IrcDirection,
-    MAX_SCAN_COORDS, METHODS, MdThermostat, MolTarget, OPT_THRESHOLDS, OrcaParams, OrcaTask,
-    Reference, RiApprox, SOLVENTS, ScanCoord, ScanKind, ScfAid, ScfConv, Solvation, electron_count,
-    geometry_elements, geometry_positions, round_to,
+    AuxBasis, BASIS_CATEGORIES, ChargeScheme, DftGrid, Dispersion, FreqKind, IrcDirection, JobFile,
+    JobFileSource, MAX_SCAN_COORDS, METHODS, MdThermostat, MolTarget, NEB_PRODUCT, NebKind,
+    OPT_THRESHOLDS, OrcaParams, OrcaTask, Reference, RiApprox, SOLVENTS, ScanCoord, ScanKind,
+    ScfAid, ScfConv, Solvation, electron_count, geometry_elements, geometry_positions,
+    referenced_files, round_to, xyz_file, xyz_rows,
 };
 
 const DOCS: &str = "https://www.faccts.de/docs/orca/6.1/manual/contents";
@@ -485,15 +740,23 @@ impl Atoms<'_> {
     }
 }
 
+/// The NEB product, as of the preview.
+struct ProductInfo {
+    /// The molecules it came from, while its rows are unedited.
+    name: Option<String>,
+    atom_count: usize,
+    error: Option<&'static str>,
+}
+
 /// Every section, in two columns where there's room: what's computed on the left, and how on the
-/// right. Returns which molecules to take the geometry from, if a button for it was clicked.
+/// right.
 fn parameters_ui(
     form: &mut OrcaForm,
     sources: &GeometrySources,
     two_columns: bool,
-    pick_hessian: &mut bool,
+    event: &mut FormEvent,
     ui: &mut Ui,
-) -> Option<GeometryFrom> {
+) {
     let geometry = GeometryInfo::new(&form.elements, form.source(), &form.params.geometry);
     let electrons = form
         .elements
@@ -501,29 +764,30 @@ fn parameters_ui(
         .copied()
         .collect::<Option<Vec<_>>>()
         .and_then(electron_count);
+    let product = ProductInfo {
+        name: form.product_name().map(str::to_owned),
+        atom_count: form.product_count,
+        error: form.neb_error,
+    };
     let atoms = Atoms {
         elements: &form.elements,
         positions: form.positions.as_deref(),
     };
     let params = &mut form.params;
 
-    let use_geometry = if two_columns {
+    if two_columns {
         // `vertical`, as columns are justified, which would widen links and checkboxes' click
         // areas to the column.
         ui.columns_const(|[left, right]| {
-            let clicked = left
-                .vertical(|ui| {
-                    system_sections_ui(params, sources, &geometry, &atoms, pick_hessian, ui)
-                })
-                .inner;
+            left.vertical(|ui| {
+                system_sections_ui(params, sources, &geometry, &atoms, &product, event, ui)
+            });
             right.vertical(|ui| setup_sections_ui(params, ui));
-            clicked
-        })
+        });
     } else {
-        let clicked = system_sections_ui(params, sources, &geometry, &atoms, pick_hessian, ui);
+        system_sections_ui(params, sources, &geometry, &atoms, &product, event, ui);
         setup_sections_ui(params, ui);
-        clicked
-    };
+    }
 
     for warning in params.warnings(atoms.elements.len(), electrons) {
         ui.colored_label(COLOR_AMBER, warning);
@@ -531,24 +795,20 @@ fn parameters_ui(
     if let Some(error) = params.plot_error() {
         ui.colored_label(COLOR_AMBER, error);
     }
-
-    use_geometry
 }
 
-/// The molecule, the calculation, and the solvent. Returns which molecules to take the geometry
-/// from, if a button for it was clicked.
+/// The molecule, the calculation, and the solvent.
 fn system_sections_ui(
     params: &mut OrcaParams,
     sources: &GeometrySources,
     geometry: &GeometryInfo,
     atoms: &Atoms,
-    pick_hessian: &mut bool,
+    product: &ProductInfo,
+    event: &mut FormEvent,
     ui: &mut Ui,
-) -> Option<GeometryFrom> {
-    let mut use_geometry = None;
-
+) {
     molecule_heading("orca", geometry, ui, |ui| {
-        use_geometry = molecule_ui(
+        let use_geometry = molecule_ui(
             &mut params.geometry,
             &mut params.charge,
             &mut params.multiplicity,
@@ -558,6 +818,9 @@ fn system_sections_ui(
             Some("Large for QM; consider xTB, a composite method, or a smaller model."),
             ui,
         );
+        if use_geometry.is_some() {
+            event.use_geometry = use_geometry;
+        }
     });
 
     heading(
@@ -574,7 +837,7 @@ fn system_sections_ui(
                 OrcaTask,
                 params.task.help()
             );
-            task_options_ui(params, atoms, pick_hessian, ui);
+            task_options_ui(params, atoms, product, sources, event, ui);
 
             ui.horizontal(|ui| {
                 ui.label("Method").on_hover_text(
@@ -683,8 +946,6 @@ fn system_sections_ui(
             }
         },
     );
-
-    use_geometry
 }
 
 /// A form's molecule: the geometry, buttons to replace it with loaded molecules', and the charge
@@ -970,54 +1231,76 @@ fn setup_sections_ui(params: &mut OrcaParams, ui: &mut Ui) {
     );
 }
 
+/// The geometry convergence and step limit. `help`: the convergence dropdown's.
+fn opt_convergence_ui(params: &mut OrcaParams, help: &str, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        ui.label("Convergence");
+        ComboBox::from_id_salt("orca_opt_thresh")
+            .selected_text(params.opt_thresh.to_string())
+            .show_ui(ui, |ui| {
+                for thresh in OPT_THRESHOLDS {
+                    ui.selectable_value(&mut params.opt_thresh, thresh, thresh.to_string());
+                }
+            })
+            .response
+            .on_hover_text(help);
+        ui.add_space(8.);
+        ui.label("Max steps")
+            .on_hover_text("Maximum optimization cycles. 0 for ORCA's default.");
+        ui.add(
+            DragValue::new(&mut params.opt_max_iter)
+                .range(0..=10_000)
+                .custom_formatter(zero_is_default),
+        );
+    });
+}
+
+/// How frequencies are computed.
+fn freq_ui(params: &mut OrcaParams, ui: &mut Ui) {
+    if params.numeric_frequencies_required() {
+        ui.label("Frequencies: numeric (xTB)");
+    } else {
+        keyword_combo!(
+            ui,
+            "Frequencies",
+            "orca_freq",
+            &mut params.freq,
+            FreqKind,
+            "How the Hessian is computed."
+        );
+    }
+}
+
 /// Options that only apply to some tasks.
-fn task_options_ui(params: &mut OrcaParams, atoms: &Atoms, pick_hessian: &mut bool, ui: &mut Ui) {
-    let optimizes = params.task.optimizes();
+fn task_options_ui(
+    params: &mut OrcaParams,
+    atoms: &Atoms,
+    product: &ProductInfo,
+    sources: &GeometrySources,
+    event: &mut FormEvent,
+    ui: &mut Ui,
+) {
     let freq = matches!(
         params.task,
         OrcaTask::OptFreq | OrcaTask::TransitionState | OrcaTask::Frequencies
     );
 
     ui.indent("orca_task_options", |ui| {
-        if optimizes {
-            ui.horizontal(|ui| {
-                ui.label("Convergence");
-                ComboBox::from_id_salt("orca_opt_thresh")
-                    .selected_text(params.opt_thresh.to_string())
-                    .show_ui(ui, |ui| {
-                        for thresh in OPT_THRESHOLDS {
-                            ui.selectable_value(&mut params.opt_thresh, thresh, thresh.to_string());
-                        }
-                    })
-                    .response
-                    .on_hover_text("Optimization convergence criteria. Tight for frequencies.");
-                ui.add_space(8.);
-                ui.label("Max steps")
-                    .on_hover_text("Maximum optimization cycles. 0 for ORCA's default.");
-                ui.add(
-                    DragValue::new(&mut params.opt_max_iter)
-                        .range(0..=10_000)
-                        .custom_formatter(zero_is_default),
-                );
-            });
-        }
-
-        if freq && params.numeric_frequencies_required() {
-            ui.label("Frequencies: numeric (xTB)");
-        } else if freq {
-            keyword_combo!(
+        if params.task.optimizes() {
+            opt_convergence_ui(
+                params,
+                "Optimization convergence criteria. Tight for frequencies.",
                 ui,
-                "Frequencies",
-                "orca_freq",
-                &mut params.freq,
-                FreqKind,
-                "How the Hessian is computed."
             );
+        }
+        if freq {
+            freq_ui(params, ui);
         }
 
         match params.task {
             OrcaTask::Scan => scan_ui(params, atoms, ui),
-            OrcaTask::Irc => irc_ui(params, atoms, pick_hessian, ui),
+            OrcaTask::Irc => irc_ui(params, atoms, &mut event.pick_hessian, ui),
+            OrcaTask::Neb => neb_ui(params, product, sources, event, ui),
             OrcaTask::Charges => {
                 keyword_combo!(
                     ui,
@@ -1061,6 +1344,82 @@ fn task_options_ui(params: &mut OrcaParams, atoms: &Atoms, pick_hessian: &mut bo
             _ => {}
         }
     });
+}
+
+/// The NEB variant and its settings, and the product geometry.
+fn neb_ui(
+    params: &mut OrcaParams,
+    product: &ProductInfo,
+    sources: &GeometrySources,
+    event: &mut FormEvent,
+    ui: &mut Ui,
+) {
+    keyword_combo!(
+        ui,
+        "Variant",
+        "orca_neb_kind",
+        &mut params.neb_kind,
+        NebKind,
+        params.neb_kind.help()
+    );
+    ui.horizontal(|ui| {
+        ui.label("Images")
+            .on_hover_text("Movable images between the reactant and product.");
+        ui.add(DragValue::new(&mut params.neb_images).range(1..=100));
+        ui.add_space(8.);
+        ui.checkbox(&mut params.neb_preopt, "Pre-optimize ends")
+            .on_hover_text("Optimize the reactant and product before the NEB. PreOpt.");
+    });
+    opt_convergence_ui(
+        params,
+        "%geom convergence, for pre-optimizing the ends and the TS optimization.",
+        ui,
+    );
+    if params.neb_kind.finds_ts() {
+        ui.checkbox(&mut params.neb_freq, "Frequencies at the TS")
+            .on_hover_text("Confirm a single imaginary mode, and get thermochemistry.");
+        if params.neb_freq {
+            freq_ui(params, ui);
+        }
+    }
+
+    ui.add_space(ROW_SPACING);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Product geometry").on_hover_text(format!(
+            "The molecule above is the reactant. The product needs the same atoms, in the same \
+            order. Written to {NEB_PRODUCT}."
+        ));
+        if let Some(from) = geometry_buttons(sources, ui) {
+            event.use_atoms = Some((GeometrySlot::Product, from));
+        }
+        if ui.button("Choose XYZ…").clicked() {
+            event.pick_from_disk = Some(GeometrySlot::Product);
+        }
+    });
+
+    ScrollArea::vertical()
+        .id_salt("orca_neb_product_scroll")
+        .max_height(150.)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.add(
+                TextEdit::multiline(&mut params.neb_product)
+                    .code_editor()
+                    .hint_text("Element, then x, y, z in Å, one atom per row")
+                    .desired_rows(5)
+                    .desired_width(f32::INFINITY),
+            );
+        });
+
+    let count = product.atom_count;
+    let summary = match &product.name {
+        Some(name) => format!("{count} atoms, from {name}"),
+        None => format!("{count} atoms"),
+    };
+    ui.label(RichText::new(summary).small());
+    if let Some(error) = product.error {
+        ui.colored_label(COLOR_AMBER, error);
+    }
 }
 
 fn irc_ui(params: &mut OrcaParams, atoms: &Atoms, pick_hessian: &mut bool, ui: &mut Ui) {
@@ -1257,15 +1616,36 @@ pub(in crate::ui::popup) fn filter_input_files(config: &mut FileDialogConfig) {
 }
 
 pub(in crate::ui::popup) fn filter_hessian_files(config: &mut FileDialogConfig) {
+    filter_extension(config, "hess");
+}
+
+/// Files for a product or file `slot`: XYZ, or files with the extension of the name the input
+/// refers to.
+pub(in crate::ui::popup) fn filter_slot_files(config: &mut FileDialogConfig, slot: &GeometrySlot) {
+    let extension = match slot {
+        GeometrySlot::Product => Some("xyz"),
+        GeometrySlot::File(name) => Path::new(name).extension().and_then(|ext| ext.to_str()),
+    };
+
+    match extension {
+        Some(extension) => filter_extension(config, extension),
+        None => config.default_file_filter = None,
+    }
+}
+
+fn filter_extension(config: &mut FileDialogConfig, extension: &str) {
+    let label = format!(".{} files", extension.to_ascii_lowercase());
+    let wanted = extension.to_owned();
+
     *config = std::mem::take(config).add_file_filter(
-        "ORCA Hessian",
-        Filter::new(|path: &Path| {
+        &label,
+        Filter::new(move |path: &Path| {
             path.extension()
                 .and_then(|extension| extension.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("hess"))
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(&wanted))
         }),
     );
-    config.default_file_filter = Some("ORCA Hessian".into());
+    config.default_file_filter = Some(label);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1290,6 +1670,14 @@ pub(in crate::ui::popup) fn output_name(path: &Path) -> Option<&'static str> {
         "input_IRC_B_trj.xyz" => "Backward IRC trajectory (XYZ)",
         "input_IRC_F.xyz" => "Forward IRC endpoint (XYZ)",
         "input_IRC_B.xyz" => "Backward IRC endpoint (XYZ)",
+        "input_MEP_trj.xyz" => "Minimum energy path (XYZ)",
+        "input_MEP_ALL_trj.xyz" => "NEB path, every iteration (XYZ)",
+        "input_initial_path_trj.xyz" => "Initial NEB path (XYZ)",
+        "input_NEB-CI_converged.xyz" => "Climbing image (XYZ)",
+        "input_NEB-HEI_converged.xyz" => "Highest-energy image (XYZ)",
+        "input_MEP.allxyz" => "NEB restart path",
+        "input.interp" => "NEB energy profiles",
+        "product.xyz" => "NEB product (XYZ)",
         "input.allxyz" => "Scan geometries (XYZ)",
         "input.relaxscanact.dat" => "Scan energies",
         "input.relaxscanscf.dat" => "Scan SCF energies",
@@ -1306,11 +1694,13 @@ pub(in crate::ui::popup) fn output_name(path: &Path) -> Option<&'static str> {
 
 /// The file selected first: the final geometry, else the output.
 pub(in crate::ui::popup) fn primary_file(details: &Value, files: &[PathBuf]) -> Option<PathBuf> {
-    if let Some(path) = files.iter().find(|path| {
-        path.file_name()
-            .is_some_and(|name| name == "input_IRC_Full_trj.xyz")
-    }) {
-        return Some(path.clone());
+    for trajectory in ["input_IRC_Full_trj.xyz", "input_MEP_trj.xyz"] {
+        if let Some(path) = files
+            .iter()
+            .find(|path| path.file_name().is_some_and(|name| name == trajectory))
+        {
+            return Some(path.clone());
+        }
     }
 
     details["final_geometry"]
@@ -1539,6 +1929,9 @@ pub(in crate::ui::popup) fn summary_ui(
     if let Some(rows) = details["scan"].as_array() {
         scan_results_ui(rows, &summary["scan"], lists, ui);
     }
+    if let Some(images) = details["neb_path"].as_array() {
+        neb_path_ui(images, lists, ui);
+    }
 
     if let Some(modes) = details["vibrational_modes"].as_array() {
         let imaginary = modes
@@ -1587,6 +1980,69 @@ pub(in crate::ui::popup) fn summary_ui(
     ui.separator();
 
     apply
+}
+
+/// A NEB path's images, from ORCA's path summary.
+fn neb_path_ui(images: &[Value], lists: &mut PageLists, ui: &mut Ui) {
+    let relative = |image: &Value| image["relative_kcal_mol"].as_f64();
+    let Some(barrier) = images.iter().filter_map(relative).reduce(f64::max) else {
+        return;
+    };
+    let distances = images
+        .iter()
+        .any(|image| image["distance_angstrom"].is_number());
+
+    let title = format!(
+        "Reaction path · {} images, {barrier:.2} kcal/mol barrier",
+        images.len()
+    );
+    CollapsingHeader::new(title)
+        .id_salt("orca_neb_path")
+        .default_open(true)
+        .show(ui, |ui| {
+            lists.show(ui, "orca_neb_path", 150.0, |ui| {
+                Grid::new("orca_neb_path_grid")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.strong("Image");
+                        if distances {
+                            ui.strong("Distance (Å)")
+                                .on_hover_text("Along the path, from the reactant.");
+                        }
+                        ui.strong("Energy (E_h)");
+                        ui.strong("Relative (kcal/mol)");
+                        ui.strong("");
+                        ui.end_row();
+
+                        for image in images {
+                            ui.label(image["image"].as_str().unwrap_or("—"));
+                            if distances {
+                                ui.label(
+                                    image["distance_angstrom"]
+                                        .as_f64()
+                                        .map_or_else(|| "—".to_owned(), |d| format!("{d:.3}")),
+                                );
+                            }
+                            ui.label(
+                                image["energy_hartree"]
+                                    .as_f64()
+                                    .map_or_else(|| "—".to_owned(), |e| format!("{e:.8}")),
+                            );
+
+                            let value = relative(image).unwrap_or_default();
+                            let text = RichText::new(format!("{value:.2}"));
+                            ui.label(if value == barrier {
+                                text.color(COLOR_AMBER)
+                            } else {
+                                text
+                            })
+                            .on_hover_text("Relative to the reactant. Amber: the highest.");
+                            ui.label(image["marker"].as_str().unwrap_or_default());
+                            ui.end_row();
+                        }
+                    });
+            });
+        });
 }
 
 /// A relaxed scan's points. `rows`: each coordinate's value, then the energy. `names`: the
