@@ -14,7 +14,7 @@ use crate::{
         CHARGE_MAP_MAX, CHARGE_MAP_MIN, COLOR_SELECTED, DIMMED_AMT, MESH_BOND_CAP, MolTypeExt,
     },
     inspection::Palette,
-    render::{BACKGROUND_COLOR, Color, MESH_BOND},
+    render::{BACKGROUND_COLOR, Color, MESH_BOND, MESH_PARTIAL_BOND, MESH_PARTIAL_BOND_CAP},
     selection::{Selection, ViewSelLevel},
     state::ResColoring,
     util::res_color,
@@ -279,32 +279,23 @@ fn add_bond(
     let center_1 = (posits.1 + center) / 2.;
 
     let entity_type = mol_type.entity_type() as u32;
+    let (mesh, cap_mesh) = if opacity < 1. {
+        (MESH_PARTIAL_BOND, MESH_PARTIAL_BOND_CAP)
+    } else {
+        (MESH_BOND, MESH_BOND_CAP)
+    };
 
-    let mut entity_0 = Entity::new(
-        MESH_BOND,
-        center_0,
-        orientation,
-        1.,
-        colors.0,
-        BODY_SHINYNESS,
-    );
+    let mut entity_0 = Entity::new(mesh, center_0, orientation, 1., colors.0, BODY_SHINYNESS);
     entity_0.class = entity_type;
 
-    let mut entity_1 = Entity::new(
-        MESH_BOND,
-        center_1,
-        orientation,
-        1.,
-        colors.1,
-        BODY_SHINYNESS,
-    );
+    let mut entity_1 = Entity::new(mesh, center_1, orientation, 1., colors.1, BODY_SHINYNESS);
     entity_1.class = entity_type;
 
     if caps {
         // These spheres are to put a rounded cap on each bond.
         // todo: You only need a dome; performance implications.
         let mut cap_0 = Entity::new(
-            MESH_BOND_CAP,
+            cap_mesh,
             posits.0,
             Quaternion::new_identity(),
             BOND_RADIUS_BASE * radius_scaler,
@@ -312,7 +303,7 @@ fn add_bond(
             BODY_SHINYNESS,
         );
         let mut cap_1 = Entity::new(
-            MESH_BOND_CAP,
+            cap_mesh,
             posits.1,
             Quaternion::new_identity(),
             BOND_RADIUS_BASE * radius_scaler,

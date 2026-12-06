@@ -31,6 +31,7 @@ use mol_defs::{
     molecules::{
         Atom, Bond, MolGenericRef, MolIdent, MolType, MoleculeGeneric, NAME_KEY, NAME_KEY_MMCIF,
         NOTES_KEY_MMCIF, NOTES_KEY_SDF, PHARMACOPHORE_POCKET_ATOMS_KEY, POCKET_METADATA_KEY,
+        bond_orders_from_metadata,
         common::{MoleculeCommon, bonds_avail},
         lipid::MoleculeLipid,
         nucleic_acid::{MoleculeNucleicAcid, NucleicAcidType},
@@ -360,19 +361,16 @@ fn created_mol_from_mol2(
         atom.type_in_res_general = atom.type_in_res.take().map(|t| t.to_string());
     }
 
-    let bonds = mol2
+    let mut bonds: Vec<_> = mol2
         .bonds
         .iter()
         .map(|b| Bond::from_generic(b, &atoms))
         .collect::<Result<_, _>>()?;
 
-    let mut common = MoleculeCommon::new(
-        mol2.ident,
-        atoms,
-        bonds,
-        mol2.metadata,
-        Some(path.to_owned()),
-    );
+    let mut metadata = mol2.metadata;
+    bond_orders_from_metadata(&mut bonds, &mut metadata);
+
+    let mut common = MoleculeCommon::new(mol2.ident, atoms, bonds, metadata, Some(path.to_owned()));
     common.take_name(NAME_KEY);
     common.notes = mol2.comment.unwrap_or_default();
 
