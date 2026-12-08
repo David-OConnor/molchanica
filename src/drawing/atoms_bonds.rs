@@ -370,31 +370,49 @@ fn bond_radius_scaler(mol_type: MolType, mol_active: bool, to_hydrogen: bool) ->
     result
 }
 
-fn multiple_bond_dimensions(count: usize) -> (f32, f32) {
+fn stick_dimensions(count: usize, single_radius_scaler: f32) -> (f32, f32) {
     match count {
+        1 => (0., single_radius_scaler),
         2 => (2. * DBL_BOND_OFFSET, DBL_BOND_RADIUS_RATIO),
         _ => (TRIPLE_BOND_OFFSET, TRIPLE_BOND_RADIUS_RATIO),
     }
 }
 
+fn stick_layouts(count: usize, upper_opacity: f32) -> impl Iterator<Item = (usize, f32)> {
+    [
+        (count.saturating_sub(1), 1. - upper_opacity),
+        (count, upper_opacity),
+    ]
+    .into_iter()
+    .filter(|&(count, opacity)| count > 0 && opacity > 0.)
+}
+
 /// Radius enclosing the drawn sticks, excluding the aromatic inner stick.
 pub(crate) fn bond_extent_radius(bond: &Bond, mol_type: MolType, to_hydrogen: bool) -> Option<f32> {
-    match bond_mesh(bond) {
-        BondMesh::Sticks { count: 0, .. } => None,
-        BondMesh::Sticks { count: 1, .. } | BondMesh::Aromatic => {
-            Some(BOND_RADIUS_BASE * bond_radius_scaler(mol_type, false, to_hydrogen))
-        }
-        BondMesh::Sticks { count, .. } => {
-            let (spacing, radius_scaler) = multiple_bond_dimensions(count);
+    let single_radius_scaler = bond_radius_scaler(mol_type, false, to_hydrogen);
 
-            Some(BOND_RADIUS_BASE * radius_scaler + spacing * (count - 1) as f32 / 2.)
-        }
+    match bond_mesh(bond) {
+        BondMesh::Aromatic => Some(BOND_RADIUS_BASE * single_radius_scaler),
+        BondMesh::Sticks {
+            count,
+            upper_opacity,
+        } => stick_layouts(count, upper_opacity)
+            .map(|(count, _)| {
+                let (spacing, radius_scaler) = stick_dimensions(count, single_radius_scaler);
+
+                BOND_RADIUS_BASE * radius_scaler + spacing * (count - 1) as f32 / 2.
+            })
+            .reduce(f32::max),
     }
 }
 
 pub(crate) enum BondMesh {
     Aromatic,
-    Sticks { count: usize, last_opacity: f32 },
+    /// The largest layout's stick count and opacity.
+    Sticks {
+        count: usize,
+        upper_opacity: f32,
+    },
 }
 
 pub(crate) fn is_aromatic_ring_edge(bond: &Bond) -> bool {
@@ -419,7 +437,7 @@ pub(crate) fn bond_mesh(bond: &Bond) -> BondMesh {
 
             return BondMesh::Sticks {
                 count: count as usize,
-                last_opacity: order - (count - 1.).max(0.),
+                upper_opacity: order - (count - 1.).max(0.),
             };
         }
         _ => 1,
@@ -427,7 +445,7 @@ pub(crate) fn bond_mesh(bond: &Bond) -> BondMesh {
 
     BondMesh::Sticks {
         count,
-        last_opacity: 1.,
+        upper_opacity: 1.,
     }
 }
 
@@ -524,54 +542,45 @@ pub fn bond_entities(
                 1.,
             ));
         }
-        BondMesh::Sticks { count: 0, .. } => (),
-        BondMesh::Sticks {
-            count: 1,
-            last_opacity,
-        } => {
-            result.extend(add_bond(
-                (posit_0, posit_1),
-                (color_0, color_1),
-                center,
-                orientation,
-                dist_half,
-                caps,
-                radius_scaler,
-                mol_type,
-                last_opacity,
-            ));
-        }
         BondMesh::Sticks {
             count,
-            last_opacity,
+            upper_opacity,
         } => {
-            let (spacing, radius_scaler) = multiple_bond_dimensions(count);
-            let step = bond_offset_direction(diff_unit, center, neighbor.0) * spacing;
-            let has_center = count % 2 == 1;
-            let first_pair = if has_center { 1. } else { 0.5 };
-            let offsets = has_center
-                .then_some(0.)
-                .into_iter()
-                .chain((0..count / 2).flat_map(|i| {
-                    let offset = first_pair + i as f32;
-                    [offset, -offset]
-                }));
+            let offset_dir = if count > 1 {
+                bond_offset_direction(diff_unit, center, neighbor.0)
+            } else {
+                Vec3::new_zero()
+            };
 
-            for (i, offset) in offsets.enumerate() {
-                let offset = step * offset;
-                let opacity = if i + 1 == count { last_opacity } else { 1. };
+            for (count, opacity) in stick_layouts(count, upper_opacity) {
+                let (spacing, radius_scaler) = stick_dimensions(count, radius_scaler);
+                let step = offset_dir * spacing;
+                let has_center = count % 2 == 1;
+                let first_pair = if has_center { 1. } else { 0.5 };
+                let offsets = has_center
+                    .then_some(0.)
+                    .into_iter()
+                    .chain((0..count / 2).flat_map(|i| {
+                        let offset = first_pair + i as f32;
 
-                result.extend(add_bond(
-                    (posit_0 + offset, posit_1 + offset),
-                    (color_0, color_1),
-                    center + offset,
-                    orientation,
-                    dist_half,
-                    caps,
-                    radius_scaler,
-                    mol_type,
-                    opacity,
-                ));
+                        [offset, -offset]
+                    }));
+
+                for offset in offsets {
+                    let offset = step * offset;
+
+                    result.extend(add_bond(
+                        (posit_0 + offset, posit_1 + offset),
+                        (color_0, color_1),
+                        center + offset,
+                        orientation,
+                        dist_half,
+                        caps,
+                        radius_scaler,
+                        mol_type,
+                        opacity,
+                    ));
+                }
             }
         }
     }

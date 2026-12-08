@@ -2,7 +2,7 @@
 
 use egui::{
     AsIdSalt, Color32, CornerRadius, CursorIcon, Frame, Id, Label, Margin, Rect, Response,
-    RichText, ScrollArea, Sense, Slider, Stroke, TextEdit, Ui, UiBuilder, vec2,
+    RichText, ScrollArea, Sense, Slider, Stroke, TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 const COLOR_SECTION_BOX: Color32 = Color32::from_rgb(100, 100, 140);
 /// Unselected options of a selector; a slight orange hue distinguishes them from plain labels.
@@ -260,6 +260,79 @@ pub fn resizable_text_edit(
     }
 
     output.inner
+}
+
+/// A text box in its own scroll area, with a grip at its bottom right to drag its height by. Until
+/// dragged, it fits its text, up to `fit_height`; double-clicking the grip returns it to that.
+/// `set_height` sets the height as if dragged. It's kept under `id`, for the session.
+pub fn corner_resizable_text_edit(
+    ui: &mut Ui,
+    id: Id,
+    editor: TextEdit,
+    fit_height: f32,
+    set_height: Option<f32>,
+) -> Response {
+    if let Some(height) = set_height {
+        ui.data_mut(|data| data.insert_temp(id, height));
+    }
+
+    let min_height = ui.spacing().interact_size.y;
+    let dragged: Option<f32> = ui.data(|data| data.get_temp(id));
+    let height = dragged.map_or(fit_height, |h| h.max(min_height));
+    let grip_size = ui.visuals().resize_corner_size;
+
+    // The grip goes right of the scroll area, clear of its scroll bar.
+    let width = (ui.available_width() - grip_size).max(0.);
+    let scroll = ui.allocate_ui(vec2(width, height), |ui| {
+        ScrollArea::vertical()
+            .id_salt(id.with("scroll"))
+            .max_height(height)
+            .auto_shrink([false, dragged.is_none()])
+            .show(ui, |ui| {
+                if dragged.is_some() {
+                    // Fill the area, rather than end in blank space below short text.
+                    ui.add(editor.min_size(vec2(0., height)))
+                } else {
+                    ui.add(editor)
+                }
+            })
+            .inner
+    });
+    let area = scroll.response.rect;
+
+    let grip_rect = Rect::from_min_max(
+        pos2(area.right(), area.bottom() - grip_size),
+        pos2(area.right() + grip_size, area.bottom()),
+    );
+    let grip = ui
+        .interact(grip_rect, id.with("grip"), Sense::click_and_drag())
+        .on_hover_and_drag_cursor(CursorIcon::ResizeVertical)
+        .on_hover_text("Drag to resize. Double-click to fit the text again.");
+
+    if grip.dragged()
+        && let Some(pointer) = grip.interact_pointer_pos()
+    {
+        // Keep the grip's middle under the pointer.
+        let height = (pointer.y + grip_size / 2. - area.top()).max(min_height);
+        ui.data_mut(|data| data.insert_temp(id, height));
+    }
+    if grip.double_clicked() {
+        ui.data_mut(|data| data.remove::<f32>(id));
+    }
+
+    // Diagonal lines, as on egui's resizable windows.
+    let stroke = Stroke::new(1., ui.style().interact(&grip).fg_stroke.color);
+    let corner = grip_rect.right_bottom();
+    let mut w = 2.;
+    while w <= grip_size {
+        ui.painter().line_segment(
+            [pos2(corner.x - w, corner.y), pos2(corner.x, corner.y - w)],
+            stroke,
+        );
+        w += 4.;
+    }
+
+    scroll.inner
 }
 
 /// A full-width bar, with a grip at its middle, to drag the height of what's above it by.

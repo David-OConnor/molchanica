@@ -18,10 +18,13 @@ use super::{
     input_preview_ui, override_box, zero_is_default,
 };
 use crate::{
-    quantum_chem::KCAL_PER_HARTREE,
+    quantum_chem::{
+        KCAL_PER_HARTREE,
+        atom_order::{AtomOrder, match_atoms},
+    },
     ui::{
         COLOR_ACTION, COLOR_AMBER, ROW_SPACING,
-        misc::{resizable_text_edit, selector_box, selector_option},
+        misc::{corner_resizable_text_edit, resizable_text_edit, selector_box, selector_option},
         popup::flex_lists::PageLists,
     },
 };
@@ -160,6 +163,10 @@ pub(in crate::ui::popup) struct OrcaForm {
     /// The NEB product's atom count, and why it can't be used, as of the preview.
     product_count: usize,
     neb_error: Option<&'static str>,
+    /// How the NEB product's rows match the geometry's.
+    product_order: Option<AtomOrder>,
+    /// The geometry and product [`Self::product_order`] is for.
+    order_source: Option<(String, String)>,
 }
 
 impl OrcaForm {
@@ -370,12 +377,33 @@ impl OrcaForm {
         self.positions = geometry_positions(&self.params.geometry);
         self.product_count = geometry_elements(&self.params.neb_product).len();
         self.neb_error = self.params.neb_error(&self.elements);
+        self.match_product();
         let text = self
             .params
             .make_input_abridged(self.title(), PREVIEW_MAX_ATOMS);
 
         self.preview.set(text);
         self.preview_source = Some(self.params.clone());
+    }
+
+    /// Match the NEB product's rows to the geometry's, if either changed.
+    fn match_product(&mut self) {
+        if self.params.task != OrcaTask::Neb {
+            return;
+        }
+
+        let source = (
+            self.params.geometry.clone(),
+            self.params.neb_product.clone(),
+        );
+        if self.order_source.as_ref() == Some(&source) {
+            return;
+        }
+
+        self.product_order = geometry_atoms(&source.0)
+            .zip(geometry_atoms(&source.1))
+            .and_then(|(reactant, product)| match_atoms(&reactant, &product));
+        self.order_source = Some(source);
     }
 }
 
@@ -690,8 +718,8 @@ use crate::quantum_chem::orca::{
     AuxBasis, BASIS_CATEGORIES, ChargeScheme, DftGrid, Dispersion, FreqKind, IrcDirection, JobFile,
     JobFileSource, MAX_SCAN_COORDS, METHODS, MdThermostat, MolTarget, NEB_PRODUCT, NebKind,
     OPT_THRESHOLDS, OrcaParams, OrcaTask, Reference, RiApprox, SOLVENTS, ScanCoord, ScanKind,
-    ScfAid, ScfConv, Solvation, electron_count, geometry_elements, geometry_positions,
-    referenced_files, round_to, xyz_file, xyz_rows,
+    ScfAid, ScfConv, Solvation, electron_count, geometry_atoms, geometry_elements,
+    geometry_positions, referenced_files, reorder_rows, round_to, xyz_file, xyz_rows,
 };
 
 const DOCS: &str = "https://www.faccts.de/docs/orca/6.1/manual/contents";
@@ -741,11 +769,12 @@ impl Atoms<'_> {
 }
 
 /// The NEB product, as of the preview.
-struct ProductInfo {
+struct ProductInfo<'a> {
     /// The molecules it came from, while its rows are unedited.
     name: Option<String>,
     atom_count: usize,
     error: Option<&'static str>,
+    order: Option<&'a AtomOrder>,
 }
 
 /// Every section, in two columns where there's room: what's computed on the left, and how on the
@@ -768,6 +797,7 @@ fn parameters_ui(
         name: form.product_name().map(str::to_owned),
         atom_count: form.product_count,
         error: form.neb_error,
+        order: form.product_order.as_ref(),
     };
     let atoms = Atoms {
         elements: &form.elements,
@@ -972,23 +1002,18 @@ pub(super) fn molecule_ui(
         })
         .inner;
 
-    ScrollArea::vertical()
-        .id_salt("qc_geometry_scroll")
-        .max_height(200.)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.add(
-                TextEdit::multiline(rows)
-                    .code_editor()
-                    .hint_text(
-                        "O    0.000000    0.000000    0.117300\n\
-                         H    0.000000    0.757200   -0.469200\n\
-                         H    0.000000   -0.757200   -0.469200",
-                    )
-                    .desired_rows(8)
-                    .desired_width(f32::INFINITY),
-            );
-        });
+    let editor = TextEdit::multiline(rows)
+        .code_editor()
+        .hint_text(
+            "O    0.000000    0.000000    0.117300\n\
+             H    0.000000    0.757200   -0.469200\n\
+             H    0.000000   -0.757200   -0.469200",
+        )
+        .desired_rows(8)
+        .desired_width(f32::INFINITY);
+    let id = ui.make_persistent_id("qc_geometry");
+    let shrink = use_geometry.map(|_| code_rows_height(2, ui));
+    corner_resizable_text_edit(ui, id, editor, 200., shrink);
 
     let summary = match source {
         Some((ident, _)) => format!("{atom_count} atoms, from {ident}"),
@@ -1029,6 +1054,14 @@ pub(super) fn molecule_ui(
     });
 
     use_geometry
+}
+
+/// The height of a code editor showing `rows` rows: e.g. a geometry, shrunk after loading one.
+fn code_rows_height(rows: usize, ui: &Ui) -> f32 {
+    let row_height = ui.text_style_height(&TextStyle::Monospace);
+
+    // A text edit's frame takes the button padding, whatever its stroke.
+    rows as f32 * row_height + 2. * ui.spacing().button_padding.y
 }
 
 /// Buttons to replace a geometry with the active molecule's atoms, or those of the molecules
@@ -1401,28 +1434,70 @@ fn neb_ui(
         }
     });
 
-    ScrollArea::vertical()
-        .id_salt("orca_neb_product_scroll")
-        .max_height(150.)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.add(
-                TextEdit::multiline(&mut params.neb_product)
-                    .code_editor()
-                    .hint_text("Element, then x, y, z in Å, one atom per row")
-                    .desired_rows(5)
-                    .desired_width(f32::INFINITY),
-            );
-        });
+    let editor = TextEdit::multiline(&mut params.neb_product)
+        .code_editor()
+        .hint_text("Element, then x, y, z in Å, one atom per row")
+        .desired_rows(5)
+        .desired_width(f32::INFINITY);
+    let id = ui.make_persistent_id("orca_neb_product");
+    let shrink = matches!(event.use_atoms, Some((GeometrySlot::Product, _)))
+        .then(|| code_rows_height(2, ui));
+    corner_resizable_text_edit(ui, id, editor, 150., shrink);
 
     let count = product.atom_count;
-    let summary = match &product.name {
+    let mut summary = match &product.name {
         Some(name) => format!("{count} atoms, from {name}"),
         None => format!("{count} atoms"),
     };
+    if let Some(changes) = product
+        .order
+        .filter(|order| !order.reorder)
+        .and_then(|order| order.listed_changes)
+    {
+        summary += &format!("; {changes} bonds form or break");
+    }
     ui.label(RichText::new(summary).small());
+
     if let Some(error) = product.error {
         ui.colored_label(COLOR_AMBER, error);
+    }
+    if let Some(order) = product.order.filter(|order| order.reorder) {
+        product_order_ui(params, order, ui);
+    }
+}
+
+/// A warning that the product's rows don't match the molecule's atoms, and a button to reorder
+/// them. Where the elements don't line up, the NEB error says so instead.
+fn product_order_ui(params: &mut OrcaParams, order: &AtomOrder, ui: &mut Ui) {
+    let found = if order.proven {
+        ""
+    } else {
+        " (best found; search cut short)"
+    };
+    let warning = match order.listed_changes {
+        Some(listed) if listed > order.changes => Some(format!(
+            "The product's atoms seem to be in a different order from the molecule's: as \
+            listed, {listed} bonds form or break; reordered, {}{found}.",
+            order.changes
+        )),
+        Some(_) => Some(
+            "Equivalent atoms in the product seem swapped, e.g. H's on one carbon; reordering \
+            shortens the path."
+                .to_owned(),
+        ),
+        None => None,
+    };
+    if let Some(warning) = warning {
+        ui.colored_label(COLOR_AMBER, warning);
+    }
+
+    let reorder = ui.button("Reorder product atoms").on_hover_text(format!(
+        "Put the product's rows in the molecule's atom order: fewest bonds formed or broken \
+        ({}{found}), then least movement. Or reorder the rows yourself.",
+        order.changes
+    ));
+    if reorder.clicked() {
+        params.neb_product = reorder_rows(&params.neb_product, &order.order);
     }
 }
 

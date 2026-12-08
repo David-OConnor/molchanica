@@ -2426,17 +2426,7 @@ impl ToolWindow {
 
             if let Some(control) = &self.control {
                 if let Some(note) = control.note() {
-                    ui.label(note);
-                }
-
-                if ui
-                    .add_enabled(!control.is_abort_requested(), Button::new("Abort run"))
-                    .clicked()
-                {
-                    control.cancel();
-                }
-                if control.is_abort_requested() {
-                    ui.label("Stopping…");
+                    ui.label(RichText::new(note).color(Color32::LIGHT_GREEN));
                 }
 
                 if let Some(folder) = control.directory()
@@ -2446,6 +2436,18 @@ impl ToolWindow {
                         .clicked()
                 {
                     open_error = open_dir(&folder).err();
+                }
+                ui.add_space(COL_SPACING);
+
+                let abort = Button::new(RichText::new("Abort run").color(Color32::LIGHT_RED));
+                if ui
+                    .add_enabled(!control.is_abort_requested(), abort)
+                    .clicked()
+                {
+                    control.cancel();
+                }
+                if control.is_abort_requested() {
+                    ui.label("Stopping…");
                 }
             }
         });

@@ -24,7 +24,11 @@ use na_seq::Element;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use super::ScanPeak;
+use super::{
+    ScanPeak,
+    atom_order::same_atoms,
+    progress::{self, ProgressWatcher},
+};
 use crate::external_tools::{
     RunControl, Tool, find_executable, paths::find_on_path, process::run_tool_with_io,
     process_executables_dir, run_tool_logged, shared_adapter::AdapterResult,
@@ -910,6 +914,32 @@ pub fn geometry_elements(geometry: &str) -> Vec<Option<Element>> {
         .collect()
 }
 
+/// Each geometry row's element and position. `None` for a Z-matrix, or if a row lacks either.
+pub fn geometry_atoms(geometry: &str) -> Option<Vec<(Element, Vec3)>> {
+    let positions = geometry_positions(geometry)?;
+
+    geometry_elements(geometry)
+        .into_iter()
+        .zip(positions)
+        .map(|(element, posit)| Some((element?, posit)))
+        .collect()
+}
+
+/// The geometry's atom rows, with row `order[i]` at `i`. Comment and blank rows are left out.
+pub fn reorder_rows(geometry: &str, order: &[usize]) -> String {
+    let rows: Vec<&str> = geometry
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && variable_row(line).is_none())
+        .collect();
+
+    order
+        .iter()
+        .filter_map(|&i| rows.get(i).copied())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Each geometry row's position, matching [`geometry_elements`]. `None` for a Z-matrix, or if a
 /// row has no position.
 pub fn geometry_positions(geometry: &str) -> Option<Vec<Vec3>> {
@@ -1012,8 +1042,12 @@ impl OrcaParams {
         if geometry_positions(&self.neb_product).is_none() {
             return Some("Give the product as rows of element, then x, y, z in Å.");
         }
-        if geometry_elements(&self.neb_product) != reactant {
-            return Some("The product needs the molecule's atoms, in the same order.");
+        let product = geometry_elements(&self.neb_product);
+        if !same_atoms(&product, reactant) {
+            return Some("The product needs the molecule's atoms.");
+        }
+        if product != reactant {
+            return Some("The product's atoms are in a different order from the molecule's.");
         }
 
         None
@@ -1717,6 +1751,11 @@ pub(super) fn run_in(
     command
         .arg(input.file_name().unwrap())
         .current_dir(&directory);
+
+    let log = output.clone();
+    let watcher = ProgressWatcher::start(control, progress::Orca::default(), move || {
+        Some(log.clone())
+    });
     let execution = run_tool_logged(
         &mut command,
         Tool::Orca,
@@ -1724,6 +1763,7 @@ pub(super) fn run_in(
         Some(control),
         Some(&output),
     );
+    drop(watcher);
     if control.is_abort_requested() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "Run cancelled"));
     }
