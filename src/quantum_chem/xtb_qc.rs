@@ -12,7 +12,10 @@ use std::{env, fmt::Write as _, fs, io, path::Path, process::Command};
 use bio_files::xyz::load_xyz_trajectory;
 use serde_json::{Value, json};
 
-use super::ScanPeak;
+use super::{
+    ScanPeak,
+    progress::{self, ProgressWatcher},
+};
 use crate::{
     external_tools::{
         RunControl, Tool, find_executable, run_tool_logged, shared_adapter::AdapterResult,
@@ -677,6 +680,9 @@ pub(super) fn run_in(
     }
 
     let output = directory.join(OUTPUT);
+    let log = output.clone();
+    let watcher =
+        ProgressWatcher::start(control, progress::Xtb::default(), move || Some(log.clone()));
     let execution = run_tool_logged(
         &mut command,
         job.program.tool(),
@@ -684,6 +690,7 @@ pub(super) fn run_in(
         Some(control),
         Some(&output),
     );
+    drop(watcher);
     if control.is_abort_requested() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "Run cancelled"));
     }

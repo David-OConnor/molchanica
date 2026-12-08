@@ -24,6 +24,7 @@ use super::{
     process::run_tool,
     tool_form::{FieldKind, FormContract},
 };
+use crate::quantum_chem::progress::ProgressWatcher;
 
 /// The prefix a preset uses to name a file `bio_tools` bundles with it, rather than one on disk.
 const BUNDLED_PREFIX: &str = "bio-tools://";
@@ -199,7 +200,9 @@ pub fn run_prepared(
         command.env(variable, executable);
     }
 
+    let watcher = ProgressWatcher::for_tool(tool, &directory, control);
     let execution = run_tool(&mut command, tool, "the bio_tools adapter", Some(control));
+    drop(watcher);
     if control.is_abort_requested() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "Run cancelled"));
     }
