@@ -545,21 +545,22 @@ pub fn update_file_dialogs(
     }
 
     if let Some(path) = &state.volatile.dialogs.save_md.take_picked() {
-        let native_xtb = state.to_save.md.backend == crate::md::MdBackend::xTb;
-        let result = if native_xtb {
-            crate::quantum_chem::xtb::save_input_files(state, path)
-        } else {
-            gromacs::save_input_files(state, path)
+        let result = match state.to_save.md.backend {
+            crate::md::MdBackend::xTb | crate::md::MdBackend::Gxtb => {
+                crate::quantum_chem::xtb::save_input_files(state, path)
+            }
+            crate::md::MdBackend::Orca => crate::md::orca::save_input_files(state, path),
+            _ => gromacs::save_input_files(state, path),
+        };
+        let format = match state.to_save.md.backend {
+            crate::md::MdBackend::xTb => "xTB",
+            crate::md::MdBackend::Gxtb => "g-xTB",
+            crate::md::MdBackend::Orca => "ORCA",
+            _ => "GROMACS",
         };
         match result {
             Ok(_) => {
-                handle_success(
-                    &mut state.ui,
-                    format!(
-                        "Saved MD files in {} format",
-                        if native_xtb { "xTB" } else { "GROMACS" }
-                    ),
-                );
+                handle_success(&mut state.ui, format!("Saved MD files in {format} format"));
             }
             Err(e) => handle_err(&mut state.ui, format!("Error saving MD files: {e}")),
         }

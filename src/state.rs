@@ -44,7 +44,6 @@ use crate::{
     external_tools::data_root,
     file_io::FileDialogs,
     md::{MdStateLocal, trajectory::Trajectory},
-    mol_alignment::StateAlignment,
     mol_db::ParquetMolDb,
     mol_editor::MolEditorState,
     mol_manip::MolManip,
@@ -52,6 +51,7 @@ use crate::{
     peptide_creation::PeptideGeometry,
     peptide_ligands::LigAttachUi,
     prefs::{DepthMode, OpenType, ToSave},
+    screening::StateAlignment,
     selection::{Selection, ViewSelLevel},
     threads::ThreadReceivers,
     ui::popup::{
@@ -686,7 +686,7 @@ pub struct StateUi {
     pub slab_error: String,
     pub inspection: crate::ui::measurements::InspectionUi,
     pub binding: crate::ui::popup::binding::BindingUi,
-    pub protein_comparison: crate::ui::popup::protein_comparison::ProteinComparison,
+    pub superposition: crate::ui::popup::superposition::Superposition,
     pub selection_editor: crate::ui::popup::selections::SelectionEditor,
     pub reactions: crate::reactions::ReactionsState,
     #[cfg(feature = "synthesis")]
@@ -1092,7 +1092,7 @@ pub enum ResMgmtFilter {
 /// Defines which UI popups are displayed.
 #[derive(Default, Debug)]
 pub struct PopupState {
-    pub protein_comparison: bool,
+    pub superposition: bool,
     pub selections: bool,
     pub measurement: bool,
     pub reactions: bool,
@@ -1111,7 +1111,6 @@ pub struct PopupState {
     /// File types toggled off in the recent-files popup.
     pub recent_files_hidden_types: Vec<OpenType>,
     pub metadata: Option<MetadataTarget>,
-    pub alignment: bool,
     pub(crate) move_to: Option<crate::ui::popup::move_to::MoveTo>,
     pub alignment_screening: bool,
     pub pharmacophore_boolean: bool,

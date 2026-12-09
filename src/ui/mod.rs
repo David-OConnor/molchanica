@@ -30,6 +30,7 @@ use crate::{
     render::set_flashlight,
     selection::{Selection, ViewSelLevel, cycle_selected, select_from_search},
     state::{CamSnapshot, DistFilter, OperatingMode, ResColoring, State},
+    superposition::Kind,
     threads::{handle_thread_rx, start_session_restore},
     ui::{
         misc::section_box,
@@ -780,13 +781,6 @@ fn open_docs() {
     }
 }
 
-fn set_alignment_open(state: &mut State, open: bool) {
-    state.ui.popup.alignment = open;
-    if state.volatile.alignment.mols_to_align.len() < 2 {
-        state.volatile.alignment.mols_to_align = vec![0, 1];
-    }
-}
-
 #[cfg(feature = "synthesis")]
 fn set_synthesis_reactions_open(state: &mut State, open: bool) {
     if open && !state.ui.popup.synthesis_reactions {
@@ -880,7 +874,7 @@ fn top_controls(
             }
 
             if state.peptides.len() >= 2 && button!(ui, "Compare proteins", COLOR_HIGHLIGHT, "Compare and align 2 proteins").clicked() {
-                state.ui.popup.protein_comparison = true;
+                popup::superposition::open(state, Kind::Protein);
             }
 
             if button!(ui, "Sel / layers", COLOR_HIGHLIGHT, "View and update fine-tuned selection, and visual layers").clicked() {
@@ -1072,11 +1066,15 @@ pub fn ui_handler(state: &mut State, ui: &mut Ui, scene: &mut Scene) -> EngineUp
                         }
 
                         if state.ligands.len() >= 2 && ui.button("Align")
-                            .on_hover_text("Perform flexible alignment on two opened small molecules. This button opens a \
-                        window which lets you configure and run this alignment, then view the resulting 3D conformations,\
-                        and similarity metrics.")
+                            .on_hover_text("Superpose two opened small molecules, rigidly or flexibly. Opens a window \
+                        to choose them and how their atoms match, then view the fit, per-atom deviations, and \
+                        similarity metrics.")
                             .clicked() {
-                            set_alignment_open(state, !state.ui.popup.alignment);
+                            if state.ui.popup.superposition && state.ui.superposition.kind == Kind::Small {
+                                state.ui.popup.superposition = false;
+                            } else {
+                                popup::superposition::open(state, Kind::Small);
+                            }
                         }
                         popup::move_to::button(state, ui);
                     });

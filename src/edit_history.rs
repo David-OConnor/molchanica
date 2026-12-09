@@ -8,6 +8,7 @@ use crate::{
     mol_manip::{self, ManipMode, Pose, TransformValues},
     selection::{Selection, ViewSelLevel},
     state::{OperatingMode, State},
+    superposition::{self, Kind},
     util::RedrawFlags,
 };
 
@@ -341,19 +342,25 @@ pub(crate) fn undo_redo(
             history.redo.push(operation);
         }
         history.message.clear();
-        let mobile = state
-            .ui
-            .protein_comparison
-            .result
-            .as_ref()
-            .and_then(|result| crate::protein_alignment::resolve(state, &result.mobile.key).ok());
-        if let Some(result) = &mut state.ui.protein_comparison.result
-            && let Some(peptide) = mobile.and_then(|i| state.peptides.get(i))
-        {
-            if peptide.common.atom_posits == result.transformed {
-                result.applied = true;
-            } else if peptide.common.atom_posits == result.mobile.positions {
-                result.applied = false;
+        // Keep superposition results' applied state in step with undo and redo.
+        for kind in [Kind::Protein, Kind::Small] {
+            let Some(result) = &state.ui.superposition.setup(kind).result else {
+                continue;
+            };
+            let posits =
+                superposition::locate(state, kind, &result.mobile.key, result.mobile.index)
+                    .ok()
+                    .and_then(|i| superposition::mol(state, kind, i))
+                    .map(|mol| mol.common().atom_posits.clone());
+
+            if let Some(posits) = posits
+                && let Some(result) = &mut state.ui.superposition.setup_mut(kind).result
+            {
+                if posits == result.transformed {
+                    result.applied = true;
+                } else if posits == result.mobile.positions {
+                    result.applied = false;
+                }
             }
         }
     } else {

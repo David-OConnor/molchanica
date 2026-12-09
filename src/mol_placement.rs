@@ -6,7 +6,7 @@ use lin_alg::f64::{Quaternion, Vec3};
 use mol_defs::molecules::common::MoleculeCommon;
 use na_seq::Element;
 
-use crate::protein_alignment::fit_rotation;
+use crate::superposition::fit_rotation;
 
 mod conformation;
 

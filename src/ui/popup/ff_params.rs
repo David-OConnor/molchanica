@@ -1473,8 +1473,13 @@ pub(in crate::ui) fn ff_param_editor(state: &mut State, ui: &mut Ui) {
 
     let family = state.force_fields.family;
 
-    if family.is_gfnff() {
+    if family.is_xtb() {
         gfnff_parameters(state, ui);
+
+        return;
+    }
+    if family == ForceFieldFamily::OrcaSurff {
+        surff_parameters(state, ui);
 
         return;
     }
@@ -1617,13 +1622,17 @@ pub(in crate::ui) fn ff_param_editor(state: &mut State, ui: &mut Ui) {
     }
 }
 
-/// The xTB engine, and where to find libxtb and the executable.
+/// The xTB engine, and where to find libxtb and the executable. g-xTB's build has no libxtb.
 fn xtb_paths(
     set: &mut dynamics::params::gfnff::GfnffSet,
     executable: &mut Option<String>,
     library: &mut Option<String>,
     ui: &mut Ui,
 ) {
+    use dynamics::params::gfnff::XtbMethod;
+
+    let gxtb = set.method == XtbMethod::Gxtb;
+    let tool = if gxtb { Tool::Gxtb } else { Tool::Xtb };
     let path = executable.get_or_insert_with(|| {
         set.executable
             .as_ref()
@@ -1639,6 +1648,9 @@ fn xtb_paths(
     ui.horizontal(|ui| {
         use dynamics::params::gfnff::GfnffEngine;
 
+        if gxtb {
+            return;
+        }
         ui.label("Dynamics forces:");
         egui::ComboBox::from_id_salt("gfnff_engine")
             .selected_text(match set.engine {
@@ -1653,40 +1665,88 @@ fn xtb_paths(
                 ui.selectable_value(&mut set.engine, GfnffEngine::Executable, "Executable");
             });
     });
+    if !gxtb {
+        ui.horizontal(|ui| {
+            ui.label("libxtb file or directory:");
+            if ui.text_edit_singleline(library).lost_focus() {
+                set.library =
+                    (!library.trim().is_empty()).then(|| std::path::PathBuf::from(library.trim()));
+            }
+        });
+        ui.small("Auto prefers libxtb, then the executable. Blank library path uses XTB_LIBRARY or automatic discovery.");
+    }
     ui.horizontal(|ui| {
-        ui.label("libxtb file or directory:");
-        if ui.text_edit_singleline(library).lost_focus() {
-            set.library =
-                (!library.trim().is_empty()).then(|| std::path::PathBuf::from(library.trim()));
-        }
-    });
-    ui.small("Auto prefers libxtb, then the executable. Blank library path uses XTB_LIBRARY or automatic discovery.");
-    ui.horizontal(|ui| {
-        ui.label("xTB executable:");
+        ui.label(if gxtb {
+            "g-xTB executable:"
+        } else {
+            "xTB executable:"
+        });
         if ui.text_edit_singleline(path).lost_focus() {
             let updated = (!path.trim().is_empty())
                 .then(|| std::path::PathBuf::from(path.trim()))
-                .or_else(|| find_executable(Tool::Xtb).ok());
+                .or_else(|| find_executable(tool).ok());
             if updated != set.executable {
                 set.executable = updated;
             }
         }
     });
-    ui.small(
-        "Inspection uses the executable for charges and energy terms. Leave blank for the installed xTB or XTB_EXECUTABLE/PATH.",
+    ui.small(if gxtb {
+        "Leave blank for the installed g-xTB or GXTB_EXECUTABLE."
+    } else {
+        "Inspection uses the executable for charges and energy terms. Leave blank for the installed xTB or XTB_EXECUTABLE/PATH."
+    });
+}
+
+/// GFN-FF, GFN2-xTB and g-xTB.
+fn surff_parameters(state: &mut State, ui: &mut Ui) {
+    ui.label("SURFF · ORCA 7's universal force field, built per molecule by ORCA.");
+    ui.label(
+        "Any element. Bonds set the topology. Charges come from SURFF's charge model. MD runs in \
+         ORCA only: nonperiodic, flexible hydrogens, no generated solvent or barostat.",
     );
+    ui.add_space(ROW_SPACING);
+
+    crate::ui::panels::md_orca::surff_model(state, ui);
+
+    if ui
+        .button("Reassign")
+        .on_hover_text("Rebuild SURFF for open molecules.")
+        .clicked()
+    {
+        state.force_fields.invalidate();
+    }
 }
 
 fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
-    let native = state.force_fields.family == ForceFieldFamily::GfnffNative;
+    use dynamics::params::gfnff::XtbMethod;
+
+    let family = state.force_fields.family;
+    let Some(method) = family.xtb_method() else {
+        return;
+    };
+    let native = family.is_native();
+    let gfnff = method == XtbMethod::Gfnff;
     // What computes charges and energy terms.
-    let source = if native { "axtb-gfnff" } else { "xTB" };
+    let source = match (method, native) {
+        (XtbMethod::Gfnff, true) => "axtb-gfnff",
+        (XtbMethod::Gfn2, true) => "axtb",
+        (XtbMethod::Gxtb, true) => "axtb-gxtb",
+        (XtbMethod::Gxtb, false) => "g-xTB",
+        _ => "xTB",
+    };
+    let charge_kind = if gfnff { "EEQ" } else { "Mulliken" };
 
     ui.label(if native {
-        "GFN-FF · native whole-system potential (axtb-gfnff). No xTB needed; gas phase only."
+        format!(
+            "{} · native whole-system potential ({source}). No install needed.",
+            method.name()
+        )
     } else {
-        "GFN-FF · xTB whole-system potential"
+        format!("{} · {source} whole-system potential", method.name())
     });
+    if !gfnff {
+        ui.label("Tight binding: an SCF each step. Far costlier than GFN-FF.");
+    }
     ui.label(
         "Native Dynamics: nonperiodic atoms, flexible hydrogens, no generated solvent or barostat.",
     );
@@ -1744,7 +1804,7 @@ fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
         let result = match job.try_recv() {
             Ok(result) => Some(result),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Some(Err("GFN-FF inspection worker stopped".into()))
+                Some(Err("xTB inspection worker stopped".into()))
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
         };
@@ -1815,37 +1875,54 @@ fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
     }
 
     ui.separator();
+    let components = state
+        .ui
+        .ff_params
+        .gfnff_report
+        .as_ref()
+        .map(|r| &r.components)
+        .or_else(|| {
+            state
+                .volatile
+                .md_local
+                .mol_dynamics
+                .as_ref()
+                .filter(|md| md.cfg.ff_family == family && md.force_error.is_none())
+                .map(|md| &md.potential_components)
+        });
     egui::Grid::new("gfnff_terms").striped(true).show(ui, |ui| {
         ui.strong("Energy term");
-        ui.strong("GFN-FF model");
+        if gfnff {
+            ui.strong("GFN-FF model");
+        }
         ui.strong("kcal/mol");
         ui.end_row();
-        for &(name, description) in dynamics::params::gfnff::TERMS {
-            ui.label(name);
-            ui.label(description);
-            let components = state
-                .ui
-                .ff_params
-                .gfnff_report
-                .as_ref()
-                .map(|r| &r.components)
-                .or_else(|| {
-                    state
-                        .volatile
-                        .md_local
-                        .mol_dynamics
-                        .as_ref()
-                        .filter(|md| md.cfg.ff_family.is_gfnff() && md.force_error.is_none())
-                        .map(|md| &md.potential_components)
-                });
-            let value = components.and_then(|c| c.iter().find(|c| c.name == name));
-            ui.label(value.map_or_else(|| "—".into(), |v| format!("{:.6}", v.energy)));
-            ui.end_row();
+
+        if gfnff {
+            for &(name, description) in dynamics::params::gfnff::TERMS {
+                ui.label(name);
+                ui.label(description);
+                let value = components.and_then(|c| c.iter().find(|c| c.name == name));
+                ui.label(value.map_or_else(|| "—".into(), |v| format!("{:.6}", v.energy)));
+                ui.end_row();
+            }
+        } else {
+            for c in components.into_iter().flatten() {
+                ui.label(&c.name);
+                ui.label(format!("{:.6}", c.energy));
+                ui.end_row();
+            }
         }
     });
     ui.add_space(ROW_SPACING);
-    ui.label(format!("{source} derives topology and coefficients from the initial geometry and elements. All terms above contribute to every force evaluation."));
-    ui.label(format!("Read only: energy terms and EEQ charges come from {source}. Coefficients are owned by {source}; LJ σ/ε and Amber PME settings do not apply."));
+    if gfnff {
+        ui.label(format!("{source} derives topology and coefficients from the initial geometry and elements. All terms above contribute to every force evaluation."));
+    } else {
+        ui.label(format!(
+            "{source} solves the SCF at each geometry, starting from the last wavefunction."
+        ));
+    }
+    ui.label(format!("Read only: energy terms and {charge_kind} charges come from {source}. LJ σ/ε and Amber PME settings do not apply."));
     if let Some(report) = &state.ui.ff_params.gfnff_report {
         ui.label(format!(
             "Inspected molecule total: {:.6} kcal/mol",
@@ -1857,13 +1934,16 @@ fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
                 .max_height(180.)
                 .show(ui, |ui| {
                     for (i, charge) in charges.iter().enumerate() {
-                        ui.label(format!("Atom {} · EEQ charge {charge:.5} e", i + 1));
+                        ui.label(format!(
+                            "Atom {} · {charge_kind} charge {charge:.5} e",
+                            i + 1
+                        ));
                     }
                 });
         }
     }
     if let Some(md) = &state.volatile.md_local.mol_dynamics
-        && md.cfg.ff_family.is_gfnff()
+        && md.cfg.ff_family == family
     {
         ui.label(format!(
             "Total potential energy: {:.6} kcal/mol",
@@ -1879,7 +1959,7 @@ fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
                     ui.strong("Atom");
                     ui.strong("Element");
                     ui.strong("Force (kcal/mol/Å)");
-                    ui.strong("EEQ charge (e)");
+                    ui.strong(format!("{charge_kind} charge (e)"));
                     ui.end_row();
                     for (i, atom) in md.atoms.iter().enumerate() {
                         ui.label((i + 1).to_string());
@@ -1891,8 +1971,13 @@ fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
                 });
             });
     }
-    ui.hyperlink_to(
-        "GFN-FF model and parameters",
-        "https://xtb-docs.readthedocs.io/en/latest/gfnff.html",
-    );
+    let (text, url) = match method {
+        XtbMethod::Gfnff => (
+            "GFN-FF model and parameters",
+            "https://xtb-docs.readthedocs.io/en/latest/gfnff.html",
+        ),
+        XtbMethod::Gfn2 => ("GFN2-xTB", "https://xtb-docs.readthedocs.io/en/latest/"),
+        XtbMethod::Gxtb => ("g-xTB", "https://github.com/grimme-lab/g-xtb"),
+    };
+    ui.hyperlink_to(text, url);
 }

@@ -1,8 +1,8 @@
 //! ORCA quantum chemistry: inputs built from parameters, runs in a kept results folder, and reading
 //! results back from ORCA's output. The UI is in `ui::popup::quantum_chem::orca`.
 //!
-//! [ORCA 6 manual](https://www.faccts.de/docs/orca/6.1/manual/)
-//! [Recommendations for methods, basis sets etc](https://www.faccts.de/docs/orca/6.1/manual/contents/quickstartguide/recommendations.html)
+//! [ORCA manual](https://www.faccts.de/docs/orca/7.0/manual/)
+//! [Recommendations for methods, basis sets etc](https://www.faccts.de/docs/orca/7.0/manual/contents/quickstartguide/recommendations.html)
 
 use std::{
     collections::HashMap,
@@ -13,15 +13,19 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) use bio_files::orca::output::{last_number_after, last_section};
+pub use bio_files::orca::run::{is_bare_file_name, referenced_files};
 use bio_files::orca::{
     GeomOptThresh,
     basis_sets::{BasisSet, BasisSetCategory},
     dynamics::{Dynamics, Thermostat},
+    method::{keyword_is_native_xtb, keyword_is_surff, keyword_is_xtb, keyword_uses_basis},
+    output,
+    run::{helper_program, requested_procs},
 };
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::MolType;
 use na_seq::Element;
-use regex::Regex;
 use serde_json::{Value, json};
 
 use super::{
@@ -73,6 +77,8 @@ pub const METHODS: &[Choice] = &[
     c("PBEh-3c", "PBEh-3c", "Composite (built-in basis)", "Hybrid composite."),
     c("B3LYP-3c", "B3LYP-3c", "Composite (built-in basis)", "Hybrid composite."),
     c("HF-3c", "HF-3c", "Composite (built-in basis)", "Hartree–Fock composite. Very fast; large systems."),
+    c("SURFF", "SURFF", "Force field (no basis)", "ORCA 7's universal force field, for any element. Fastest; no wavefunction. Good for conformers, pre-optimization and MD."),
+    c("g-xTB", "g-xTB", "Semi-empirical (no basis)", "Tight-binding, near hybrid-DFT quality. Needs xtb with g-xTB support."),
     c("XTB2", "GFN2-xTB", "Semi-empirical (no basis)", "Tight-binding. Very fast; conformer searches and pre-optimization."),
     c("Native-GFN2-xTB", "GFN2-xTB (ORCA native)", "Semi-empirical (no basis)", "ORCA's built-in GFN2-xTB. Supports transition-state searches and IRC."),
     c("XTB1", "GFN1-xTB", "Semi-empirical (no basis)", "Tight-binding."),
@@ -158,25 +164,29 @@ pub const SOLVENTS: &[Choice] = &[
     c("conductor", "Conductor (ε = ∞)", "", "CPCM only."),
 ];
 
-/// Whether `method` brings its own basis, so that none is written.
+/// Whether `method` needs a basis set written beside it.
 pub fn method_has_basis(method: &str) -> bool {
-    let method = method.trim().to_ascii_lowercase();
-
-    !(method.ends_with("-3c")
-        || is_xtb(&method)
-        || matches!(method.as_str(), "am1" | "pm3" | "mndo" | "zindo/s"))
+    keyword_uses_basis(method)
 }
 
 /// Whether `method` is xTB, which takes the xTB solvation models.
 fn is_xtb(method: &str) -> bool {
-    let method = method.trim().to_ascii_lowercase();
-    let method = method.strip_prefix("native-").unwrap_or(&method);
-
-    method.starts_with("xtb") || method.starts_with("gfn")
+    keyword_is_xtb(method)
 }
 
+/// Run in the xtb program, rather than ORCA itself.
 fn is_external_xtb(method: &str) -> bool {
-    is_xtb(method) && !method.trim().to_ascii_lowercase().starts_with("native-")
+    is_xtb(method) && !keyword_is_native_xtb(method)
+}
+
+/// A force field: no electrons, so no wavefunction or bond orders.
+fn is_surff(method: &str) -> bool {
+    keyword_is_surff(method)
+}
+
+/// No wavefunction for orbitals, densities or Mayer bond orders.
+fn lacks_wavefunction(method: &str) -> bool {
+    is_external_xtb(method) || is_surff(method)
 }
 
 /// Generates enums with a label, keyword, help text, and a list of variants for dropdowns.
@@ -220,6 +230,7 @@ keyword_enum! {
     OrcaTask {
         #[default]
         SinglePoint => ("Single-point energy", "", "Energy and properties at this geometry."),
+        Qmmm => ("QM/MM", "QMMM", "Treat selected atoms quantum mechanically in an electrostatically embedded MM environment."),
         Gradient => ("Energy and gradient", "EnGrad", "Energy and nuclear gradient at this geometry."),
         Optimize => ("Optimize geometry", "", "Minimize the energy with respect to atom positions."),
         OptFreq => ("Optimize, then frequencies", "", "Optimize, then compute vibrational frequencies to confirm a minimum, and thermochemistry."),
@@ -231,7 +242,7 @@ keyword_enum! {
         ExcitedStates => ("Excited states (TD-DFT)", "", "Vertical excitation energies and the UV/Vis absorption spectrum."),
         Nmr => ("NMR shieldings", "NMR", "NMR chemical shieldings, and spin–spin couplings where requested."),
         ConformerSearch => ("Conformer search (GOAT)", "GOAT", "Global conformer search. Use a fast method, e.g. GFN2-xTB; it runs many optimizations."),
-        Dynamics => ("Molecular dynamics", "MD", "Ab-initio MD. Much slower than force-field MD, but bonds may form and break."),
+        Dynamics => ("Molecular dynamics", "MD", "MD with this method's forces. With quantum methods, much slower than force-field MD, but bonds may form and break. With SURFF, the topology is fixed."),
         Neb => ("Reaction path (NEB)", "", "Nudged elastic band from the molecule (reactant) to a product with the same atoms, in the same order. Variants find the climbing image or the transition state."),
     }
 }
@@ -383,7 +394,7 @@ keyword_enum! {
         Cpcm => ("CPCM", "CPCM", "Conductor-like polarizable continuum."),
         Cpcmc => ("CPCMC", "CPCMC", "CPCM with the COSMO epsilon function."),
         Smd => ("SMD", "SMD", "CPCM with SMD non-electrostatic terms. Best for solvation free energies."),
-        Alpb => ("ALPB (xTB)", "ALPB", "xTB methods only."),
+        Alpb => ("ALPB (xTB, SURFF)", "ALPB", "xTB methods and SURFF only."),
         DdCosmo => ("ddCOSMO (xTB)", "DDCOSMO", "xTB methods only."),
         CpcmX => ("CPCM-X (xTB)", "CPCMX", "xTB methods only."),
     }
@@ -547,7 +558,28 @@ keyword_enum! {
         #[default]
         Csvr => ("CSVR", "CSVR", "Canonical sampling through velocity rescaling."),
         Nhc => ("Nosé–Hoover chain", "NHC", ""),
+        Berendsen => ("Berendsen", "Berendsen", "For early equilibration only."),
         None => ("None (NVE)", "None", ""),
+    }
+}
+
+impl MdThermostat {
+    pub fn to_orca(self) -> Thermostat {
+        match self {
+            Self::Csvr => Thermostat::Csvr,
+            Self::Nhc => Thermostat::Nhc,
+            Self::Berendsen => Thermostat::Berendsen,
+            Self::None => Thermostat::None,
+        }
+    }
+}
+
+keyword_enum! {
+    /// The molecular-mechanics side of QM/MM.
+    QmmmMm {
+        #[default]
+        OrcaFf => ("Force field file", "QMMM", "A classical force field in ORCA's .ORCAFF.prms format, e.g. converted from Amber or CHARMM."),
+        Surff => ("SURFF", "QM/SURFF", "ORCA 7's universal force field: no parameter file, any element. Electrostatic embedding; no implicit solvent."),
     }
 }
 
@@ -645,6 +677,11 @@ impl OrcaPlots {
 #[derive(Clone, Debug, PartialEq)]
 pub struct OrcaParams {
     pub task: OrcaTask,
+    pub qmmm_calculation: OrcaTask,
+    pub qmmm_ff: String,
+    pub prepared_qmmm_ff: Option<std::sync::Arc<str>>,
+    pub qm_atoms: String,
+    pub active_atoms: String,
     pub method: String,
     pub method_custom: String,
     pub basis_cat: BasisSetCategory,
@@ -685,6 +722,12 @@ pub struct OrcaParams {
     pub md_steps: u32,
     pub md_temp_k: f32,
     pub md_thermostat: MdThermostat,
+    /// fs.
+    pub md_timecon_fs: f32,
+    /// The MM side of QM/MM.
+    pub qmmm_mm: QmmmMm,
+    /// The whole system's charge, for QM/SURFF. `charge` is the QM region's.
+    pub qmmm_total_charge: i32,
     /// For [`OrcaTask::Neb`].
     pub neb_kind: NebKind,
     pub neb_images: u32,
@@ -711,6 +754,11 @@ impl Default for OrcaParams {
     fn default() -> Self {
         Self {
             task: OrcaTask::default(),
+            qmmm_calculation: OrcaTask::Optimize,
+            qmmm_ff: String::new(),
+            prepared_qmmm_ff: None,
+            qm_atoms: String::new(),
+            active_atoms: String::new(),
             method: "r2SCAN-3c".to_owned(),
             method_custom: String::new(),
             basis_cat: BasisSetCategory::KarlseruheDef2,
@@ -745,6 +793,9 @@ impl Default for OrcaParams {
             md_steps: 200,
             md_temp_k: 300.,
             md_thermostat: MdThermostat::default(),
+            md_timecon_fs: 100.,
+            qmmm_mm: QmmmMm::default(),
+            qmmm_total_charge: 0,
             neb_kind: NebKind::default(),
             neb_images: 8,
             neb_preopt: false,
@@ -795,38 +846,6 @@ pub fn xyz_file(rows: &str, comment: &str) -> String {
     let comment = comment.replace(['\r', '\n'], " ");
 
     format!("{}\n{comment}\n{}\n", rows.len(), rows.join("\n"))
-}
-
-/// Whether `name` is a file name alone, so it stays in the run folder.
-pub fn is_bare_file_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
-}
-
-/// Files an input refers to by bare name, in order: e.g. `reactant.xyz` in
-/// `* xyzfile 0 1 reactant.xyz`, or `"product.xyz"` in a block. ORCA reads them from the run folder.
-pub fn referenced_files(input: &str) -> Vec<String> {
-    static COORDS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r#"(?i)^\s*\*\s*(?:xyzfile|gzmtfile|pdbfile)\s+\S+\s+\S+\s+"?([^\s"]+)"#)
-            .unwrap()
-    });
-    static QUOTED: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r#"(?i)"([^"]+\.(?:xyz|allxyz|hess|gbw|gzmt|pdb))""#).unwrap()
-    });
-
-    let mut names: Vec<String> = Vec::new();
-    for line in input.lines() {
-        let line = line.split('#').next().unwrap_or_default();
-        let coords = COORDS.captures(line).map(|caps| caps[1].to_owned());
-        let quoted = QUOTED.captures_iter(line).map(|caps| caps[1].to_owned());
-
-        for name in coords.into_iter().chain(quoted) {
-            if is_bare_file_name(&name) && !names.contains(&name) {
-                names.push(name);
-            }
-        }
-    }
-
-    names
 }
 
 /// The `%geom Convergence` value matching an optimization threshold.
@@ -981,8 +1000,13 @@ impl OrcaParams {
     }
 
     pub fn supports_mayer_bond_orders(&self) -> bool {
-        !is_external_xtb(self.method())
+        !lacks_wavefunction(self.method())
             && !matches!(self.task, OrcaTask::ConformerSearch | OrcaTask::Dynamics)
+    }
+
+    /// QM/MM with SURFF as the MM side.
+    pub fn qm_surff(&self) -> bool {
+        self.task == OrcaTask::Qmmm && self.qmmm_mm == QmmmMm::Surff
     }
 
     pub fn plot_error(&self) -> Option<&'static str> {
@@ -990,7 +1014,7 @@ impl OrcaParams {
             return None;
         }
 
-        if is_external_xtb(self.method())
+        if lacks_wavefunction(self.method())
             || matches!(self.task, OrcaTask::ConformerSearch | OrcaTask::Dynamics)
         {
             return Some(
@@ -1001,8 +1025,16 @@ impl OrcaParams {
         self.plots.orbitals().err()
     }
 
+    pub fn calculation(&self) -> OrcaTask {
+        if self.task == OrcaTask::Qmmm {
+            self.qmmm_calculation
+        } else {
+            self.task
+        }
+    }
+
     pub fn numeric_frequencies_required(&self) -> bool {
-        is_xtb(self.method())
+        self.task == OrcaTask::Qmmm || is_xtb(self.method()) || is_surff(self.method())
     }
 
     pub fn irc_error(&self, atom_count: usize) -> Option<&'static str> {
@@ -1055,6 +1087,16 @@ impl OrcaParams {
 
     /// Files the input refers to by name, as `(name, contents)`, written to the run folder.
     pub fn input_files(&self, title: &str) -> Vec<(String, String)> {
+        if self.task == OrcaTask::Qmmm {
+            let mut files = vec![("reactant.xyz".into(), xyz_file(&self.geometry, title))];
+            if !self.qm_surff()
+                && self.qmmm_ff == "system.ORCAFF.prms"
+                && let Some(force_field) = &self.prepared_qmmm_ff
+            {
+                files.push((self.qmmm_ff.clone(), force_field.to_string()));
+            }
+            return files;
+        }
         if self.task != OrcaTask::Neb {
             return Vec::new();
         }
@@ -1068,6 +1110,10 @@ impl OrcaParams {
     /// The task, as results describe it.
     fn task_label(&self) -> String {
         match self.task {
+            OrcaTask::Qmmm if self.qm_surff() => {
+                format!("QM/SURFF · {}", self.calculation().label())
+            }
+            OrcaTask::Qmmm => format!("QM/MM · {}", self.calculation().label()),
             OrcaTask::Neb => format!("Reaction path ({})", self.neb_kind.keyword()),
             task => task.label().to_owned(),
         }
@@ -1077,6 +1123,8 @@ impl OrcaParams {
     pub fn keyword_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         let basis = self.uses_basis();
+        // A force field has no SCF.
+        let scf = !is_surff(self.method());
 
         let mut model = vec![self.method().to_owned()];
         if basis {
@@ -1084,8 +1132,10 @@ impl OrcaParams {
             model.push(self.aux_basis.keyword().to_owned());
             model.push(self.dispersion.keyword().to_owned());
         }
-        model.push(self.ri.keyword().to_owned());
-        model.push(self.reference.keyword().to_owned());
+        if scf {
+            model.push(self.ri.keyword().to_owned());
+            model.push(self.reference.keyword().to_owned());
+        }
         lines.push(model);
 
         let frequency = if self.numeric_frequencies_required() {
@@ -1093,7 +1143,11 @@ impl OrcaParams {
         } else {
             self.freq
         };
-        let task = match self.task {
+        let mut task = match self.calculation() {
+            // Linear-scaling L-BFGS: for large systems, and recommended with SURFF.
+            OrcaTask::Optimize if self.task == OrcaTask::Qmmm || is_surff(self.method()) => {
+                vec!["L-Opt".to_owned()]
+            }
             OrcaTask::Optimize | OrcaTask::Scan => vec![self.opt_thresh.keyword()],
             OrcaTask::OptFreq => vec![self.opt_thresh.keyword(), frequency.keyword().to_owned()],
             OrcaTask::TransitionState => {
@@ -1119,18 +1173,25 @@ impl OrcaParams {
             }
             task => vec![task.keyword().to_owned()],
         };
+        if self.task == OrcaTask::Qmmm {
+            task.insert(0, self.qmmm_mm.keyword().to_owned());
+        }
         lines.push(task);
 
         let solvation = match self.solvation {
             Solvation::None => String::new(),
             model => format!("{}({})", model.keyword(), self.solvent()),
         };
-        lines.push(vec![
-            self.scf_conv.keyword().to_owned(),
-            self.scf_aid.keyword().to_owned(),
-            self.grid.keyword().to_owned(),
-            solvation,
-        ]);
+        if scf {
+            lines.push(vec![
+                self.scf_conv.keyword().to_owned(),
+                self.scf_aid.keyword().to_owned(),
+                self.grid.keyword().to_owned(),
+                solvation,
+            ]);
+        } else {
+            lines.push(vec![solvation]);
+        }
         lines.push(vec![self.extra_keywords.trim().to_owned()]);
         if self.plots.esp {
             lines.push(vec!["KeepDens".into()]);
@@ -1154,6 +1215,30 @@ impl OrcaParams {
     fn blocks(&self) -> Vec<String> {
         let mut blocks = Vec::new();
 
+        if self.task == OrcaTask::Qmmm {
+            let mut block = String::from("%qmmm\n");
+            if self.qm_surff() {
+                let _ = writeln!(block, "  Charge_Total {}", self.qmmm_total_charge);
+            } else {
+                let _ = writeln!(
+                    block,
+                    "  ORCAFFFilename \"{}\"",
+                    self.qmmm_ff.trim().replace('\\', "/")
+                );
+            }
+            let _ = writeln!(block, "  QMAtoms {{{}}} end", self.qm_atoms.trim());
+            if !self.active_atoms.trim().is_empty() {
+                let _ = writeln!(block, "  ActiveAtoms {{{}}} end", self.active_atoms.trim());
+            }
+            block.push_str("end");
+            blocks.push(block);
+            if !self.qm_surff()
+                && self.qmmm_ff == "system.ORCAFF.prms"
+                && self.prepared_qmmm_ff.is_some()
+            {
+                blocks.push("%mm\n  Coulomb14Scaling 0.833333333333\nend".into());
+            }
+        }
         if self.nprocs > 1 {
             blocks.push(format!("%pal nprocs {} end", self.nprocs));
         }
@@ -1188,7 +1273,7 @@ impl OrcaParams {
         let mut geom = Vec::new();
         // For NEB, these apply to pre-optimizing the ends, and to the TS optimization.
         let neb = self.task == OrcaTask::Neb;
-        if (self.task.optimizes() || neb) && self.opt_max_iter > 0 {
+        if (self.calculation().optimizes() || neb) && self.opt_max_iter > 0 {
             geom.push(format!("  MaxIter {}", self.opt_max_iter));
         }
         if neb && self.opt_thresh != GeomOptThresh::Opt {
@@ -1197,10 +1282,22 @@ impl OrcaParams {
                 geom_convergence(self.opt_thresh)
             ));
         }
-        if self.task == OrcaTask::TransitionState {
+        if self.task == OrcaTask::Qmmm
+            && self.calculation() == OrcaTask::Optimize
+            && self.opt_thresh != GeomOptThresh::Opt
+        {
+            geom.push(format!(
+                "  Convergence {}",
+                geom_convergence(self.opt_thresh)
+            ));
+        }
+        if self.calculation() == OrcaTask::TransitionState {
+            if self.task == OrcaTask::Qmmm {
+                geom.push("  NumHess true".into());
+            }
             geom.push("  Calc_Hess true".to_owned());
         }
-        if self.task == OrcaTask::Scan && !self.scan.is_empty() {
+        if self.calculation() == OrcaTask::Scan && !self.scan.is_empty() {
             geom.push("  Scan".to_owned());
             for coord in &self.scan {
                 geom.push(format!("    {}", coord.line()));
@@ -1246,19 +1343,15 @@ impl OrcaParams {
         }
 
         if self.task == OrcaTask::Dynamics {
-            let thermostat = match self.md_thermostat {
-                MdThermostat::Csvr => Thermostat::Csvr,
-                MdThermostat::Nhc => Thermostat::Nhc,
-                MdThermostat::None => Thermostat::None,
-            };
             let md = Dynamics {
                 timestep: self.md_timestep_fs,
-                init_vel: self.md_temp_k,
-                thermostat,
+                init_vel: Some(self.md_temp_k),
+                thermostat: self.md_thermostat.to_orca(),
                 thermostat_temp: self.md_temp_k,
-                thermostat_timecon: 10.,
-                traj_out_dir: PathBuf::from(format!("{BASE}.md.xyz")),
+                thermostat_timecon: self.md_timecon_fs,
+                trajectory: PathBuf::from(format!("{BASE}.md.xyz")),
                 steps: self.md_steps,
+                ..Default::default()
             };
             blocks.push(md.make_inp());
         }
@@ -1304,6 +1397,15 @@ impl OrcaParams {
             }
         }
 
+        if self.task == OrcaTask::Qmmm {
+            let _ = writeln!(
+                text,
+                "\n* xyzfile {} {} reactant.xyz",
+                self.charge,
+                self.multiplicity.max(1)
+            );
+            return text;
+        }
         let coords = if is_zmatrix(&self.geometry) {
             "gzmt"
         } else {
@@ -1329,12 +1431,42 @@ impl OrcaParams {
         text
     }
 
+    pub fn qmmm_error(&self, count: usize) -> Option<&'static str> {
+        if self.task != OrcaTask::Qmmm {
+            return None;
+        }
+        if self.qm_surff() && self.solvation != Solvation::None {
+            return Some("QM/SURFF doesn't support implicit solvation.");
+        }
+        if !self.qm_surff() && self.qmmm_ff.trim().is_empty() {
+            return Some("Choose the force field for this geometry.");
+        }
+        if self.qm_atoms.trim().is_empty() {
+            return Some("Select the QM atoms.");
+        }
+        for token in self
+            .qm_atoms
+            .split_whitespace()
+            .chain(self.active_atoms.split_whitespace())
+        {
+            let (a, b) = token.split_once(':').unwrap_or((token, token));
+            if !matches!((a.parse::<usize>(), b.parse::<usize>()), (Ok(a), Ok(b)) if a <= b && b < count)
+            {
+                return Some(
+                    "Use zero-based atom indices or inclusive ranges within this geometry.",
+                );
+            }
+        }
+
+        None
+    }
+
     /// Problems with these parameters that ORCA would reject or misread.
     /// `electrons`: of the neutral molecule, where known.
     pub fn warnings(&self, atom_count: usize, electrons: Option<i64>) -> Vec<String> {
         let mut warnings = Vec::new();
 
-        if self.task == OrcaTask::Scan {
+        if self.calculation() == OrcaTask::Scan {
             warnings.extend(self.scan_warnings(atom_count));
         }
 
@@ -1344,18 +1476,25 @@ impl OrcaParams {
         if self.uses_basis() && self.basis().is_empty() {
             warnings.push("No basis set is set.".to_owned());
         }
-        if matches!(
-            self.solvation,
-            Solvation::Alpb | Solvation::DdCosmo | Solvation::CpcmX
-        ) && !is_xtb(self.method())
+        let surff = is_surff(self.method());
+        if matches!(self.solvation, Solvation::DdCosmo | Solvation::CpcmX) && !is_xtb(self.method())
         {
             warnings.push(format!(
                 "{} solvation needs an xTB method.",
                 self.solvation.label()
             ));
         }
+        if self.solvation == Solvation::Alpb && !is_xtb(self.method()) && !surff {
+            warnings.push("ALPB solvation needs an xTB method, or SURFF.".to_owned());
+        }
+        if surff && !matches!(self.solvation, Solvation::None | Solvation::Alpb) {
+            warnings.push("SURFF supports ALPB solvation only.".to_owned());
+        }
 
-        if let Some(electrons) = electrons {
+        if self.task != OrcaTask::Qmmm
+            && !surff
+            && let Some(electrons) = electrons
+        {
             let electrons = electrons - self.charge as i64;
             let unpaired_odd = self.multiplicity % 2 == 0;
             if electrons < 0 {
@@ -1411,7 +1550,7 @@ impl OrcaParams {
 
     /// The file the run's final geometry is written to, if this task makes one.
     fn geometry_file(&self) -> Option<String> {
-        match self.task {
+        match self.calculation() {
             OrcaTask::Optimize | OrcaTask::OptFreq | OrcaTask::TransitionState => {
                 Some(format!("{BASE}.xyz"))
             }
@@ -1577,7 +1716,7 @@ impl OrcaJob {
                 "basis": if params.uses_basis() { params.basis() } else { String::new() },
                 "charge": params.charge,
                 "multiplicity": params.multiplicity,
-                "scan": (params.task == OrcaTask::Scan)
+                "scan": (params.calculation() == OrcaTask::Scan)
                     .then(|| params.scan.iter().map(ScanCoord::name).collect::<Vec<_>>()),
             }),
             geometry_file: params.geometry_file(),
@@ -1622,43 +1761,10 @@ pub(crate) fn create_results_dir(slug: &str) -> io::Result<PathBuf> {
     Ok(directory)
 }
 
-/// Cores requested by `%pal nprocs N` or a `PALn` keyword.
-fn requested_procs(input: &str) -> u32 {
-    static PAL_BLOCK: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"(?is)%pal\b.*?\bnprocs\s+(\d+)").unwrap());
-    static PAL_KEYWORD: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"(?im)^\s*!.*?\bPAL(\d+)\b").unwrap());
-
-    [&*PAL_BLOCK, &*PAL_KEYWORD]
-        .into_iter()
-        .flat_map(|re| re.captures_iter(input))
-        .filter_map(|caps| caps[1].parse().ok())
-        .max()
-        .unwrap_or(1)
-}
-
-/// An ORCA helper program beside the `orca` executable, following a symlink if needed.
-fn orca_program(orca: &Path, stem: &str) -> PathBuf {
-    let name = if cfg!(windows) {
-        format!("{stem}.exe")
-    } else {
-        stem.to_owned()
-    };
-
-    let program = orca.with_file_name(&name);
-    if !program.is_file()
-        && let Ok(real) = orca.canonicalize()
-    {
-        return real.with_file_name(&name);
-    }
-
-    program
-}
-
 /// Why ORCA can't run in parallel, if it can't. Parallel ORCA launches `*_mpi` programs through
 /// MPI.
 fn mpi_problem(orca: &Path) -> Option<String> {
-    let startup = orca_program(orca, "orca_startup_mpi");
+    let startup = helper_program(orca, "orca_startup_mpi");
     if !startup.is_file() {
         return Some(format!(
             "This ORCA build can't run in parallel: {} is missing. Install ORCA's MPI build, or \
@@ -1686,7 +1792,7 @@ fn mpi_problem(orca: &Path) -> Option<String> {
 }
 
 /// Without MPI, parallel ORCA fails at startup with an obscure error.
-fn check_mpi(orca: &Path, input: &str) -> io::Result<()> {
+pub(crate) fn check_mpi(orca: &Path, input: &str) -> io::Result<()> {
     if requested_procs(input) <= 1 {
         return Ok(());
     }
@@ -1694,6 +1800,27 @@ fn check_mpi(orca: &Path, input: &str) -> io::Result<()> {
     match mpi_problem(orca) {
         Some(problem) => Err(io::Error::other(problem)),
         None => Ok(()),
+    }
+}
+
+/// ORCA runs external xTB methods through `XTBEXE`. Point it at the managed xtb, unless it already
+/// names one that exists.
+fn set_xtb_executable(command: &mut Command, method: &str) {
+    if !is_external_xtb(method) {
+        return;
+    }
+    let current = std::env::var_os("XTBEXE");
+    if current.is_some_and(|path| Path::new(&path).is_file()) {
+        return;
+    }
+
+    let tool = if method.trim().eq_ignore_ascii_case("g-xtb") {
+        Tool::Gxtb
+    } else {
+        Tool::Xtb
+    };
+    if let Ok(xtb) = find_executable(tool) {
+        command.env("XTBEXE", xtb);
     }
 }
 
@@ -1718,7 +1845,7 @@ pub(super) fn run_in(
     control.set_directory(&directory);
 
     let input = directory.join(format!("{BASE}.inp"));
-    let output = directory.join(format!("{BASE}.out"));
+    let out_path = directory.join(format!("{BASE}.out"));
     fs::write(&input, &job.input)?;
 
     for file in &job.files {
@@ -1747,12 +1874,15 @@ pub(super) fn run_in(
     if job.summary["method"] == "XTB0" {
         super::xtb_qc::gfn0_data_path(&mut command);
     }
+    if let Some(method) = job.summary["method"].as_str() {
+        set_xtb_executable(&mut command, method);
+    }
 
     command
         .arg(input.file_name().unwrap())
         .current_dir(&directory);
 
-    let log = output.clone();
+    let log = out_path.clone();
     let watcher = ProgressWatcher::start(control, progress::Orca::default(), move || {
         Some(log.clone())
     });
@@ -1761,7 +1891,7 @@ pub(super) fn run_in(
         Tool::Orca,
         "a quantum chemistry calculation",
         Some(control),
-        Some(&output),
+        Some(&out_path),
     );
     drop(watcher);
     if control.is_abort_requested() {
@@ -1772,14 +1902,14 @@ pub(super) fn run_in(
         io::Error::other(format!("{message}\nRun files: {}", directory.display()))
     };
 
-    let text = fs::read_to_string(&output).unwrap_or_default();
-    let normal = text.contains("ORCA TERMINATED NORMALLY");
+    let text = fs::read_to_string(&out_path).unwrap_or_default();
+    let normal = output::terminated_normally(&text);
     if let Err(error) = execution {
-        let reason = orca_error(&text).unwrap_or_else(|| error.to_string());
+        let reason = output::error_message(&text).unwrap_or_else(|| error.to_string());
         return Err(with_run_files(reason));
     }
     if !normal {
-        let reason = orca_error(&text)
+        let reason = output::error_message(&text)
             .unwrap_or_else(|| "ORCA did not terminate normally; see input.out.".to_owned());
         return Err(with_run_files(reason));
     }
@@ -1795,7 +1925,7 @@ pub(super) fn run_in(
         && directory.join(format!("{BASE}.gbw")).is_file()
     {
         control.set_note("Exporting orbital coefficients");
-        let mut command = Command::new(orca_program(&executable, "orca_2mkl"));
+        let mut command = Command::new(helper_program(&executable, "orca_2mkl"));
         command.args([BASE, "-molden"]).current_dir(&directory);
         let export = run_tool_logged(
             &mut command,
@@ -1879,25 +2009,16 @@ pub(super) fn run_in(
 fn export_esp_cube(
     orca: &Path,
     directory: &Path,
-    output: &str,
+    text: &str,
     points: u32,
     control: &RunControl,
 ) -> io::Result<()> {
-    let version = output.lines().find_map(|line| {
-        let mut parts = line
-            .trim_start()
-            .strip_prefix("Program Version ")?
-            .split('.');
-        Some((
-            parts.next()?.parse::<u32>().ok()?,
-            parts.next()?.parse::<u32>().ok()?,
-        ))
-    });
-    if version.is_none_or(|version| version < (6, 1)) {
+    let version = output::version(text);
+    if version.is_none_or(|version| version < (6, 1, 0)) {
         return Err(io::Error::other("Requires ORCA 6.1 or newer."));
     }
 
-    let plot = orca_program(&orca, "orca_plot");
+    let plot = helper_program(&orca, "orca_plot");
     if !plot.is_file() {
         return Err(io::Error::other(
             "Could not find orca_plot next to the ORCA executable.",
@@ -1907,12 +2028,8 @@ fn export_esp_cube(
         return Err(io::Error::other("ORCA did not save a density file."));
     }
 
-    // Select SCF ESP, Cube format, grid dimensions, generate, and exit.
     let plot_input = directory.join("esp-plot.txt");
-    fs::write(
-        &plot_input,
-        format!("1\n43\n{BASE}.scfp\n5\n7\n4\n{points} {points} {points}\n11\n12\n"),
-    )?;
+    fs::write(&plot_input, output::esp_cube_plot_script(BASE, points))?;
     let plot_log = directory.join("esp-plot.log");
     let mut command = Command::new(plot);
     command.args(["input.gbw", "-i"]).current_dir(directory);
@@ -1948,26 +2065,6 @@ pub(crate) fn collect_files(path: &Path, files: &mut Vec<PathBuf>) -> io::Result
     Ok(())
 }
 
-/// ORCA's own explanation of a failure, from its output.
-fn orca_error(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let index = lines.iter().rposition(|line| {
-        let line = line.to_ascii_uppercase();
-        line.contains("ERROR") || line.contains("ABORTING") || line.contains("UNRECOGNIZED")
-    })?;
-    let start = index.saturating_sub(2);
-    let end = (index + 4).min(lines.len());
-
-    Some(
-        lines[start..end]
-            .iter()
-            .map(|line| line.trim())
-            .filter(|line| !line.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-}
-
 // ---------------------------------------------------------------------------------------------
 // Output parsing
 // ---------------------------------------------------------------------------------------------
@@ -1976,108 +2073,74 @@ fn orca_error(text: &str) -> Option<String> {
 pub fn parse_output(text: &str) -> Value {
     let mut details = json!({});
 
-    if let Some(energy) = last_number_after(text, "FINAL SINGLE POINT ENERGY") {
+    if let Some(energy) = output::final_energy(text) {
         details["energy_hartree"] = json!(energy);
     }
-    if let Some(dipole) = last_number_after(text, "Magnitude (Debye)") {
+    if let Some(dipole) = output::dipole_debye(text) {
         details["dipole_debye"] = json!(dipole);
     }
-    if let Some(g) = last_number_after(text, "Final Gibbs free energy") {
+    if let Some(g) = output::gibbs_free_energy(text) {
         details["gibbs_hartree"] = json!(g);
     }
-    if let Some((homo, lumo)) = frontier_orbitals(text) {
+    if let Some((homo, lumo)) = output::frontier_orbitals(text) {
         details["homo_ev"] = json!(homo);
         details["lumo_ev"] = json!(lumo);
     }
 
-    let mut charges = serde_json::Map::new();
-    for (scheme, header) in [
-        ("MBIS", "MBIS ANALYSIS"),
-        ("CHELPG", "CHELPG Charges"),
-        ("Hirshfeld", "HIRSHFELD ANALYSIS"),
-        ("Mulliken", "MULLIKEN ATOMIC CHARGES"),
-        ("Löwdin", "LOEWDIN ATOMIC CHARGES"),
-    ] {
-        if let Some((elements, values)) = atom_charges(text, header) {
-            charges.insert(
-                scheme.into(),
-                json!({ "elements": elements, "values": values }),
-            );
-        }
-    }
+    let charges: serde_json::Map<_, _> = output::all_charges(text)
+        .into_iter()
+        .map(|(scheme, c)| {
+            let value = json!({ "elements": c.elements, "values": c.values });
+            (scheme.to_owned(), value)
+        })
+        .collect();
     if !charges.is_empty() {
         details["charges"] = Value::Object(charges);
     }
-    let orders = mayer_bond_orders(text);
-    if !orders.is_empty() || text.contains("Mayer bond orders larger than") {
+    if let Some(orders) = output::mayer_bond_orders(text) {
         details["mayer_bond_orders"] = json!(orders);
     }
 
-    if let Some(modes) = frequencies(text) {
-        details["vibrational_modes"] = Value::Array(modes);
+    if let Some(modes) = output::vibrational_modes(text) {
+        let modes: Vec<_> = modes
+            .into_iter()
+            .map(|m| {
+                let mut mode = json!({
+                    "mode": m.mode,
+                    "frequency_cm1": m.frequency_cm1,
+                    "imaginary": m.imaginary,
+                });
+                if let Some(intensity) = m.ir_intensity_km_mol {
+                    mode["ir_intensity_km_mol"] = json!(intensity);
+                }
+
+                mode
+            })
+            .collect();
+        details["vibrational_modes"] = json!(modes);
     }
-    if let Some(images) = neb_path(text) {
-        details["neb_path"] = Value::Array(images);
+    if let Some(images) = output::neb_path(text) {
+        let images: Vec<_> = images
+            .into_iter()
+            .map(|i| {
+                json!({
+                    "image": i.image,
+                    "distance_angstrom": i.distance_angstrom,
+                    "energy_hartree": i.energy_hartree,
+                    "relative_kcal_mol": i.relative_kcal_mol,
+                    "marker": i.marker,
+                })
+            })
+            .collect();
+        details["neb_path"] = json!(images);
     }
 
     details
 }
 
-/// The NEB path's images, from the last path summary: each one's label (its index, or `TS`),
-/// distance along the path in Å where given, energy, energy relative to the first in kcal/mol, and
-/// marker, e.g. `CI`.
-fn neb_path(text: &str) -> Option<Vec<Value>> {
-    let mut images = Vec::new();
-
-    // A few header lines, then rows like `4  0.932  -14.40562  34.08  0.00057  0.00018 <= CI`.
-    // NEB-TS's summary has no distance column, and adds a `TS` row.
-    for line in last_section(text, "PATH SUMMARY")?.take(400) {
-        let (values, marker) = match line.split_once("<=") {
-            Some((values, marker)) => (values, marker.trim()),
-            None => (line, ""),
-        };
-        let mut words = values.split_whitespace();
-        let label = words.next().unwrap_or_default();
-        let numbers: Option<Vec<f64>> = words.map(|word| word.parse().ok()).collect();
-
-        let row = numbers.filter(|_| label == "TS" || label.parse::<u32>().is_ok());
-        let (distance, energy, relative) = match row.as_deref() {
-            Some(&[distance, energy, relative, _, _]) => (Some(distance), energy, relative),
-            Some(&[energy, relative, _, _]) => (None, energy, relative),
-            _ if images.is_empty() => continue,
-            _ => break,
-        };
-
-        images.push(json!({
-            "image": label,
-            "distance_angstrom": distance,
-            "energy_hartree": energy,
-            "relative_kcal_mol": relative,
-            "marker": marker,
-        }));
-    }
-
-    (!images.is_empty()).then_some(images)
-}
-
 /// Read the corrected scan energies and the geometry at their maximum.
-pub(crate) fn read_scan_results(directory: &Path, output: &str, details: &mut Value) {
-    let rows = fs::read_to_string(directory.join(format!("{BASE}.relaxscanact.dat")))
-        .ok()
-        .and_then(|scan| scan_rows(scan.lines()))
-        .or_else(|| {
-            let (_, summary) = output.rsplit_once("RELAXED SURFACE SCAN RESULTS")?;
-            let (_, table) =
-                summary.split_once("The Calculated Surface using the 'Actual Energy'")?;
-
-            let lines = table
-                .trim_start()
-                .lines()
-                .take_while(|line| !line.trim().is_empty());
-
-            scan_rows(lines)
-        });
-    let Some(rows) = rows else {
+pub(crate) fn read_scan_results(directory: &Path, text: &str, details: &mut Value) {
+    let Some(rows) = output::relaxed_scan(directory, BASE, text) else {
         return;
     };
 
@@ -2092,68 +2155,14 @@ pub(crate) fn read_scan_results(directory: &Path, output: &str, details: &mut Va
     details["scan"] = json!(rows);
 }
 
-/// A relaxed scan's points: each coordinate's value, then the energy in Eₕ.
-fn scan_rows<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Vec<Vec<f64>>> {
-    // Reject invalid rows so the numbering still matches the XYZ filenames.
-    let rows = lines
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            line.split_whitespace()
-                .map(|word| word.parse::<f64>().ok().filter(|value| value.is_finite()))
-                .collect::<Option<Vec<_>>>()
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let columns = rows.first()?.len();
-
-    (columns >= 2 && rows.iter().all(|row| row.len() == columns)).then_some(rows)
-}
-
-fn mayer_bond_orders(text: &str) -> Vec<(usize, usize, f32)> {
-    static ENTRY: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"B\(\s*(\d+)\s*-\s*[A-Za-z]+\s*,\s*(\d+)\s*-\s*[A-Za-z]+\s*\)\s*:\s*(\S+)")
-            .unwrap()
-    });
-    let Some(lines) = last_section(text, "Mayer bond orders larger than") else {
-        return Vec::new();
-    };
-
-    let mut orders = Vec::new();
-    for line in lines
-        .map(str::trim)
-        .skip_while(|line| line.is_empty())
-        .take_while(|line| line.starts_with("B("))
-    {
-        orders.extend(ENTRY.captures_iter(line).filter_map(|row| {
-            let a = row[1].parse().ok()?;
-            let b = row[2].parse().ok()?;
-            let value = row[3].parse::<f32>().ok()?;
-
-            (a != b && value.is_finite()).then_some((a, b, value))
-        }));
-    }
-
-    orders
-}
-
 fn write_output_geometry(text: &str, directory: &Path) -> io::Result<Option<PathBuf>> {
-    let Some(lines) = last_section(text, "CARTESIAN COORDINATES (ANGSTROEM)") else {
+    let Some(atoms) = output::final_coordinates(text) else {
         return Ok(None);
     };
-    let rows: Vec<_> = lines
-        .map(str::trim)
-        .skip_while(|line| line.is_empty() || line.chars().all(|c| c == '-'))
-        .take_while(|line| {
-            let mut fields = line.split_whitespace();
-            fields
-                .next()
-                .is_some_and(|name| Element::from_letter(name).is_ok())
-                && fields.clone().count() == 3
-                && fields.all(|value| value.parse::<f64>().is_ok_and(f64::is_finite))
-        })
+    let rows: Vec<_> = atoms
+        .iter()
+        .map(|(el, p)| format!("{el:<2} {:>14.8} {:>14.8} {:>14.8}", p.x, p.y, p.z))
         .collect();
-    if rows.is_empty() {
-        return Ok(None);
-    }
 
     let path = directory.join("geometry.xyz");
     fs::write(
@@ -2162,146 +2171,6 @@ fn write_output_geometry(text: &str, directory: &Path) -> io::Result<Option<Path
     )?;
 
     Ok(Some(path))
-}
-
-/// The first number on the last line containing `marker`, after the marker.
-pub(crate) fn last_number_after(text: &str, marker: &str) -> Option<f64> {
-    let line = text.lines().rev().find(|line| line.contains(marker))?;
-    let rest = &line[line.find(marker)? + marker.len()..];
-
-    rest.split_whitespace().find_map(|word| {
-        word.trim_matches(|c: char| c == ':' || c == '=')
-            .parse()
-            .ok()
-    })
-}
-
-/// The section after the last line containing `header`.
-pub(crate) fn last_section<'a>(text: &'a str, header: &str) -> Option<std::str::Lines<'a>> {
-    let start = text.rfind(header)?;
-    let mut lines = text[start..].lines();
-    lines.next();
-
-    Some(lines)
-}
-
-/// Per-atom charges from a table like `0 O : -0.33` or `0 O -0.29 0.00`, in the last section
-/// headed `header`.
-fn atom_charges(text: &str, header: &str) -> Option<(Vec<String>, Vec<f64>)> {
-    let mut elements = Vec::new();
-    let mut values = Vec::new();
-
-    for (i, line) in last_section(text, header)?.enumerate() {
-        let words: Vec<&str> = line.split_whitespace().filter(|w| *w != ":").collect();
-        let row = match words.as_slice() {
-            [index, element, value, ..] => index
-                .parse::<usize>()
-                .ok()
-                .filter(|index| *index == values.len())
-                .and_then(|_| {
-                    let element = element.trim_end_matches(':');
-                    element.chars().all(char::is_alphabetic).then_some(element)
-                })
-                .zip(value.parse::<f64>().ok()),
-            _ => None,
-        };
-
-        match row {
-            Some((element, value)) => {
-                elements.push(element.to_owned());
-                values.push(value);
-            }
-            None if !values.is_empty() || i > 30 => break,
-            None => {}
-        }
-    }
-
-    (!values.is_empty()).then_some((elements, values))
-}
-
-/// Non-zero vibrational modes, with IR intensities where ORCA reports them.
-fn frequencies(text: &str) -> Option<Vec<Value>> {
-    let mut modes = Vec::new();
-    let mut in_table = false;
-
-    // A few header lines, then rows like `6:  1630.17 cm**-1`.
-    for line in last_section(text, "VIBRATIONAL FREQUENCIES")?.take(1_000) {
-        let row = line.split_once(':').and_then(|(index, rest)| {
-            let index = index.trim().parse::<usize>().ok()?;
-            let frequency = rest.split_whitespace().next()?.parse::<f64>().ok()?;
-
-            Some((index, frequency, rest))
-        });
-
-        let Some((index, frequency, rest)) = row else {
-            if in_table {
-                break;
-            }
-            continue;
-        };
-        in_table = true;
-
-        if frequency.abs() > 1e-6 {
-            modes.push(json!({
-                "mode": index,
-                "frequency_cm1": frequency,
-                "imaginary": frequency < 0. || rest.contains("imaginary"),
-            }));
-        }
-    }
-
-    // `Mode freq eps Int …`, where Int is in km/mol.
-    if let Some(lines) = last_section(text, "IR SPECTRUM") {
-        for line in lines.take(modes.len() + 12) {
-            let words: Vec<&str> = line.split_whitespace().collect();
-            let [index, _, _, intensity, ..] = words.as_slice() else {
-                continue;
-            };
-            let (Ok(index), Ok(intensity)) = (
-                index.trim_end_matches(':').parse::<usize>(),
-                intensity.parse::<f64>(),
-            ) else {
-                continue;
-            };
-
-            if let Some(mode) = modes.iter_mut().find(|mode| mode["mode"] == index) {
-                mode["ir_intensity_km_mol"] = json!(intensity);
-            }
-        }
-    }
-
-    (!modes.is_empty()).then_some(modes)
-}
-
-/// HOMO and LUMO energies in eV, from the last orbital energy table. For unrestricted runs, the
-/// alpha orbitals.
-fn frontier_orbitals(text: &str) -> Option<(f64, f64)> {
-    let mut homo = None;
-
-    for line in last_section(text, "ORBITAL ENERGIES")? {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let [index, occupation, _, ev, ..] = words.as_slice() else {
-            if homo.is_some() {
-                break;
-            }
-            continue;
-        };
-        let (Ok(_), Ok(occupation), Ok(ev)) = (
-            index.parse::<usize>(),
-            occupation.parse::<f64>(),
-            ev.parse::<f64>(),
-        ) else {
-            continue;
-        };
-
-        if occupation > 0.5 {
-            homo = Some(ev);
-        } else if let Some(homo) = homo {
-            return Some((homo, ev));
-        }
-    }
-
-    None
 }
 
 /// Atom positions from an XYZ file's first frame.

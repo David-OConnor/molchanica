@@ -1,22 +1,34 @@
 use std::path::{Path, PathBuf};
 
 use bio_files::xtb::XtbOptimizer;
-use dynamics::{Integrator, TAU_TEMP_DEFAULT};
+use dynamics::{Integrator, TAU_TEMP_DEFAULT, params::gfnff::XtbMethod};
 use egui::{CollapsingHeader, ComboBox, TextEdit, Ui};
 
 use crate::{state::State, ui::num_field};
 
 pub(super) fn setup(state: &mut State, ui: &mut Ui) {
-    CollapsingHeader::new("XTB settings").show(ui, |ui| {
+    let method = state
+        .force_fields
+        .params
+        .as_ref()
+        .and_then(|p| p.gfnff())
+        .map(|set| set.method)
+        .unwrap_or_default();
+    let gfnff = method == XtbMethod::Gfnff;
+    let method_docs = match method {
+        XtbMethod::Gfnff => "https://xtb-docs.readthedocs.io/en/latest/gfnff.html",
+        XtbMethod::Gfn2 => "https://xtb-docs.readthedocs.io/en/latest/sp.html",
+        XtbMethod::Gxtb => crate::quantum_chem::xtb_qc::GXTB_DOCS,
+    };
+
+    let title = format!("{} settings", state.to_save.md.backend);
+    CollapsingHeader::new(title).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.hyperlink_to(
                 "xTB MD reference",
                 "https://xtb-docs.readthedocs.io/en/latest/md.html",
             );
-            ui.hyperlink_to(
-                "GFN-FF",
-                "https://xtb-docs.readthedocs.io/en/latest/gfnff.html",
-            );
+            ui.hyperlink_to(method.name(), method_docs);
             ui.hyperlink_to(
                 "Detailed input",
                 "https://xtb-docs.readthedocs.io/en/latest/xcontrol.html",
@@ -97,7 +109,8 @@ pub(super) fn setup(state: &mut State, ui: &mut Ui) {
             });
         });
 
-        CollapsingHeader::new("GFN-FF model and executable").show(ui, |ui| {
+        let model_title = format!("{} model and executable", method.name());
+        CollapsingHeader::new(model_title).show(ui, |ui| {
             crate::md::force_fields::gfnff_solvent_selector(state, ui, "xtb_alpb");
             let Some(set) = state
                 .force_fields
@@ -123,17 +136,23 @@ pub(super) fn setup(state: &mut State, ui: &mut Ui) {
                     ui,
                 );
             });
-            path_field(
-                ui,
-                "Parameter file:",
-                &mut set.parameter_file,
-                "Blank uses the built-in GFN-FF parameters.",
-            );
+            if gfnff {
+                path_field(
+                    ui,
+                    "Parameter file:",
+                    &mut set.parameter_file,
+                    "Blank uses the built-in GFN-FF parameters.",
+                );
+            }
             path_field(
                 ui,
                 "Executable:",
                 &mut set.executable,
-                "Blank uses the installed xTB or XTB_EXECUTABLE/PATH.",
+                if method == XtbMethod::Gxtb {
+                    "g-xTB's xtb build. Blank uses the installed g-xTB or GXTB_EXECUTABLE."
+                } else {
+                    "Blank uses the installed xTB or XTB_EXECUTABLE/PATH."
+                },
             );
             if set.total_charge != previous_charge
                 || set.parameter_file != previous_params
@@ -147,7 +166,12 @@ pub(super) fn setup(state: &mut State, ui: &mut Ui) {
         });
 
         let options = &mut state.volatile.md_local.xtb_options;
-        CollapsingHeader::new("Restraints and topology").show(ui, |ui| {
+        let header = if gfnff {
+            "Restraints and topology"
+        } else {
+            "Restraints"
+        };
+        CollapsingHeader::new(header).show(ui, |ui| {
             ui.label("Restraints ($constrain)");
             ui.add(
                 TextEdit::multiline(&mut options.restraints)
@@ -155,6 +179,10 @@ pub(super) fn setup(state: &mut State, ui: &mut Ui) {
                     .desired_rows(3)
                     .hint_text("e.g. distance: 1, 2, auto"),
             );
+            if !gfnff {
+                return;
+            }
+
             ui.label("Neighbor list overrides ($ffnb)");
             ui.add(
                 TextEdit::multiline(&mut options.neighbors)
@@ -203,7 +231,7 @@ fn optimizer_label(engine: XtbOptimizer) -> &'static str {
     }
 }
 
-fn path_field(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>, help: &str) {
+pub(super) fn path_field(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>, help: &str) {
     ui.horizontal_wrapped(|ui| {
         ui.label(label).on_hover_text(help);
         let id = ui.make_persistent_id(label);

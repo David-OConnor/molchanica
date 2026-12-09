@@ -117,8 +117,10 @@ pub fn md_setup(
             // ui.add_space(COL_SPACING / 2.);
 
             if ui.button("Save Cfg")
-                .on_hover_text(if state.to_save.md.backend == MdBackend::xTb {
+                .on_hover_text(if state.to_save.md.backend.is_xtb() {
                     "Save xTB geometry, MD settings, and command"
+                } else if state.to_save.md.backend == MdBackend::Orca {
+                    "Save the ORCA input, and its topology as a MOL file"
                 } else if using_gromacs_files(state) {
                     "Run grompp and save the processed GROMACS inputs"
                 } else {
@@ -138,6 +140,10 @@ pub fn md_setup(
                     state.ui.ff_params.gfnff_report = None;
                     state.ui.ff_params.gfnff_job = None;
                 }
+                if let Some(set) = state.force_fields.params.as_mut().and_then(|p| p.surff_mut()) {
+                    set.alpb_solvent = None;
+                    state.force_fields.invalidate();
+                }
 
                 let to_save_default = ToSave::default();
 
@@ -145,6 +151,7 @@ pub fn md_setup(
                 state.to_save.md.num_steps = to_save_default.md.num_steps;
                 state.volatile.md_local.gromacs_setup = Default::default();
                 state.volatile.md_local.xtb_options = Default::default();
+                state.volatile.md_local.orca_options = Default::default();
 
                 state.ui.md.sync(&state.to_save.md.config, state.to_save.md.dt);
             }
@@ -165,26 +172,26 @@ pub fn md_setup(
             ui.add_space(COL_SPACING / 2.);
             force_field_cfg(state, ui);
 
-            let gfnff = state.force_fields.family.is_gfnff();
-            let xtb_gfnff = state.force_fields.family == ForceFieldFamily::Gfnn;
+            let xtb_family = state.force_fields.family.is_xtb();
+            let xtb_program = state.force_fields.family.xtb_method().map(MdBackend::for_xtb_method);
+            let surff = state.force_fields.family == ForceFieldFamily::OrcaSurff;
 
             ui.add_space(COL_SPACING / 2.);
             ui.label("Backend:");
 
-            // GROMACS can't run GFN-FF.
+            // GROMACS can't run xTB families. Only ORCA runs SURFF, and it runs nothing else.
             let mut backends = vec![MdBackend::Dynamics];
-            if xtb_gfnff && state.force_fields.params.as_ref().and_then(|p| p.gfnff()).is_some() {
-                backends.push(MdBackend::xTb);
+            if let Some(program) = xtb_program
+                && state.force_fields.params.as_ref().and_then(|p| p.gfnff()).is_some()
+            {
+                backends.push(program);
             }
-            if !gfnff || state.volatile.md_local.gromacs_setup.uses_files() || using_native_mdp(state) {
+            if !xtb_family || state.volatile.md_local.gromacs_setup.uses_files() || using_native_mdp(state) {
                 backends.push(MdBackend::Gromacs);
             }
-
-            // todo: For now, we launch ORCA MD from the quantum chemistry window, but we may
-            // todo wish to move it here.
-            // if orca_available {
-            //     backends.push(MdBackend::Orca);
-            // }
+            if surff {
+                backends = vec![MdBackend::Orca];
+            }
 
             misc::wrap_together(ui, "md_backend", |ui| {
                 ComboBox::from_id_salt(523)
@@ -196,10 +203,10 @@ pub fn md_setup(
                         }
                     })
                     .response
-                    .on_hover_text(if xtb_gfnff {
-                        "Use the Dynamics integrator or xTB's native MD engine."
-                    } else if gfnff {
-                        "Native GFN-FF runs on the Dynamics integrator."
+                    .on_hover_text(if xtb_program.is_some() {
+                        "Use the Dynamics integrator, or the xTB program's MD (g-xTB's build for g-xTB)."
+                    } else if surff {
+                        "SURFF runs in ORCA 7."
                     } else {
                         "Select the MD engine. GROMACS requires an installed executable."
                     });
@@ -234,6 +241,24 @@ pub fn md_setup(
                 if ui.button(RichText::new("Abort xTB").color(Color32::LIGHT_RED)).clicked() {
                     run.cancel();
                 }
+            }
+            if let Some(run) = &state.volatile.thread_receivers.orca_md {
+                if run.stopping() {
+                    ui.label("Stopping ORCA after this step…");
+                } else if ui
+                    .button(RichText::new("Abort").color(Color32::LIGHT_RED))
+                    .on_hover_text("Stop after the current step. The trajectory so far loads.")
+                    .clicked()
+                {
+                    run.cancel();
+                }
+
+                ui.label(
+                    RichText::new(format!("ORCA MD running. Step {} of {}", run.step(), run.num_steps))
+                        .color(COLOR_HIGHLIGHT),
+                )
+                .on_hover_text("Includes minimization steps.");
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
             }
             if state.volatile.thread_receivers.gromacs_md_avail.is_some() {
                 ui.label("GROMACS running");
@@ -272,7 +297,7 @@ pub fn md_setup(
             ui.horizontal_wrapped(|ui| {
                 integrator_cfg(state, ui);
 
-                if !state.force_fields.family.is_gfnff() {
+                if !state.force_fields.family.is_system_potential() {
                     ui.add_space(COL_SPACING / 2.);
                     ui.label("Cutoffs (Å).").on_hover_text(help);
                     num_field(&mut state.to_save.md.config.coulomb_cutoff, "Coulomb:", 34, ui);
@@ -292,7 +317,8 @@ pub fn md_setup(
         }
         match state.to_save.md.backend {
             MdBackend::Gromacs => super::md_gromacs::setup(state, ui),
-            MdBackend::xTb => super::md_xtb::setup(state, ui),
+            MdBackend::xTb | MdBackend::Gxtb => super::md_xtb::setup(state, ui),
+            MdBackend::Orca => super::md_orca::setup(state, ui),
             _ => (),
         }
 
@@ -506,9 +532,10 @@ fn run_picker(
 
 /// Section for integrator config, various modelling parameters etc
 fn integrator_cfg(state: &mut State, ui: &mut Ui) {
-    let gfnff = state.force_fields.family.is_gfnff();
+    let xtb_family = state.force_fields.family.is_system_potential();
 
-    if state.to_save.md.backend == MdBackend::xTb {
+    // These use their own integrators; their thermostats are in their settings.
+    if (state.to_save.md.backend.is_xtb() || state.to_save.md.backend == MdBackend::Orca) {
         preparation_cfg(state, ui);
 
         return;
@@ -562,7 +589,7 @@ fn integrator_cfg(state: &mut State, ui: &mut Ui) {
 
     ui.add_space(COL_SPACING / 2.);
 
-    if gfnff {
+    if xtb_family {
         ui.label("H: Flexible");
     } else {
         let help_text =
@@ -600,9 +627,7 @@ fn integrator_cfg(state: &mut State, ui: &mut Ui) {
 }
 
 fn preparation_cfg(state: &mut State, ui: &mut Ui) {
-    let gfnff = state.force_fields.family.is_gfnff();
-
-    if gfnff {
+    if state.force_fields.family.is_system_potential() {
         crate::md::force_fields::gfnff_solvent_selector(state, ui, "md_gfnff_solvent");
     } else if using_saved_inputs(state) {
         ui.label("Solvent from saved structure");
@@ -646,10 +671,12 @@ fn preparation_cfg(state: &mut State, ui: &mut Ui) {
 }
 
 pub(super) fn time_step(state: &mut State, ui: &mut Ui) {
-    let help = if state.to_save.md.backend == MdBackend::xTb {
+    let help = if state.to_save.md.backend.is_xtb() {
         "xTB time step in ps. xTB recommends 0.002 ps with a hydrogen mass of 4 u and SHAKE off."
-    } else if state.force_fields.family.is_gfnff() {
-        "Simulation time step in picoseconds. GFN-FF H bonds are flexible; large steps may be unstable."
+    } else if state.to_save.md.backend == MdBackend::Orca {
+        "ORCA time step in ps. H bonds are flexible; ORCA's default is 0.0005 ps."
+    } else if state.force_fields.family.is_xtb() {
+        "Simulation time step in picoseconds. H bonds are flexible; large steps may be unstable."
     } else {
         "Simulation time step in picoseconds."
     };
@@ -670,8 +697,8 @@ pub(super) fn show_runtime(ui: &mut Ui, steps: f64, dt: f64) {
 }
 
 pub(super) fn relax(state: &mut State, ui: &mut Ui) {
-    let xtb_restart = state.to_save.md.backend == MdBackend::xTb
-        && state.volatile.md_local.xtb_options.restart.is_some();
+    let xtb_restart =
+        state.to_save.md.backend.is_xtb() && state.volatile.md_local.xtb_options.restart.is_some();
     relax_checkbox(&mut state.to_save.md.config, !xtb_restart, ui);
 }
 
@@ -697,8 +724,14 @@ fn temp_pressure(state: &mut State, ui: &mut Ui) {
     ui.label(RichText::new("Ambient:").color(Color32::WHITE));
     ui.add_space(COL_SPACING / 2.);
 
-    if state.to_save.md.backend == MdBackend::xTb {
+    if state.to_save.md.backend.is_xtb() {
         super::md_xtb::temperature(state, ui);
+        ui.label("Nonperiodic");
+
+        return;
+    }
+    if state.to_save.md.backend == MdBackend::Orca {
+        super::md_orca::temperature(state, ui);
         ui.label("Nonperiodic");
 
         return;
@@ -782,7 +815,7 @@ fn temp_pressure(state: &mut State, ui: &mut Ui) {
     // ui.checkbox(&mut state.to_save.md.config.zero_com_drift, "Zero drift")
     //     .on_hover_text("Zero the center-of-mass of items in the simulation.");
 
-    if state.force_fields.family.is_gfnff() {
+    if state.force_fields.family.is_system_potential() {
         ui.label("Nonperiodic; no barostat");
 
         return;
@@ -1033,7 +1066,7 @@ fn alchemical_cfg(state: &mut State, ui: &mut Ui) {
 }
 
 fn output_control(state: &mut State, ui: &mut Ui) {
-    if state.to_save.md.backend == MdBackend::xTb {
+    if (state.to_save.md.backend.is_xtb() || state.to_save.md.backend == MdBackend::Orca) {
         xtb_frame_interval(state, ui);
 
         return;

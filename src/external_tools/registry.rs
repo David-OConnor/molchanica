@@ -729,8 +729,8 @@ pub static REGISTRY: &[ToolSpec] = &[
         version_marker: "O   R   C   A",
         slow_probe: false,
     },
-    // Runs GFN-FF MD (see `force_fields`), and GFN-xTB in the quantum chemistry window (see
-    // `xtb_qc`).
+    // Runs GFN-FF and GFN2-xTB MD (see `force_fields`), and GFN-xTB in the quantum chemistry
+    // window (see `xtb_qc`).
     ToolSpec {
         tool: Tool::Xtb,
         catalog_slug: "xtb",
@@ -748,7 +748,8 @@ pub static REGISTRY: &[ToolSpec] = &[
         version_marker: "xtb version",
         slow_probe: false,
     },
-    // g-xTB, and its older GFNn-xTB, in the quantum chemistry window; see `xtb_qc`. Never from
+    // g-xTB, and its older GFNn-xTB, in the quantum chemistry window (see `xtb_qc`), and g-xTB MD
+    // (see `force_fields`). Never from
     // `PATH`, where `xtb` is xTB's.
     ToolSpec {
         tool: Tool::Gxtb,

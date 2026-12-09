@@ -74,7 +74,7 @@ Allows one-click installation of external tools. Click the **Tools button** in t
 - View the structure of proteins and small molecules
 - Create figures for publication
 - Pymol-like selection syntax
-- Molecular dynamics, using Amber, OPLS, or GFN-FF force fields, and the OPC water model
+- Molecular dynamics, using Amber, OPLS, GFN-FF, or [SURFF](https://www.faccts.de/docs/orca/7.0/manual/contents/modelchemistries/surff.html#sec-modelchemistries-surff) force fields
 - Run [GROMACS](https://www.gromacs.org/) MD, and view trajectories using the same GUI as our native MD
 - Run [ORCA](https://www.faccts.de/orca/), [Psi4](https://psicode.org/), and [xTB](https://xtb-docs.readthedocs.io/en/latest/) quantum chemistry procedures on molecules
 - Run structure prediction with [OpenFold3](https://github.com/aqlaboratory/openfold-3), [OpenDDE](https://github.com/aurekaresearch/OpenDDE), [Boltz-2](https://github.com/jwohlwend/boltz), and [Chai-1](https://github.com/chaidiscovery/chai-lab)
@@ -125,7 +125,7 @@ If an Nvidia GPU of at least RTX 3 series is available, molecular dynamics via t
 For CPU computations, we split execution across CPU cores using thread pools, and use SIMD instructions. It uses all cores available, and either 512-bit, or 256-bit SIMD instructions, depending on CPU capability. External tools written in C++ tend to use an *MP* library (e.g. *OpenMP*) to perform this thread pooling.
 
 ## Molecular dynamics
-This application integrates classical molecular dynamics setup and playback into the GUI. For details, see [the documentation](https://www.athanorlab.com/docs/md.html). It can use its [native backend]([Dynamics rust library](https://github.com/david-oconnor/dynamics)), [GROMACS](https://manual.gromacs.org/), or [xTB](https://github.com/grimme-lab/xtb), and can automatically install those backends. It uses AMBER, CHARMM, OPLS, or GFN-FF force fields, with automatic parameterization. The [Dynamics readme](https://github.com/David-OConnor/dynamics/blob/main/README.md) is a good reference for that backend, and MD in general. Reference the [GROMACS Manual] and [xTB documentation](https://xtb-docs.readthedocs.io/en/latest/) for those backends respectively.
+This application integrates classical molecular dynamics setup and playback into the GUI. For details, see [the documentation](https://www.athanorlab.com/docs/md.html). It can use its [native backend]([Dynamics rust library](https://github.com/david-oconnor/dynamics)), [GROMACS](https://manual.gromacs.org/), or [xTB](https://github.com/grimme-lab/xtb), and can automatically install those backends. It uses AMBER, CHARMM, OPLS, GFN-FF, or SURFF force fields, with automatic parameterization. The [Dynamics readme](https://github.com/David-OConnor/dynamics/blob/main/README.md) is a good reference for that backend, and MD in general. Reference the [GROMACS Manual] and [xTB documentation](https://xtb-docs.readthedocs.io/en/latest/) for those backends respectively.
 
 It supports running MD directly on the following molecule types:
 
