@@ -17,9 +17,9 @@ use super::{
 use crate::{
     drug_design::binding::{self, PoseReport, PredictionOptions, PredictionRequest},
     external_tools::remote::ComputeTarget,
-    protein_alignment,
     selection::{MoleculeAtoms, Selection, expression},
     state::State,
+    superposition,
     util::{RedrawFlags, handle_err},
 };
 
@@ -210,7 +210,7 @@ pub(super) fn editor(
         if old_protein != editor.protein {
             editor.chain = protein_i
                 .and_then(|i| {
-                    protein_alignment::chains(&state.peptides[i])
+                    superposition::protein::chains(&state.peptides[i])
                         .first()
                         .map(|c| c.0)
                 })
@@ -223,7 +223,7 @@ pub(super) fn editor(
                 .into();
         }
         if let Some(i) = protein_i {
-            let chains = protein_alignment::chains(&state.peptides[i]);
+            let chains = superposition::protein::chains(&state.peptides[i]);
             if editor.chain.is_none() && !chains.iter().any(|c| c.0.is_none()) {
                 editor.chain = chains.first().and_then(|c| c.0);
             }

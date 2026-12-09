@@ -7,7 +7,6 @@ mod flex_lists;
 pub mod mol_db;
 pub(crate) mod move_to;
 pub mod pharmacophore;
-pub mod protein_comparison;
 pub mod protein_design;
 mod protein_res_management;
 pub(in crate::ui) mod quantum_chem;
@@ -18,6 +17,7 @@ mod reactions_synthesis;
 pub mod recent_files;
 pub mod selections;
 mod settings;
+pub mod superposition;
 pub(crate) mod tool_runner;
 
 use std::{
@@ -28,20 +28,14 @@ use std::{
 use bio_apis::{amber_geostd, rcsb};
 use egui::{Color32, Context, Id, Pos2, RichText, ScrollArea, TextEdit, Ui, Window};
 use graphics::{EngineUpdates, Scene};
-use lin_alg::f64::Vec3;
-use mol_defs::molecules::{
-    MolGenericRef, MolType,
-    common::{MolVisibility, MoleculeCommon},
-};
+use mol_defs::molecules::{MolGenericRef, common::MoleculeCommon};
 use tool_runner::{ToolWindowKind, tool_window};
 
 use crate::{
-    button, cam,
-    cam::{MolCameraTarget, move_cam_to_mol},
+    button,
     external_tools::remote::{self, ComputeTarget},
     file_io::download_mols::load_atom_coords_rcsb,
     label,
-    mol_alignment::run_alignment,
     screening::screen_by_alignment,
     state::{MetadataTarget, State},
     ui::{
@@ -119,12 +113,12 @@ pub(in crate::ui) fn load_popups(
         crate::threads::start_builtin_mol_db_load(state);
     }
     binding::poll(state, ui);
-    protein_comparison::poll(state, ui, redraw);
-    if state.ui.popup.protein_comparison {
-        state.ui.popup.protein_comparison = show_popup(
-            popup("Protein superposition and comparison").default_width(760.),
+    superposition::poll(state, ui, redraw);
+    if state.ui.popup.superposition {
+        state.ui.popup.superposition = show_popup(
+            popup("Superposition and comparison").default_width(760.),
             ui.ctx(),
-            |ui| protein_comparison::editor(state, scene, ui, redraw, updates),
+            |ui| superposition::editor(state, scene, ui, redraw, updates),
         );
     }
     if state.ui.popup.selections {
@@ -200,13 +194,6 @@ pub(in crate::ui) fn load_popups(
         });
         state.ui.popup.show_associated_structures &= open;
     }
-
-    if state.ui.popup.alignment {
-        let open = show_popup(popup("Molecule alignment"), ui.ctx(), |ui| {
-            alignment(state, scene, &mut redraw.ligand, updates, ui);
-        });
-        state.ui.popup.alignment &= open;
-    };
 
     if state.ui.popup.alignment_screening {
         let open = show_popup(popup("Alignment screening"), ui.ctx(), |ui| {
@@ -893,120 +880,6 @@ fn metadata_editor(
         }
 
         result.metadata = Some(metadata);
-    }
-}
-
-fn alignment(
-    state: &mut State,
-    scene: &mut Scene,
-    redraw_lig: &mut bool,
-    engine_updates: &mut EngineUpdates,
-    ui: &mut Ui,
-) {
-    ui.label("Alignment:");
-
-    if !state.volatile.alignment.results.is_empty() {
-        let res = &state.volatile.alignment.results[0];
-        ui.label("Results:");
-
-        label!(
-            ui,
-            format!(
-                "Score: {:.2} E template: {:.2} E query: {:.2} Vol: {:.2}",
-                res.score, res.avg_potential_e_template, res.avg_potential_e_query, res.volume
-            ),
-            Color32::WHITE
-        );
-    }
-
-    ui.add_space(ROW_SPACING);
-
-    ui.horizontal(|ui| {
-        let help_text = "If selected, the template atom will be allowed to take on different \
-                conformations based on its rotatable bonds. If not, only the query molecule will \
-                be flexible.";
-
-        ui.label("Treat the template molecule as flexible.")
-            .on_hover_text(help_text);
-        ui.checkbox(&mut state.volatile.alignment.flexible_template, "")
-            .on_hover_text(help_text);
-    });
-
-    ui.add_space(ROW_SPACING);
-
-    for (i, mol) in state.ligands.iter().enumerate() {
-        let mta = &mut state.volatile.alignment.mols_to_align;
-
-        let selected_pos = mta.iter().position(|&x| x == i);
-        let color = if selected_pos.is_some() {
-            COLOR_ACTIVE
-        } else {
-            COLOR_INACTIVE
-        };
-
-        if ui
-            .button(RichText::new(mol.common.name(Some(&mol.idents))).color(color))
-            .clicked()
-        {
-            match selected_pos {
-                Some(pos) => {
-                    // Toggle off.
-                    mta.swap_remove(pos);
-                }
-                None => {
-                    // Toggle on (cap at 2, avoid duplicates).
-                    match mta.len() {
-                        0 | 1 => mta.push(i),
-                        _ => {
-                            // Keep the most recent selection and add this as the newest:
-                            // [old, recent] -> [recent, i]
-                            mta[0] = mta[1];
-                            mta[1] = i;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    ui.add_space(ROW_SPACING);
-    ui.separator();
-
-    if state.volatile.alignment.mols_to_align.len() == 2 && ui.button("Run alignment").clicked() {
-        run_alignment(state, &mut false);
-
-        // Set visualization settings to view the result.
-        state.ligands[state.volatile.alignment.mols_to_align[0]]
-            .common
-            .visibility = MolVisibility::Visible;
-
-        state.ligands[state.volatile.alignment.mols_to_align[1]]
-            .common
-            .visibility = MolVisibility::Visible;
-
-        state.ui.color_by_mol = true;
-
-        for (i, mol) in state.ligands.iter_mut().enumerate() {
-            // Required to make our snapshots work, in the current implementation.
-            mol.common.selected_for_md = if i == state.volatile.alignment.mols_to_align[1] {
-                Some(1)
-            } else {
-                None
-            };
-        }
-
-        *redraw_lig = true;
-
-        let i_mol = state.volatile.alignment.mols_to_align[0];
-        move_cam_to_mol(
-            MolCameraTarget::new(&state.ligands[i_mol].common, (MolType::Ligand, i_mol)),
-            &mut state.ui.cam_snapshot,
-            scene,
-            &mut state.volatile.orbit_center,
-            Vec3::new_zero(),
-            engine_updates,
-        );
-        cam::set_fog(state, &mut scene.camera);
     }
 }
 

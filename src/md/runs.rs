@@ -14,7 +14,10 @@ use bio_files::{
         gro::Gro,
         top_parse::{TopAtomType, TopMoleculeType},
     },
-    xtb::{MD_RESTART_INPUT, XtbMdOptions, XtbOptimizer, read_trajectory_stepped},
+    xtb::{
+        MD_RESTART_INPUT, XtbMdMethod, XtbMdOptions, XtbOptimizer, XtbSolvent, XtbSolventModel,
+        read_trajectory_stepped,
+    },
     xyz::Xyz,
 };
 use dynamics::{ForceFieldFamily, Integrator, MdConfig, snapshot::Snapshot};
@@ -50,6 +53,7 @@ pub struct RecentRun {
 pub enum RunInputs {
     Gromacs(Box<crate::md::gromacs::Setup>),
     Xtb {
+        method: XtbMdMethod,
         geometry: Vec<AtomGeneric>,
         mols: Vec<(dynamics::FfMolType, MoleculeCommon, usize)>,
     },
@@ -59,8 +63,15 @@ impl RunInputs {
     pub fn backend(&self) -> MdBackend {
         match self {
             Self::Gromacs(_) => MdBackend::Gromacs,
-            Self::Xtb { .. } => MdBackend::xTb,
+            Self::Xtb { method, .. } => xtb_backend(*method),
         }
+    }
+}
+
+fn xtb_backend(method: XtbMdMethod) -> MdBackend {
+    match method {
+        XtbMdMethod::Gxtb => MdBackend::Gxtb,
+        _ => MdBackend::xTb,
     }
 }
 
@@ -69,6 +80,7 @@ pub fn running(state: &State) -> bool {
     md.running()
         || md.launching
         || state.volatile.thread_receivers.xtb_md.is_some()
+        || state.volatile.thread_receivers.orca_md.is_some()
         || state.volatile.thread_receivers.gromacs_md_avail.is_some()
 }
 
@@ -241,8 +253,9 @@ struct LoadedRun {
 }
 
 struct XtbSettings {
+    method: XtbMdMethod,
     charge: Option<f64>,
-    solvent: Option<String>,
+    solvent: Option<XtbSolvent>,
     options: XtbMdOptions,
 }
 
@@ -866,6 +879,9 @@ fn xtb_traj_dims(path: &Path, velocities: bool) -> io::Result<(usize, usize)> {
 
 fn load_xtb(dir: &Path, max_gb: f32) -> io::Result<LoadedRun> {
     let (cfg, steps, dt, settings) = xtb_config(dir)?;
+    let method = settings
+        .as_ref()
+        .map_or(XtbMdMethod::Gfnff, |set| set.method);
     let interval = cfg.snapshot_handlers.memory.unwrap_or(1) as f64 * f64::from(dt);
     let path = dir.join("xtb.trj");
     let velocities = settings.as_ref().is_some_and(|set| set.options.velocities);
@@ -960,6 +976,7 @@ fn load_xtb(dir: &Path, max_gb: f32) -> io::Result<LoadedRun> {
     let inputs = geometry
         .filter(|_| settings.is_some())
         .map(|xyz| RunInputs::Xtb {
+            method,
             geometry: xyz.atoms,
             mols: mol_set
                 .mols
@@ -977,7 +994,7 @@ fn load_xtb(dir: &Path, max_gb: f32) -> io::Result<LoadedRun> {
                 .collect(),
         });
     Ok(LoadedRun {
-        backend: MdBackend::xTb,
+        backend: xtb_backend(method),
         trajectory,
         snapshots,
         mol_set,
@@ -1051,7 +1068,13 @@ fn xtb_config(dir: &Path) -> io::Result<(MdConfig, u32, f32, Option<XtbSettings>
     if steps > f64::from(u32::MAX) || steps < 1. {
         return Err(io::Error::other("Invalid xTB MD run length."));
     }
-    let mut cfg = MdConfig::for_family(ForceFieldFamily::Gfnn);
+    let method = XtbMdMethod::from_command(&cmd);
+    let family = match method {
+        XtbMdMethod::Gfnff => ForceFieldFamily::Gfnn,
+        XtbMdMethod::Gfn2 => ForceFieldFamily::Gfn2,
+        XtbMdMethod::Gxtb => ForceFieldFamily::Gxtb,
+    };
+    let mut cfg = MdConfig::for_family(family);
     cfg.temp_target = number("temp", 298.15)? as f32;
     let nvt = flag("nvt", true);
     cfg.integrator = Integrator::VerletVelocity {
@@ -1097,8 +1120,9 @@ fn xtb_config(dir: &Path) -> io::Result<(MdConfig, u32, f32, Option<XtbSettings>
                 .ok()
         });
     let settings = XtbSettings {
+        method,
         charge,
-        solvent: arg(&["--alpb"]).map(str::to_owned),
+        solvent: XtbSolvent::from_command(&cmd),
         options,
     };
 
@@ -1123,12 +1147,13 @@ impl LoadedRun {
         let has_settings =
             self.config.is_some() || matches!(&self.inputs, Some(RunInputs::Gromacs(_)));
 
-        if let Some((cfg, steps, dt)) = self.config
+        if let Some((mut cfg, steps, dt)) = self.config
             && !matches!(&self.inputs, Some(RunInputs::Gromacs(_)))
         {
             state
                 .select_force_field(cfg.ff_family)
                 .map_err(io::Error::other)?;
+            cfg.ff_family = state.force_fields.family;
             state.to_save.md.config = cfg;
             state.to_save.md.backend = self.backend;
             state.to_save.md.num_steps = steps;
@@ -1145,6 +1170,14 @@ impl LoadedRun {
         }
         if let Some(settings) = self.xtb_options {
             state.volatile.md_local.xtb_options = settings.options;
+            let alpb = settings
+                .solvent
+                .as_ref()
+                .filter(|s| s.model == XtbSolventModel::Alpb)
+                .map(|s| s.name.clone());
+            state.volatile.md_local.gxtb_solvent = settings
+                .solvent
+                .filter(|s| s.model != XtbSolventModel::Alpb);
             if let Some(set) = state
                 .force_fields
                 .params
@@ -1152,7 +1185,7 @@ impl LoadedRun {
                 .and_then(|p| p.gfnff_mut())
             {
                 set.total_charge = settings.charge;
-                set.alpb_solvent = settings.solvent;
+                set.alpb_solvent = alpb;
                 set.parameter_file = named(dir, &[".param_gfnff.xtb"]);
                 state.force_fields.invalidate();
             }

@@ -23,10 +23,19 @@ use mol_defs::{
 use rayon::prelude::*;
 
 use crate::{
-    mol_alignment::{RING_ALIGN_ROT_COUNT_QUICK, make_initial_alignment},
     mol_db::{DbSource, ParquetMolDb},
     state::ComputationGuard,
+    superposition::small::screen_score,
 };
+
+/// Rotation steps about each overlaid feature axis, when screening by alignment. Low, for speed.
+const SCREEN_ROT_STEPS: u16 = 60;
+
+/// Alignment-screening results, for the UI.
+#[derive(Clone, Debug, Default)]
+pub struct StateAlignment {
+    pub mols_passed_screening: Vec<MoleculeSmall>,
+}
 
 // We load molecules from disk in batches, to prevent using too much memory. We use
 // atom count as a proxy; better than molecule count, but perhaps not as regular as bytes.
@@ -62,12 +71,10 @@ pub fn screen_by_alignment(
             continue;
         }
 
-        let init_alignments =
-            make_initial_alignment(mol_template, mol_q, RING_ALIGN_ROT_COUNT_QUICK);
-
-        // Assume sorted by score already.
-        if !init_alignments.is_empty() && init_alignments[0].score <= score_thresh {
-            res.push((i, init_alignments[0].score));
+        if let Some(score) = screen_score(mol_template, mol_q, SCREEN_ROT_STEPS)
+            && score <= score_thresh
+        {
+            res.push((i, score));
         }
     }
 

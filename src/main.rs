@@ -47,7 +47,6 @@ mod external_tools;
 mod gizmo;
 mod lod_generalization;
 mod md;
-mod mol_alignment;
 mod mol_db;
 mod mol_diagrams;
 mod mol_editor;
@@ -57,7 +56,6 @@ mod nucleic_acid_creation;
 mod peptide_creation;
 mod peptide_ligands;
 mod properties;
-mod protein_alignment;
 mod quantum_chem;
 mod reactions;
 #[cfg(feature = "synthesis")]
@@ -67,6 +65,7 @@ mod selection;
 #[cfg(feature = "sonification")]
 mod sonification;
 mod state;
+mod superposition;
 #[cfg(test)]
 mod tests;
 mod therapeutic_misc;

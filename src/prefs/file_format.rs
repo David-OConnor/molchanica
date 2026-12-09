@@ -386,6 +386,7 @@ impl MdBackend {
             Self::Gromacs => 1,
             Self::Orca => 2,
             Self::xTb => 3,
+            Self::Gxtb => 4,
         }
     }
     fn from_u8(v: u8) -> Self {
@@ -394,6 +395,7 @@ impl MdBackend {
             1 => Self::Gromacs,
             2 => Self::Orca,
             3 => Self::xTb,
+            4 => Self::Gxtb,
             _ => Self::default(),
         }
     }

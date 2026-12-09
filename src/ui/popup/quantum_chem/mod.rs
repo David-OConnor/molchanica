@@ -7,6 +7,7 @@ pub(super) mod axtb;
 pub(super) mod bond_orders;
 pub(super) mod hartree;
 pub(super) mod orca;
+mod qmmm;
 pub(super) mod rustiq;
 pub(super) mod xtb;
 
@@ -86,6 +87,8 @@ const NO_MD_MOLS: &str = "No molecules are selected for MD. Select them with MD 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum GeometryFrom {
     Active,
+    Protein(usize),
+    ProteinLigand(usize, usize),
     /// Every molecule selected for MD, at their current positions.
     MdSelection,
 }
@@ -96,6 +99,7 @@ pub(super) enum QcRequest {
     FormGeometry(GeometryFrom),
     /// Put these molecules' atoms in the ORCA geometry.
     OrcaGeometry(GeometryFrom),
+    OrcaBuildForceField,
     /// Put these molecules' atoms in the ORCA NEB product, or a file its input refers to.
     OrcaAtoms(orca::GeometrySlot, GeometryFrom),
     /// Write the ORCA input text from its parameters.
@@ -214,6 +218,18 @@ pub(super) fn window(
     ui.separator();
 
     let sources = orca::GeometrySources {
+        ligands: state
+            .ligands
+            .iter()
+            .enumerate()
+            .map(|(i, l)| mol_name(state, &(MolType::Ligand, i, &l.common)))
+            .collect(),
+        proteins: state
+            .peptides
+            .iter()
+            .enumerate()
+            .map(|(i, p)| mol_name(state, &(MolType::Peptide, i, &p.common)))
+            .collect(),
         active: active_mol(state).map(|mol| summary(state, &[mol])),
         md: Some(md_mols(state))
             .filter(|mols| !mols.is_empty())
@@ -270,10 +286,15 @@ fn recent_runs(window: &mut ToolWindow, ui: &mut Ui) {
 }
 
 /// Each atom's element and current position.
-fn atom_positions(common: &MoleculeCommon) -> impl Iterator<Item = (Element, Vec3)> + '_ {
+fn atom_positions<'a>(
+    state: &'a State,
+    entry: MolRef<'a>,
+) -> impl Iterator<Item = (Element, Vec3)> + 'a {
+    let common = entry.2;
     let absolute = common.atom_posits.len() == common.atoms.len();
 
-    common.atoms.iter().enumerate().map(move |(i, atom)| {
+    visible_indices(state, entry).map(move |i| {
+        let atom = &common.atoms[i];
         let posit = if absolute {
             common.atom_posits[i]
         } else {
@@ -341,8 +362,11 @@ fn ensemble_name(state: &State, mols: &[MolRef]) -> String {
 }
 
 /// The sum of the atoms' partial charges, where every atom has one.
-fn charge_sum(mols: &[MolRef]) -> Option<f32> {
-    let atoms = || mols.iter().flat_map(|(_, _, mol)| &mol.atoms);
+fn charge_sum(state: &State, mols: &[MolRef]) -> Option<f32> {
+    let atoms = || {
+        mols.iter()
+            .flat_map(|&m| visible_indices(state, m).map(move |i| &m.2.atoms[i]))
+    };
 
     atoms()
         .map(|atom| atom.partial_charge)
@@ -350,10 +374,33 @@ fn charge_sum(mols: &[MolRef]) -> Option<f32> {
         .filter(|_| atoms().next().is_some())
 }
 
+fn visible_indices<'a>(
+    state: &'a State,
+    (kind, index, mol): MolRef<'a>,
+) -> impl Iterator<Item = usize> + 'a {
+    let peptide = (kind == MolType::Peptide).then(|| &state.peptides[index]);
+
+    (0..mol.atoms.len()).filter(move |&i| {
+        peptide
+            .and_then(|p| mol.atoms[i].chain.and_then(|c| p.chains.get(c)))
+            .is_none_or(|chain| chain.visible)
+    })
+}
+
 fn summary(state: &State, mols: &[MolRef]) -> orca::MolSummary {
     orca::MolSummary {
         name: ensemble_name(state, mols),
-        atom_count: mols.iter().map(|(_, _, mol)| mol.atoms.len()).sum(),
+        atom_count: mols
+            .iter()
+            .map(|&m| {
+                if m.0 == MolType::Peptide && state.peptides[m.1].chains.iter().any(|c| !c.visible)
+                {
+                    visible_indices(state, m).count()
+                } else {
+                    m.2.atoms.len()
+                }
+            })
+            .sum(),
     }
 }
 
@@ -367,21 +414,51 @@ struct Geometry {
     charge_sum: Option<f32>,
 }
 
-fn geometry(state: &State, from: GeometryFrom) -> Result<Geometry, &'static str> {
-    let mols = match from {
+fn geometry_mols(state: &State, from: GeometryFrom) -> Vec<MolRef<'_>> {
+    match from {
         GeometryFrom::Active => active_mol(state).into_iter().collect(),
+        GeometryFrom::Protein(i) => state
+            .peptides
+            .get(i)
+            .map(|p| (MolType::Peptide, i, &p.common))
+            .into_iter()
+            .collect(),
+        GeometryFrom::ProteinLigand(pi, li) => {
+            match (state.peptides.get(pi), state.ligands.get(li)) {
+                (Some(p), Some(l)) => vec![
+                    (MolType::Peptide, pi, &p.common),
+                    (MolType::Ligand, li, &l.common),
+                ],
+                _ => Vec::new(),
+            }
+        }
         GeometryFrom::MdSelection => md_mols(state),
-    };
+    }
+}
+
+fn geometry(state: &State, from: GeometryFrom) -> Result<Geometry, &'static str> {
+    let mols = geometry_mols(state, from);
 
     if mols.is_empty() {
         return Err(match from {
             GeometryFrom::Active => "No active molecule. Select one first.",
             GeometryFrom::MdSelection => NO_MD_MOLS,
+            GeometryFrom::Protein(_) | GeometryFrom::ProteinLigand(_, _) => {
+                "The selected molecule is no longer open."
+            }
         });
     }
 
+    let atoms: Vec<_> = mols
+        .iter()
+        .flat_map(|&m| atom_positions(state, m))
+        .collect();
+    if atoms.is_empty() {
+        return Err("The selection has no visible atoms.");
+    }
+
     let target = match mols.as_slice() {
-        [(mol_type, index, mol)] => Some(MolTarget {
+        [(mol_type, index, mol)] if atoms.len() == mol.atoms.len() => Some(MolTarget {
             mol_type: *mol_type,
             index: *index,
             ident: mol.ident.clone(),
@@ -392,13 +469,10 @@ fn geometry(state: &State, from: GeometryFrom) -> Result<Geometry, &'static str>
     };
 
     Ok(Geometry {
-        atoms: mols
-            .iter()
-            .flat_map(|(_, _, mol)| atom_positions(mol))
-            .collect(),
+        atoms,
         name: ensemble_name(state, &mols),
         target,
-        charge_sum: charge_sum(&mols),
+        charge_sum: charge_sum(state, &mols),
     })
 }
 
@@ -480,6 +554,19 @@ fn handle_request(
         | QcRequest::RustiqGeometry(from)
         | QcRequest::HartreeGeometry(from) => {
             let geometry = geometry(state, from);
+            let orca_geometry = matches!(request, QcRequest::OrcaGeometry(_));
+            let regions = if orca_geometry && geometry.is_ok() {
+                qmmm::regions(state, from)
+            } else {
+                Default::default()
+            };
+            let params = &state.ui.tool_windows.quantum_chem().orca.params;
+            let prepare_mm = orca_geometry
+                && geometry.is_ok()
+                && params.task == crate::quantum_chem::orca::OrcaTask::Qmmm
+                && !params.qm_surff()
+                && (params.qmmm_ff.trim().is_empty() || params.qmmm_ff == "system.ORCAFF.prms");
+            let mm = prepare_mm.then(|| qmmm::prepare(state, from));
             let window = state.ui.tool_windows.quantum_chem();
 
             let geometry = match geometry {
@@ -519,15 +606,62 @@ fn handle_request(
                     geometry.target,
                     geometry.charge_sum,
                 ),
-                _ => window.orca.set_geometry(
-                    rows,
-                    geometry.name,
-                    geometry.target,
-                    geometry.charge_sum,
-                ),
+                _ => {
+                    window.orca.set_geometry(
+                        rows,
+                        geometry.name,
+                        geometry.target,
+                        geometry.charge_sum,
+                    );
+                    window.orca.qmmm_regions = regions;
+                    window.orca.geometry_from = Some(from);
+                    match mm {
+                        Some(Ok(force_field)) => {
+                            window.orca.params.prepared_qmmm_ff = Some(force_field);
+                            window.orca.params.qmmm_ff = "system.ORCAFF.prms".into();
+                        }
+                        Some(Err(error)) => window.set_error(error),
+                        None => {}
+                    }
+                }
+            }
+        }
+        QcRequest::OrcaBuildForceField => {
+            let form = &state.ui.tool_windows.quantum_chem().orca;
+            let Some(from) = form.geometry_from else {
+                return;
+            };
+            let expected = form.params.geometry.clone();
+            let result = match geometry(state, from) {
+                Ok(geometry) if xyz_rows(&geometry.atoms) == expected => qmmm::prepare(state, from),
+                _ => Err("Select the molecules again to match the current geometry.".to_owned()),
+            };
+            let window = state.ui.tool_windows.quantum_chem();
+            match result {
+                Ok(force_field) => {
+                    window.orca.params.prepared_qmmm_ff = Some(force_field);
+                    window.orca.params.qmmm_ff = "system.ORCAFF.prms".into();
+                }
+                Err(error) => window.set_error(error),
             }
         }
         QcRequest::OrcaAtoms(slot, from) => {
+            if let orca::GeometrySlot::File(name) = &slot
+                && name.ends_with(".ORCAFF.prms")
+            {
+                let force_field = qmmm::prepare(state, from);
+                let label = ensemble_name(state, &geometry_mols(state, from));
+                let window = state.ui.tool_windows.quantum_chem();
+                match force_field {
+                    Ok(force_field) => {
+                        window
+                            .orca
+                            .set_amber_file(name.clone(), &force_field, label)
+                    }
+                    Err(error) => window.set_error(error),
+                }
+                return;
+            }
             let geometry = geometry(state, from);
             let window = state.ui.tool_windows.quantum_chem();
 

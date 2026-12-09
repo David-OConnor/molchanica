@@ -87,6 +87,7 @@ pub struct ThreadReceivers {
     pub ph_screening: Option<Receiver<Vec<PhScreeningScore>>>,
     pub gromacs_md_avail: Option<Receiver<(GromacsOutput, Duration)>>,
     pub xtb_md: Option<crate::quantum_chem::xtb::XtbRun>,
+    pub orca_md: Option<crate::md::orca::OrcaMdRun>,
 }
 
 pub struct SessionRestoreReceiver {
@@ -119,6 +120,7 @@ impl ThreadReceivers {
             || self.ph_screening.is_some()
             || self.gromacs_md_avail.is_some()
             || self.xtb_md.is_some()
+            || self.orca_md.is_some()
     }
 }
 
@@ -1233,4 +1235,5 @@ pub fn handle_thread_rx(
     }
 
     crate::quantum_chem::xtb::poll_md(state, scene, updates);
+    crate::md::orca::poll_md(state, scene, updates);
 }

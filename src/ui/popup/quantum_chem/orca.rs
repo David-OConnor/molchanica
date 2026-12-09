@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use super::{
     GeometryFrom, InputPreview, NO_MD_MOLS, QcApply, TWO_COLUMN_MIN_WIDTH, choice_override,
-    input_preview_ui, override_box, zero_is_default,
+    input_preview_ui, override_box, qmmm::Regions, zero_is_default,
 };
 use crate::{
     quantum_chem::{
@@ -60,6 +60,8 @@ pub(in crate::ui::popup) struct MolSummary {
 #[derive(Default)]
 pub(in crate::ui::popup) struct GeometrySources {
     pub active: Option<MolSummary>,
+    pub proteins: Vec<String>,
+    pub ligands: Vec<String>,
     /// Every molecule selected for MD, together.
     pub md: Option<MolSummary>,
 }
@@ -158,6 +160,10 @@ pub(in crate::ui::popup) struct OrcaForm {
     /// The geometry rows' positions, as of the preview. For measuring scan coordinates.
     positions: Option<Vec<Vec3>>,
     geometry_source: Option<GeometrySource>,
+    pub(super) qmmm_regions: Regions,
+    /// What the pickers added to the QM/MM regions, to label them.
+    region_origins: RegionOrigins,
+    pub(super) geometry_from: Option<GeometryFrom>,
     /// The NEB product's molecules, and the rows taken from them.
     product_source: Option<(String, String)>,
     /// The NEB product's atom count, and why it can't be used, as of the preview.
@@ -176,9 +182,21 @@ impl OrcaForm {
             InputMode::Parameters if self.params.geometry.trim().is_empty() => {
                 Some("Enter a geometry, or use the active molecule.")
             }
+            InputMode::Parameters
+                if self.params.task == OrcaTask::Qmmm
+                    && !self.params.qm_surff()
+                    && self.params.prepared_qmmm_ff.is_some()
+                    && self.params.qmmm_ff == "system.ORCAFF.prms"
+                    && self
+                        .source()
+                        .is_none_or(|s| !s.unedited(&self.params.geometry)) =>
+            {
+                Some("Reselect the molecules to rebuild their matching force field.")
+            }
             InputMode::Parameters => self
                 .params
                 .irc_error(self.elements.len())
+                .or_else(|| self.params.qmmm_error(self.elements.len()))
                 .or(self.neb_error)
                 .or_else(|| self.params.plot_error()),
             InputMode::Text if self.text.trim().is_empty() => Some("Enter an ORCA input."),
@@ -198,7 +216,11 @@ impl OrcaForm {
         let product = self.product_name().unwrap_or("Product").to_owned();
         for (name, contents) in self.params.input_files(self.title()) {
             let count = contents.lines().next().unwrap_or_default().trim();
-            let label = format!("{product}, {count} atoms");
+            let label = if name == NEB_PRODUCT {
+                format!("{product}, {count} atoms")
+            } else {
+                name.clone()
+            };
             self.set_file(
                 name,
                 FileSource::Written {
@@ -210,6 +232,25 @@ impl OrcaForm {
 
         self.text = text;
         self.text_source = Some(self.params.clone());
+    }
+
+    pub fn edit_input_file(&mut self) -> std::io::Result<()> {
+        let path = PathBuf::from(self.input_file.trim());
+        let text = std::fs::read_to_string(&path)?;
+        self.files.clear();
+        self.files_text.clear();
+        self.text = text;
+        self.text_source = Some(self.params.clone());
+        self.sync_files();
+        for file in &mut self.files {
+            let sibling = path.with_file_name(&file.name);
+            if sibling.is_file() {
+                file.source = Some(FileSource::Path(sibling));
+            }
+        }
+        self.mode = InputMode::Text;
+
+        Ok(())
     }
 
     /// Match [`Self::files`] to the files the text refers to.
@@ -287,6 +328,16 @@ impl OrcaForm {
         }
     }
 
+    pub fn set_amber_file(&mut self, file: String, contents: &str, label: String) {
+        self.set_file(
+            file,
+            FileSource::Written {
+                text: contents.to_owned(),
+                label,
+            },
+        );
+    }
+
     /// Use a file from disk for the NEB product, or for a file the input refers to.
     pub fn set_from_disk(&mut self, slot: GeometrySlot, path: PathBuf) -> std::io::Result<()> {
         match slot {
@@ -328,6 +379,16 @@ impl OrcaForm {
     ) {
         self.geometry_source = Some(GeometrySource::new(rows.clone(), name, target, charge_sum));
         self.params.geometry = rows;
+        self.qmmm_regions = Default::default();
+        self.geometry_from = None;
+        if self.params.prepared_qmmm_ff.take().is_some()
+            && self.params.qmmm_ff == "system.ORCAFF.prms"
+        {
+            self.params.qmmm_ff.clear();
+        }
+        self.params.qm_atoms.clear();
+        self.params.active_atoms.clear();
+        self.region_origins = Default::default();
         // The title may change with the geometry unchanged.
         self.preview_source = None;
     }
@@ -444,6 +505,9 @@ const PREVIEW_MAX_ATOMS: usize = 300;
 pub(in crate::ui::popup) struct FormEvent {
     pub pick_file: bool,
     pub pick_hessian: bool,
+    pub pick_qmmm_ff: bool,
+    pub build_qmmm_ff: bool,
+    pub edit_input: bool,
     /// Write the input text from the parameters.
     pub make_text: bool,
     /// Replace the geometry with these molecules'.
@@ -462,6 +526,7 @@ pub(in crate::ui::popup) fn form_ui(
     ui: &mut Ui,
 ) -> FormEvent {
     let mut event = FormEvent::default();
+    let had_force_field_model = form.params.task == OrcaTask::Qmmm && !form.params.qm_surff();
 
     ui.horizontal_wrapped(|ui| {
         ui.label("Input mode");
@@ -527,7 +592,7 @@ pub(in crate::ui::popup) fn form_ui(
                 }
                 ui.hyperlink_to(
                     "Input reference",
-                    "https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/input.html",
+                    "https://www.faccts.de/docs/orca/7.0/manual/contents/essentials/input.html",
                 );
             });
             ui.label(
@@ -557,6 +622,9 @@ pub(in crate::ui::popup) fn form_ui(
                     event.pick_file = true;
                 }
             });
+            if !form.input_file.trim().is_empty() && ui.button("Set input molecules…").clicked() {
+                event.edit_input = true;
+            }
             if let Some(name) = Path::new(form.input_file.trim()).file_name() {
                 ui.colored_label(Color32::WHITE, name.to_string_lossy());
             }
@@ -568,6 +636,16 @@ pub(in crate::ui::popup) fn form_ui(
                 .small(),
             );
         }
+    }
+
+    if form.mode == InputMode::Parameters
+        && form.params.task == OrcaTask::Qmmm
+        && !form.params.qm_surff()
+        && form.params.qmmm_ff.trim().is_empty()
+        && form.geometry_from.is_some()
+        && !had_force_field_model
+    {
+        event.build_qmmm_ff = true;
     }
 
     event
@@ -614,13 +692,16 @@ fn input_files_ui(
                 }
             }
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let slot = GeometrySlot::File(file.name.clone());
                 let xyz = Path::new(&file.name)
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("xyz"));
 
-                if xyz && let Some(from) = geometry_buttons(sources, ui) {
+                let force_field = file.name.ends_with(".ORCAFF.prms");
+                if (xyz || force_field)
+                    && let Some(from) = geometry_buttons(sources, ui)
+                {
                     event.use_atoms = Some((slot.clone(), from));
                 }
                 if ui.button("Choose file…").clicked() {
@@ -717,12 +798,12 @@ pub(super) use keyword_combo;
 use crate::quantum_chem::orca::{
     AuxBasis, BASIS_CATEGORIES, ChargeScheme, DftGrid, Dispersion, FreqKind, IrcDirection, JobFile,
     JobFileSource, MAX_SCAN_COORDS, METHODS, MdThermostat, MolTarget, NEB_PRODUCT, NebKind,
-    OPT_THRESHOLDS, OrcaParams, OrcaTask, Reference, RiApprox, SOLVENTS, ScanCoord, ScanKind,
-    ScfAid, ScfConv, Solvation, electron_count, geometry_atoms, geometry_elements,
+    OPT_THRESHOLDS, OrcaParams, OrcaTask, QmmmMm, Reference, RiApprox, SOLVENTS, ScanCoord,
+    ScanKind, ScfAid, ScfConv, Solvation, electron_count, geometry_atoms, geometry_elements,
     geometry_positions, referenced_files, reorder_rows, round_to, xyz_file, xyz_rows,
 };
 
-const DOCS: &str = "https://www.faccts.de/docs/orca/6.1/manual/contents";
+const DOCS: &str = "https://www.faccts.de/docs/orca/7.0/manual/";
 
 const GEOMETRY_HELP: &str = "One atom per row: element, then x, y, z in Å. Or a Gaussian-style \
     Z-matrix (first row the element alone), written as * gzmt. For other coordinate formats, use \
@@ -755,6 +836,16 @@ impl GeometryInfo {
 struct Atoms<'a> {
     elements: &'a [Option<Element>],
     positions: Option<&'a [Vec3]>,
+    /// While the geometry is unedited.
+    regions: Option<&'a Regions>,
+    can_build_force_field: bool,
+}
+
+/// Picks added to the QM/MM regions: name, ranges.
+#[derive(Default)]
+struct RegionOrigins {
+    qm: Vec<(String, String)>,
+    active: Vec<(String, String)>,
 }
 
 impl Atoms<'_> {
@@ -786,7 +877,12 @@ fn parameters_ui(
     event: &mut FormEvent,
     ui: &mut Ui,
 ) {
-    let geometry = GeometryInfo::new(&form.elements, form.source(), &form.params.geometry);
+    let mut geometry = GeometryInfo::new(&form.elements, form.source(), &form.params.geometry);
+    if form.params.task == OrcaTask::Qmmm
+        && let Some((_, charge)) = &mut geometry.source
+    {
+        *charge = None;
+    }
     let electrons = form
         .elements
         .iter()
@@ -799,23 +895,31 @@ fn parameters_ui(
         error: form.neb_error,
         order: form.product_order.as_ref(),
     };
+    let exact = geometry.exact_name.is_some();
     let atoms = Atoms {
         elements: &form.elements,
         positions: form.positions.as_deref(),
+        regions: exact.then_some(&form.qmmm_regions),
+        can_build_force_field: form.geometry_from.is_some() && exact,
     };
     let params = &mut form.params;
+    let origins = &mut form.region_origins;
 
     if two_columns {
         // `vertical`, as columns are justified, which would widen links and checkboxes' click
         // areas to the column.
         ui.columns_const(|[left, right]| {
             left.vertical(|ui| {
-                system_sections_ui(params, sources, &geometry, &atoms, &product, event, ui)
+                system_sections_ui(
+                    params, origins, sources, &geometry, &atoms, &product, event, ui,
+                )
             });
             right.vertical(|ui| setup_sections_ui(params, ui));
         });
     } else {
-        system_sections_ui(params, sources, &geometry, &atoms, &product, event, ui);
+        system_sections_ui(
+            params, origins, sources, &geometry, &atoms, &product, event, ui,
+        );
         setup_sections_ui(params, ui);
     }
 
@@ -830,6 +934,7 @@ fn parameters_ui(
 /// The molecule, the calculation, and the solvent.
 fn system_sections_ui(
     params: &mut OrcaParams,
+    origins: &mut RegionOrigins,
     sources: &GeometrySources,
     geometry: &GeometryInfo,
     atoms: &Atoms,
@@ -867,7 +972,7 @@ fn system_sections_ui(
                 OrcaTask,
                 params.task.help()
             );
-            task_options_ui(params, atoms, product, sources, event, ui);
+            task_options_ui(params, origins, atoms, product, sources, event, ui);
 
             ui.horizontal(|ui| {
                 ui.label("Method").on_hover_text(
@@ -996,7 +1101,7 @@ pub(super) fn molecule_ui(
     let source = &geometry.source;
 
     let use_geometry = ui
-        .horizontal(|ui| {
+        .horizontal_wrapped(|ui| {
             ui.label("Molecular geometry").on_hover_text(geometry_help);
             geometry_buttons(sources, ui)
         })
@@ -1086,6 +1191,36 @@ pub(in crate::ui::popup) fn geometry_buttons(
         .clicked()
     {
         use_geometry = Some(GeometryFrom::Active);
+    }
+
+    if !sources.proteins.is_empty() {
+        ui.menu_button("Choose protein…", |ui| {
+            for (i, name) in sources.proteins.iter().enumerate() {
+                if ui
+                    .button(name)
+                    .on_hover_text("Use prepared atoms in visible chains.")
+                    .clicked()
+                {
+                    use_geometry = Some(GeometryFrom::Protein(i));
+                    ui.close();
+                }
+            }
+        });
+    }
+
+    if !sources.proteins.is_empty() && !sources.ligands.is_empty() {
+        ui.menu_button("Protein + ligand…", |ui| {
+            for (pi, protein) in sources.proteins.iter().enumerate() {
+                ui.menu_button(protein, |ui| {
+                    for (li, ligand) in sources.ligands.iter().enumerate() {
+                        if ui.button(ligand).clicked() {
+                            use_geometry = Some(GeometryFrom::ProteinLigand(pi, li));
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        });
     }
 
     let md = sources.md.as_ref();
@@ -1304,9 +1439,136 @@ fn freq_ui(params: &mut OrcaParams, ui: &mut Ui) {
     }
 }
 
+/// A QM/MM region's atoms: pickers, what they added, and the ranges.
+fn qmmm_region_ui(
+    label: &str,
+    value: &mut String,
+    origins: &mut Vec<(String, String)>,
+    atoms: &Atoms,
+    ui: &mut Ui,
+) {
+    let count = atoms.elements.len();
+    let present = atom_mask(value, count);
+    let picks = atoms.regions.map_or(&[][..], |r| r.picks.as_slice());
+    // Name, ranges.
+    let mut chosen = None;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        let button = ui
+            .add_enabled(!picks.is_empty(), Button::new(format!("Add to {label}…")))
+            .on_disabled_hover_text("Choose molecules for the current geometry.");
+        egui::Popup::menu(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let id = ui.make_persistent_id(("region_filter", label));
+                let mut filter = ui.data(|d| d.get_temp::<String>(id).unwrap_or_default());
+                let search =
+                    TextEdit::singleline(&mut filter).hint_text("Find residue or molecule");
+                if ui.add(search).changed() {
+                    ui.data_mut(|d| d.insert_temp(id, filter.clone()));
+                }
+
+                let needle = filter.trim().to_lowercase();
+                ScrollArea::vertical().max_height(300.).show(ui, |ui| {
+                    for (name, range) in picks {
+                        if name.to_lowercase().contains(&needle) && ui.button(name).clicked() {
+                            chosen = Some((name, range));
+                            ui.close();
+                        }
+                    }
+                });
+            });
+
+        for shortcut in atoms.regions.iter().flat_map(|r| &r.shortcuts) {
+            let added = range_atoms(&shortcut.atoms, count).all(|i| present[i]);
+            let response = ui
+                .add_enabled(!added, Button::new(&shortcut.button))
+                .on_hover_text(&shortcut.hover)
+                .on_disabled_hover_text("Already added.");
+            if response.clicked() {
+                chosen = Some((&shortcut.name, &shortcut.atoms));
+            }
+        }
+    });
+
+    if let Some((name, ranges)) = chosen {
+        if !value.is_empty() {
+            value.push(' ');
+        }
+        value.push_str(ranges);
+        origins.push((name.clone(), ranges.clone()));
+    }
+
+    if atoms.regions.is_some()
+        && let Some(origin) = origin_label(value, origins, count)
+    {
+        ui.colored_label(Color32::GREEN, origin);
+    }
+    ui.add(
+        TextEdit::singleline(value)
+            .hint_text("0:23 31 44:56")
+            .desired_width(f32::INFINITY),
+    );
+}
+
+/// The atoms in ranges like `0:23 31`, skipping those not below `count`.
+fn range_atoms(ranges: &str, count: usize) -> impl Iterator<Item = usize> + '_ {
+    ranges.split_whitespace().flat_map(move |token| {
+        let (a, b) = token.split_once(':').unwrap_or((token, token));
+        match (a.parse::<usize>(), b.parse::<usize>()) {
+            (Ok(a), Ok(b)) if a <= b && b < count => a..b + 1,
+            _ => 0..0,
+        }
+    })
+}
+
+/// Which of `count` atoms are in `ranges`.
+fn atom_mask(ranges: &str, count: usize) -> Vec<bool> {
+    let mut mask = vec![false; count];
+    for i in range_atoms(ranges, count) {
+        mask[i] = true;
+    }
+
+    mask
+}
+
+/// Names the picks still wholly in the region, then counts its other atoms. E.g.
+/// "2CHT: 20 active site residues, Chorismic acid, and 12 other atoms".
+fn origin_label(value: &str, origins: &[(String, String)], count: usize) -> Option<String> {
+    let all = atom_mask(value, count);
+    let mut rest = all.clone();
+    let mut names = Vec::new();
+
+    for (name, ranges) in origins {
+        let ids: Vec<_> = range_atoms(ranges, count).collect();
+        // Skip picks partly removed, or already covered by earlier ones.
+        if ids.iter().all(|&i| all[i]) && ids.iter().any(|&i| rest[i]) {
+            names.push(name.as_str());
+            for i in ids {
+                rest[i] = false;
+            }
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+
+    let mut label = names.join(", ");
+    let others = rest.iter().filter(|&&r| r).count();
+    if others > 0 {
+        let comma = if names.len() > 1 { "," } else { "" };
+        let plural = if others == 1 { "" } else { "s" };
+        label.push_str(&format!("{comma} and {others} other atom{plural}"));
+    }
+
+    Some(label)
+}
+
 /// Options that only apply to some tasks.
 fn task_options_ui(
     params: &mut OrcaParams,
+    origins: &mut RegionOrigins,
     atoms: &Atoms,
     product: &ProductInfo,
     sources: &GeometrySources,
@@ -1331,6 +1593,55 @@ fn task_options_ui(
         }
 
         match params.task {
+            OrcaTask::Qmmm => {
+                ComboBox::from_label("QM/MM calculation").selected_text(params.qmmm_calculation.label()).show_ui(ui, |ui| {
+                    for task in [OrcaTask::SinglePoint, OrcaTask::Gradient, OrcaTask::Optimize, OrcaTask::Scan, OrcaTask::TransitionState, OrcaTask::Frequencies] {
+                        ui.selectable_value(&mut params.qmmm_calculation, task, task.label());
+                    }
+                });
+                if params.qmmm_calculation.optimizes() {
+                    opt_convergence_ui(params, "QM/MM optimization convergence", ui);
+                }
+                if params.qmmm_calculation == OrcaTask::Scan { scan_ui(params, atoms, ui); }
+                keyword_combo!(
+                    ui,
+                    "MM model",
+                    "orca_qmmm_mm",
+                    &mut params.qmmm_mm,
+                    QmmmMm,
+                    "The force field for atoms outside the QM region."
+                );
+                if params.qm_surff() {
+                    ui.horizontal(|ui| {
+                        ui.label("Total charge");
+                        ui.add(DragValue::new(&mut params.qmmm_total_charge).range(-50..=50))
+                            .on_hover_text("The whole system's charge. Charge below is the QM region's.");
+                    });
+                } else {
+                    if params.qmmm_ff.trim().is_empty() {
+                        ui.label("Select molecules to generate Amber parameters, or choose a matching force-field file.");
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("ORCA force field");
+                        ui.text_edit_singleline(&mut params.qmmm_ff);
+                        if ui.button("Choose…").clicked() {
+                            event.pick_qmmm_ff = true;
+                        }
+                        if params.qmmm_ff.trim().is_empty() && atoms.can_build_force_field
+                            && ui.button("Build from molecules").clicked()
+                        {
+                            event.build_qmmm_ff = true;
+                        }
+                    });
+                }
+                for (label, value, origins) in [
+                    ("QM atoms", &mut params.qm_atoms, &mut origins.qm),
+                    ("Active atoms", &mut params.active_atoms, &mut origins.active),
+                ] {
+                    qmmm_region_ui(label, value, origins, atoms, ui);
+                }
+                ui.label("Indices start at 0. Empty active atoms lets all atoms move. Charge and multiplicity apply to the QM region.");
+            }
             OrcaTask::Scan => scan_ui(params, atoms, ui),
             OrcaTask::Irc => irc_ui(params, atoms, &mut event.pick_hessian, ui),
             OrcaTask::Neb => neb_ui(params, product, sources, event, ui),
@@ -1373,6 +1684,13 @@ fn task_options_ui(
                     MdThermostat,
                     "Temperature control."
                 );
+                if params.md_thermostat != MdThermostat::None {
+                    ui.horizontal(|ui| {
+                        ui.label("Time constant (fs)");
+                        ui.add(DragValue::new(&mut params.md_timecon_fs).range(1.0..=10_000.))
+                            .on_hover_text("Thermostat coupling time. Smaller couples more tightly.");
+                    });
+                }
             }
             _ => {}
         }
@@ -1712,7 +2030,7 @@ pub(in crate::ui::popup) fn filter_slot_files(config: &mut FileDialogConfig, slo
     }
 }
 
-fn filter_extension(config: &mut FileDialogConfig, extension: &str) {
+pub(in crate::ui::popup) fn filter_extension(config: &mut FileDialogConfig, extension: &str) {
     let label = format!(".{} files", extension.to_ascii_lowercase());
     let wanted = extension.to_owned();
 

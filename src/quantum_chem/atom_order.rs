@@ -11,7 +11,7 @@ use std::{
 use lin_alg::f64::{Quaternion, Vec3};
 use na_seq::Element;
 
-use crate::protein_alignment::fit_rotation;
+use crate::superposition::fit_rotation;
 
 /// Atoms within this multiple of their covalent radii's sum are bonded.
 const BOND_SCALE: f64 = 1.2;

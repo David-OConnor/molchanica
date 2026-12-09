@@ -243,7 +243,7 @@ pub(super) struct Drag {
 }
 
 pub(super) fn orientation(before: &Pose, positions: &[Vec3F64]) -> super::QuaternionF64 {
-    if let Ok(q) = crate::protein_alignment::fit_rotation(positions, &before.positions) {
+    if let Ok(q) = crate::superposition::fit_rotation(positions, &before.positions) {
         return q;
     }
 

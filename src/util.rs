@@ -559,7 +559,7 @@ pub fn close_peptide(
     let key = crate::selection::expression::object_key(&mol);
 
     state.peptides.remove(i);
-    crate::protein_alignment::clear_comparison_view_of(state, &key);
+    crate::superposition::clear_comparison_view_of(state, &key);
     clear_peptide_meshes(state, scene, engine_updates);
     state
         .volatile

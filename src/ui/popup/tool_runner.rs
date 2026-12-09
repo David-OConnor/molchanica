@@ -996,6 +996,7 @@ enum FileAction {
     Input(Tool, String),
     OrcaInput,
     OrcaHessian,
+    OrcaForceField,
     /// The ORCA NEB product, or a file its input refers to.
     OrcaFile(quantum_chem::orca::GeometrySlot),
     RustiqInput,
@@ -1905,6 +1906,9 @@ impl ToolWindow {
         let quantum_chem::orca::FormEvent {
             pick_file,
             pick_hessian,
+            pick_qmmm_ff,
+            build_qmmm_ff,
+            edit_input,
             make_text,
             use_geometry,
             use_atoms,
@@ -1914,6 +1918,14 @@ impl ToolWindow {
         if pick_file {
             quantum_chem::orca::filter_input_files(self.dialog.config_mut());
             self.file_action = Some(FileAction::OrcaInput);
+            self.dialog.pick_file();
+        }
+        if edit_input && let Err(error) = self.orca.edit_input_file() {
+            self.error = Some(error.to_string());
+        }
+        if pick_qmmm_ff {
+            quantum_chem::orca::filter_extension(self.dialog.config_mut(), "prms");
+            self.file_action = Some(FileAction::OrcaForceField);
             self.dialog.pick_file();
         }
         if pick_hessian {
@@ -1931,6 +1943,8 @@ impl ToolWindow {
         }
         if let Some(from) = use_geometry {
             self.request = Some(QcRequest::OrcaGeometry(from));
+        } else if build_qmmm_ff {
+            self.request = Some(QcRequest::OrcaBuildForceField);
         }
         if let Some((slot, from)) = use_atoms {
             self.request = Some(QcRequest::OrcaAtoms(slot, from));
@@ -2334,6 +2348,9 @@ impl ToolWindow {
                 }
             }
             Some(FileAction::OrcaInput) => self.orca.input_file = path.display().to_string(),
+            Some(FileAction::OrcaForceField) => {
+                self.orca.params.qmmm_ff = path.display().to_string()
+            }
             Some(FileAction::OrcaHessian) => self.orca.params.irc_hessian = Some(path),
             Some(FileAction::OrcaFile(slot)) => {
                 if let Err(error) = self.orca.set_from_disk(slot, path) {

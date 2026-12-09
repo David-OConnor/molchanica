@@ -1,8 +1,10 @@
 use egui::{Context, Id, Ui};
 use graphics::{EngineUpdates, Scene};
 
-use super::{action_search, open_docs, set_alignment_open, sidebar};
-use crate::{cam, mol_editor::enter_edit_mode, selection::Selection, state::State};
+use super::{action_search, open_docs, popup::superposition, sidebar};
+use crate::{
+    cam, mol_editor::enter_edit_mode, selection::Selection, state::State, superposition::Kind,
+};
 
 pub(super) const DB_QUERY_ID: &str = "primary_db_query";
 pub(super) const FIND_ID: &str = "primary_find_in_molecule";
@@ -138,13 +140,13 @@ fn commands(state: &State) -> Vec<action_search::Command<Run>> {
             sidebar::can_save_active(state),
         ),
         (
-            |state, _, _, _| state.ui.popup.protein_comparison = true,
+            |state, _, _, _| superposition::open(state, Kind::Protein),
             "Compare and align proteins",
             "",
             state.peptides.len() >= 2,
         ),
         (
-            |state, _, _, _| set_alignment_open(state, true),
+            |state, _, _, _| superposition::open(state, Kind::Small),
             "Align small molecules",
             "",
             state.ligands.len() >= 2,

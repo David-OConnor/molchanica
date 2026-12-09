@@ -191,6 +191,11 @@ pub fn xtb_frame_bytes(num_atoms: usize) -> usize {
     size_of::<XtbFrame>() + num_atoms * size_of::<AtomGeneric>() + 128
 }
 
+/// Bytes per parsed ORCA trajectory frame, held until converted to snapshots.
+pub fn orca_frame_bytes(num_atoms: usize) -> usize {
+    size_of::<bio_files::orca::dynamics::MdFrame>() + num_atoms * size_of::<AtomGeneric>() + 128
+}
+
 /// E.g. "1.2 GB", "340 MB".
 pub fn format_bytes(bytes: f64) -> String {
     if bytes >= GB {

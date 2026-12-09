@@ -460,10 +460,13 @@ pub(in crate::ui) fn process_finished_jobs(state: &mut crate::state::State) {
         state.ui.reactions.diagrams = Default::default();
     }
 
-    if finished.iter().any(|job| job.tool == Tool::Xtb)
-        && state.force_fields.family == ForceFieldFamily::Gfnn
-    {
-        // Re-resolves xTB, so GFN-FF sees the install or removal.
+    let xtb_tool = match state.force_fields.family {
+        ForceFieldFamily::Gfnn | ForceFieldFamily::Gfn2 => Some(Tool::Xtb),
+        ForceFieldFamily::Gxtb => Some(Tool::Gxtb),
+        _ => None,
+    };
+    if finished.iter().any(|job| Some(job.tool) == xtb_tool) {
+        // Re-resolves xTB or g-xTB, so the xTB family sees the install or removal.
         state.force_fields.invalidate();
         state.ui.ff_params.gfnff_executable = None;
     }

@@ -164,7 +164,7 @@ impl OpenHistory {
 /// atoms, or collinear ones.
 fn mol_orientation(mol: &MoleculeCommon) -> Option<Quaternion> {
     let local: Vec<Vec3> = mol.atoms.iter().map(|a| a.posit).collect();
-    crate::protein_alignment::fit_rotation(&mol.atom_posits, &local).ok()
+    crate::superposition::fit_rotation(&mol.atom_posits, &local).ok()
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -776,7 +776,7 @@ impl State {
                 }
 
                 // Comparisons don't outlive the session.
-                crate::protein_alignment::clear_comparison_view(self);
+                crate::superposition::clear_comparison_view(self);
             }
             Err(e) => {
                 eprintln!("Unable to load save file; possibly the first time running: {e:?}.")

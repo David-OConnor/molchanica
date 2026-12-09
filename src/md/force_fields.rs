@@ -14,14 +14,19 @@ use std::{
     thread,
 };
 
-use bio_files::ResidueGeneric;
+use bio_files::{
+    ResidueGeneric,
+    xtb::{XtbSolvent, XtbSolventModel},
+};
 use dynamics::{
     ExplicitParams, FfMolType, ForceFieldFamily, HydrogenConstraint, MdConfig, MolDynamics,
     Solvent,
     params::{
         FfParamSet,
         amber::populate_peptide_ff_and_q,
-        gfnff::{GfnffEngine, GfnffSet},
+        gfnff::{GfnffEngine, GfnffSet, XtbMethod},
+        potential::SystemPotentialBackend,
+        surff::SurffSet,
     },
 };
 use egui::{Color32, ComboBox, RichText, Ui};
@@ -51,7 +56,7 @@ struct Assignment {
     pending: bool,
 }
 
-/// Dropping this stops its xTB process.
+/// A background xTB or ORCA parameterization. Dropping this stops its process.
 struct GfnffJob {
     receiver: Receiver<Result<MolDynamics, String>>,
     cancel: Arc<AtomicBool>,
@@ -78,18 +83,12 @@ pub struct ForceFields {
     gfnff_results: HashMap<u64, Result<MolDynamics, String>>,
     /// The xTB last found by [`Self::sync_xtb`], to tell it from a path the user typed.
     resolved_xtb: Option<PathBuf>,
+    /// The same, for ORCA.
+    resolved_orca: Option<PathBuf>,
 }
 
 pub fn family_name(family: ForceFieldFamily) -> &'static str {
-    match family {
-        ForceFieldFamily::Amber => "Amber",
-        ForceFieldFamily::Charmm36 => "CHARMM36m",
-        ForceFieldFamily::Opls => "OPLS-AA/L",
-        ForceFieldFamily::OplsNucleic => "OPLS-AA/RESP (DNA/RNA)",
-        ForceFieldFamily::Gfnn => "GFN-FF (xTB)",
-        ForceFieldFamily::GfnffNative => "GFN-FF (native)",
-        ForceFieldFamily::Custom => "Custom",
-    }
+    family.name()
 }
 
 fn charge_type(family: ForceFieldFamily) -> PartialChargeType {
@@ -98,6 +97,9 @@ fn charge_type(family: ForceFieldFamily) -> PartialChargeType {
         ForceFieldFamily::Charmm36 => PartialChargeType::Charmm,
         ForceFieldFamily::Opls | ForceFieldFamily::OplsNucleic => PartialChargeType::Opls,
         ForceFieldFamily::Gfnn | ForceFieldFamily::GfnffNative => PartialChargeType::GfnFF,
+        ForceFieldFamily::Gfn2 | ForceFieldFamily::Gfn2Native => PartialChargeType::Gfn2,
+        ForceFieldFamily::Gxtb | ForceFieldFamily::GxtbNative => PartialChargeType::Mulliken,
+        ForceFieldFamily::OrcaSurff => PartialChargeType::Surff,
         ForceFieldFamily::Custom => PartialChargeType::Other,
     }
 }
@@ -113,28 +115,38 @@ fn charge_type_if_any(
         .then_some(charge_type)
 }
 
-/// Translate legacy solvent choices to ALPB and apply GFN-FF constraints. Native GFN-FF has no
-/// implicit solvent, so it drops them.
-pub fn configure_gfnff_md(cfg: &mut MdConfig, set: &mut GfnffSet) -> Result<(), String> {
-    let native = set.engine == GfnffEngine::Native;
+/// Whether `set` has ALPB on `backend`. xTB's MD has it for GFN-FF and GFN2; g-xTB's has none.
+pub fn alpb_available(set: &GfnffSet, backend: MdBackend) -> bool {
+    match backend {
+        MdBackend::xTb => set.method != XtbMethod::Gxtb,
+        MdBackend::Gxtb => false,
+        _ => set.has_alpb(),
+    }
+}
 
+/// Translate legacy solvent choices to ALPB and apply xTB-family constraints. Where there's no
+/// ALPB (`alpb` false), drop them.
+pub fn configure_gfnff_md(
+    cfg: &mut MdConfig,
+    set: &mut GfnffSet,
+    alpb: bool,
+) -> Result<(), String> {
     match &cfg.solvent {
-        _ if native => set.alpb_solvent = None,
+        _ if !alpb => set.alpb_solvent = None,
         Solvent::None => (),
         Solvent::WaterOpc
         | Solvent::WaterOpcSpecifyMolCount(_)
         | Solvent::WaterOpcCustomRegions(_) => set.alpb_solvent = Some("water".into()),
         Solvent::OctanolWithWater => set.alpb_solvent = Some("woctanol".into()),
         Solvent::Custom(_) => {
-            return Err("GFN-FF requires a named ALPB solvent. Select it in MD setup.".into());
+            return Err(format!(
+                "{} requires a named ALPB solvent. Select it in MD setup.",
+                set.method.name()
+            ));
         }
     }
 
-    cfg.ff_family = if native {
-        ForceFieldFamily::GfnffNative
-    } else {
-        ForceFieldFamily::Gfnn
-    };
+    cfg.ff_family = set.family();
     cfg.solvent = Solvent::None;
     cfg.barostat_cfg = None;
     cfg.hydrogen_constraint = HydrogenConstraint::Flexible;
@@ -143,46 +155,100 @@ pub fn configure_gfnff_md(cfg: &mut MdConfig, set: &mut GfnffSet) -> Result<(), 
     Ok(())
 }
 
+/// As [`configure_gfnff_md`], for SURFF in ORCA.
+pub fn configure_surff_md(cfg: &mut MdConfig, set: &mut SurffSet) -> Result<(), String> {
+    match &cfg.solvent {
+        Solvent::None => (),
+        Solvent::WaterOpc
+        | Solvent::WaterOpcSpecifyMolCount(_)
+        | Solvent::WaterOpcCustomRegions(_) => set.alpb_solvent = Some("water".into()),
+        Solvent::OctanolWithWater => set.alpb_solvent = Some("woctanol".into()),
+        Solvent::Custom(_) => {
+            return Err("SURFF requires a named ALPB solvent. Select it in MD setup.".into());
+        }
+    }
+
+    cfg.ff_family = ForceFieldFamily::OrcaSurff;
+    cfg.solvent = Solvent::None;
+    cfg.barostat_cfg = None;
+    cfg.hydrogen_constraint = HydrogenConstraint::Flexible;
+    cfg.overrides.skip_counterion_insertion = true;
+
+    Ok(())
+}
+
+/// Solvents xTB has ALPB, GBE and COSMO parameters for: name, label.
+const XTB_SOLVENTS: &[(&str, &str)] = &[
+    ("water", "Water"),
+    ("methanol", "Methanol"),
+    ("ethanol", "Ethanol"),
+    ("acetone", "Acetone"),
+    ("acetonitrile", "Acetonitrile"),
+    ("dmso", "DMSO"),
+    ("dmf", "DMF"),
+    ("benzene", "Benzene"),
+    ("toluene", "Toluene"),
+    ("ether", "Ether"),
+    ("thf", "THF"),
+    ("hexane", "Hexane"),
+    ("octanol", "Octanol"),
+    ("woctanol", "Octanol saturated with water"),
+];
+
+fn solvent_label(name: &str) -> &str {
+    XTB_SOLVENTS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(name, |(_, label)| label)
+}
+
+/// The implicit solvent of the xTB families and SURFF: ALPB, or GBE or COSMO in g-xTB's MD.
 pub fn gfnff_solvent_selector(state: &mut State, ui: &mut Ui, id: &str) {
-    let Some(set) = state
-        .force_fields
-        .params
-        .as_mut()
-        .and_then(|p| p.gfnff_mut())
-    else {
-        return;
-    };
-    if set.engine == GfnffEngine::Native {
-        ui.label("Solvent: vacuum").on_hover_text(
-            "Native GFN-FF has no implicit solvent. Use GFN-FF (xTB) for ALPB solvation.",
-        );
+    let surff = state.force_fields.family == ForceFieldFamily::OrcaSurff;
+    let backend = state.to_save.md.backend;
+    if backend == MdBackend::Gxtb && !surff {
+        gxtb_solvent_selector(&mut state.volatile.md_local.gxtb_solvent, ui, id);
         return;
     }
 
-    let previous = set.alpb_solvent.clone();
+    let Some(params) = state.force_fields.params.as_mut() else {
+        return;
+    };
+    let solvent = if surff {
+        let Some(set) = params.surff_mut() else {
+            return;
+        };
+
+        &mut set.alpb_solvent
+    } else {
+        let Some(set) = params.gfnff_mut() else {
+            return;
+        };
+        if !alpb_available(set, backend) {
+            let alternative = match set.method {
+                XtbMethod::Gxtb => ForceFieldFamily::GxtbNative,
+                _ => ForceFieldFamily::Gfnn,
+            };
+            ui.label("Solvent: vacuum").on_hover_text(format!(
+                "{} has no implicit solvent. Use {} for ALPB solvation.",
+                set.family().name(),
+                alternative.name()
+            ));
+            return;
+        }
+
+        &mut set.alpb_solvent
+    };
+
+    let previous = solvent.clone();
     ui.label("Implicit solvent (ALPB):");
     ComboBox::from_id_salt(id)
-        .selected_text(set.alpb_solvent.as_deref().unwrap_or("None (vacuum)"))
+        .selected_text(solvent.as_deref().map_or("None (vacuum)", solvent_label))
         .show_ui(ui, |ui| {
-            ui.selectable_value(&mut set.alpb_solvent, None, "None (vacuum)");
+            ui.selectable_value(solvent, None, "None (vacuum)");
 
-            for (name, label) in [
-                ("water", "Water"),
-                ("methanol", "Methanol"),
-                ("ethanol", "Ethanol"),
-                ("acetone", "Acetone"),
-                ("acetonitrile", "Acetonitrile"),
-                ("dmso", "DMSO"),
-                ("dmf", "DMF"),
-                ("benzene", "Benzene"),
-                ("toluene", "Toluene"),
-                ("ether", "Ether"),
-                ("thf", "THF"),
-                ("hexane", "Hexane"),
-                ("octanol", "Octanol"),
-                ("woctanol", "Octanol saturated with water"),
-            ] {
-                ui.selectable_value(&mut set.alpb_solvent, Some(name.into()), label);
+            for &(name, label) in XTB_SOLVENTS {
+                ui.selectable_value(solvent, Some(name.into()), label);
             }
         })
         .response
@@ -190,13 +256,59 @@ pub fn gfnff_solvent_selector(state: &mut State, ui: &mut Ui, id: &str) {
             "Solvent effects on energies and forces without generating solvent molecules.",
         );
 
-    if set.alpb_solvent != previous {
+    if *solvent != previous {
         state.to_save.md.config.solvent = Solvent::None;
         state.force_fields.invalidate();
         state.ui.ff_params.gfnff_report = None;
         state.ui.ff_params.gfnff_error = None;
         state.ui.ff_params.gfnff_job = None;
     }
+}
+
+/// GBE or COSMO, in g-xTB's MD, which has no ALPB.
+fn gxtb_solvent_selector(solvent: &mut Option<XtbSolvent>, ui: &mut Ui, id: &str) {
+    const GBE: &str = "g-xTB's generalized Born. Electrostatics only. Preliminary.";
+    const COSMO: &str = "g-xTB's ddCOSMO. Preliminary: its gradients lack the solute's \
+        response, so forces are inconsistent with its energy.";
+
+    let mut model = solvent.as_ref().map(|s| s.model);
+    ui.label("Implicit solvent:");
+    ComboBox::from_id_salt((id, "model"))
+        .selected_text(model.map_or("None (vacuum)", XtbSolventModel::name))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut model, None, "None (vacuum)");
+            ui.selectable_value(&mut model, Some(XtbSolventModel::Gbe), "GBE")
+                .on_hover_text(GBE);
+            ui.selectable_value(&mut model, Some(XtbSolventModel::Cosmo), "COSMO")
+                .on_hover_text(COSMO);
+        })
+        .response
+        .on_hover_text(
+            "g-xTB's own solvent models; its program has no ALPB. For ALPB, run g-xTB (native) \
+            on Dynamics.",
+        );
+
+    match (model, solvent.as_mut()) {
+        (None, _) => *solvent = None,
+        (Some(model), Some(s)) => s.model = model,
+        (Some(model), None) => {
+            *solvent = Some(XtbSolvent {
+                model,
+                name: "water".into(),
+            })
+        }
+    }
+
+    let Some(solvent) = solvent else {
+        return;
+    };
+    ComboBox::from_id_salt(id)
+        .selected_text(solvent_label(&solvent.name))
+        .show_ui(ui, |ui| {
+            for &(name, label) in XTB_SOLVENTS {
+                ui.selectable_value(&mut solvent.name, name.to_owned(), label);
+            }
+        });
 }
 
 fn topology_hash(mol: &MoleculeCommon, residues: &[ResidueGeneric]) -> u64 {
@@ -310,9 +422,24 @@ impl ForceFields {
         self.gfnff_results.clear();
         self.dirty = true;
         self.sync_xtb();
+        self.sync_orca();
     }
 
-    /// Point GFN-FF at the xTB from the Tools panel, or on PATH. A typed path stays.
+    /// Point SURFF at the ORCA from the Tools panel, or on PATH. A typed path stays.
+    fn sync_orca(&mut self) {
+        let Some(set) = self.params.as_mut().and_then(|p| p.surff_mut()) else {
+            return;
+        };
+        if set.executable.is_some() && set.executable != self.resolved_orca {
+            return;
+        }
+
+        self.resolved_orca = find_executable(Tool::Orca).ok();
+        set.executable = self.resolved_orca.clone();
+    }
+
+    /// Point the xTB families at the xTB (or g-xTB) from the Tools panel, or on PATH. A typed path
+    /// stays.
     fn sync_xtb(&mut self) {
         let Some(set) = self.params.as_mut().and_then(|p| p.gfnff_mut()) else {
             return;
@@ -323,7 +450,7 @@ impl ForceFields {
             return;
         }
 
-        self.resolved_xtb = find_executable(Tool::Xtb).ok();
+        self.resolved_xtb = find_executable(xtb_tool(set.method)).ok();
         set.executable = self.resolved_xtb.clone();
     }
 
@@ -333,7 +460,7 @@ impl ForceFields {
             match job.receiver.try_recv() {
                 Ok(result) => completed.push((topology, result)),
                 Err(TryRecvError::Disconnected) => {
-                    completed.push((topology, Err("GFN-FF worker stopped".into())))
+                    completed.push((topology, Err("Parameterization worker stopped".into())))
                 }
                 Err(TryRecvError::Empty) => (),
             }
@@ -341,8 +468,9 @@ impl ForceFields {
         for (topology, result) in completed {
             self.gfnff_jobs.remove(&topology);
             self.gfnff_results.insert(topology, result);
-            self.assignments
-                .retain(|_, a| !a.family.is_gfnff() || (a.topology != topology && !a.pending));
+            self.assignments.retain(|_, a| {
+                !a.family.is_system_potential() || (a.topology != topology && !a.pending)
+            });
             self.dirty = true;
         }
     }
@@ -366,6 +494,30 @@ impl ForceFields {
                 .retain(|_, a| a.topology != topology || a.family != ForceFieldFamily::Opls);
             self.dirty = true;
         }
+    }
+
+    /// Stop running and queued parameterizations. Their molecules show as failed, for Retry.
+    /// Dropping a job stops its xTB or ORCA process. LigParGen and in-process (native) work
+    /// finishes in the background, and is discarded.
+    fn abort(&mut self) {
+        let aborted = || Err("Parameterization aborted".to_owned());
+
+        for (topology, _) in self.gfnff_jobs.drain() {
+            self.gfnff_results.insert(topology, aborted());
+        }
+        for (topology, _) in self.opls_jobs.drain() {
+            self.opls_results.insert(topology, aborted());
+        }
+
+        // Queued behind the running xTB or ORCA jobs.
+        for a in self.assignments.values() {
+            if a.pending && a.family.is_system_potential() {
+                self.gfnff_results.insert(a.topology, aborted());
+            }
+        }
+
+        self.assignments.retain(|_, a| !a.pending);
+        self.dirty = true;
     }
 
     fn retry_opls(&mut self) {
@@ -582,23 +734,34 @@ impl ForceFields {
                     .collect(),
                 ..input
             };
-            let result = if self.family.is_gfnff() {
+            let result = if self.family.is_system_potential() {
                 if let Some(result) = self.gfnff_results.get(&topology) {
                     Some(result.clone())
                 } else if self.gfnff_jobs.contains_key(&topology) || self.gfnff_jobs.len() >= 2 {
                     None
                 } else {
-                    let mut backend = self.params.as_ref().unwrap().gfnff().unwrap().clone();
-                    // The override is for the combined simulation, not each displayed molecule.
-                    backend.total_charge = None;
+                    let params = self.params.as_ref().unwrap();
                     let cancel = Arc::new(AtomicBool::new(false));
-                    backend.cancel = Some(cancel.clone());
+
+                    // Total-charge overrides are for the combined simulation, not each displayed
+                    // molecule.
+                    let backend: Box<dyn SystemPotentialBackend + Send> =
+                        if let Some(set) = params.surff() {
+                            let mut set = set.clone();
+                            set.total_charge = None;
+                            set.cancel = Some(cancel.clone());
+                            Box::new(set)
+                        } else {
+                            let mut set = params.gfnff().unwrap().clone();
+                            set.total_charge = None;
+                            set.cancel = Some(cancel.clone());
+                            Box::new(set)
+                        };
+
                     let (tx, receiver) = mpsc::channel();
                     self.gfnff_jobs
                         .insert(topology, GfnffJob { receiver, cancel });
                     thread::spawn(move || {
-                        use dynamics::params::potential::SystemPotentialBackend;
-
                         let _ = tx.send(backend.prepare(&input).map_err(|e| e.descrip));
                     });
                     None
@@ -770,7 +933,10 @@ impl ForceFields {
 
 impl State {
     pub fn sync_gfnff_md_config(&mut self) -> Result<(), String> {
-        if !self.force_fields.family.is_gfnff() {
+        if self.force_fields.family == ForceFieldFamily::OrcaSurff {
+            return self.sync_surff_md_config();
+        }
+        if !self.force_fields.family.is_xtb() {
             return Ok(());
         }
 
@@ -779,9 +945,15 @@ impl State {
             .params
             .as_mut()
             .and_then(|p| p.gfnff_mut())
-            .ok_or("GFN-FF parameters are not loaded")?;
+            .ok_or("xTB parameters are not loaded")?;
+        // Dynamics, or the program whose MD runs this method.
+        if self.to_save.md.backend != MdBackend::for_xtb_method(set.method) {
+            self.to_save.md.backend = MdBackend::Dynamics;
+        }
+
         let previous = set.alpb_solvent.clone();
-        configure_gfnff_md(&mut self.to_save.md.config, set)?;
+        let alpb = alpb_available(set, self.to_save.md.backend);
+        configure_gfnff_md(&mut self.to_save.md.config, set, alpb)?;
 
         if set.alpb_solvent != previous {
             self.force_fields.invalidate();
@@ -790,11 +962,24 @@ impl State {
             self.ui.ff_params.gfnff_job = None;
         }
 
-        let xtb_md = self.force_fields.family == ForceFieldFamily::Gfnn
-            && self.to_save.md.backend == crate::md::MdBackend::xTb;
-        if !xtb_md {
-            self.to_save.md.backend = crate::md::MdBackend::Dynamics;
+        Ok(())
+    }
+
+    /// SURFF runs only in ORCA.
+    fn sync_surff_md_config(&mut self) -> Result<(), String> {
+        let set = self
+            .force_fields
+            .params
+            .as_mut()
+            .and_then(|p| p.surff_mut())
+            .ok_or("SURFF parameters are not loaded")?;
+        let previous = set.alpb_solvent.clone();
+        configure_surff_md(&mut self.to_save.md.config, set)?;
+
+        if set.alpb_solvent != previous {
+            self.force_fields.invalidate();
         }
+        self.to_save.md.backend = MdBackend::Orca;
 
         Ok(())
     }
@@ -802,10 +987,8 @@ impl State {
     /// Avoid starting synchronous network work from MD/energy/export UI paths.
     /// Only molecules actually selected for this simulation can block it.
     pub fn check_md_force_fields(&self) -> Result<(), String> {
-        if matches!(
-            self.force_fields.family,
-            ForceFieldFamily::Amber | ForceFieldFamily::Gfnn | ForceFieldFamily::GfnffNative
-        ) {
+        let family = self.force_fields.family;
+        if family == ForceFieldFamily::Amber || family.is_system_potential() {
             return Ok(());
         }
 
@@ -887,9 +1070,14 @@ impl State {
     }
 
     pub fn select_force_field(&mut self, family: ForceFieldFamily) -> Result<(), String> {
+        let family = match family {
+            ForceFieldFamily::OplsNucleic => ForceFieldFamily::Opls,
+            family => family,
+        };
         if family == self.force_fields.family {
             return Ok(());
         }
+
         // Capture newly loaded Amber annotations before changing the family.
         self.refresh_force_fields();
         let mut params = if family == ForceFieldFamily::Amber {
@@ -897,12 +1085,23 @@ impl State {
         } else {
             Some(FfParamSet::from_family(family).map_err(|e| e.to_string())?)
         };
+        // Executable xTB families default to their program's MD.
+        let backend = match family.xtb_method() {
+            _ if family == ForceFieldFamily::OrcaSurff => MdBackend::Orca,
+            Some(method) if !family.is_native() => MdBackend::for_xtb_method(method),
+            _ => MdBackend::Dynamics,
+        };
         if let Some(set) = params.as_mut().and_then(|p| p.gfnff_mut()) {
-            configure_gfnff_md(&mut self.to_save.md.config, set)?;
+            let alpb = alpb_available(set, backend);
+            configure_gfnff_md(&mut self.to_save.md.config, set, alpb)?;
+        }
+        if let Some(set) = params.as_mut().and_then(|p| p.surff_mut()) {
+            configure_surff_md(&mut self.to_save.md.config, set)?;
         }
 
         self.force_fields.params = params;
         self.force_fields.sync_xtb();
+        self.force_fields.sync_orca();
         self.ui.ff_params.gfnff_executable = None;
         self.ui.ff_params.gfnff_library = None;
         let previous_family = self.force_fields.family;
@@ -919,26 +1118,27 @@ impl State {
         cfg.lj_cutoff = preset.lj_cutoff;
         cfg.lj_modifier = preset.lj_modifier;
         cfg.water_model = None;
-        if family.is_gfnff() {
+        if family.is_system_potential() {
             cfg.solvent = preset.solvent;
             cfg.barostat_cfg = None;
             cfg.hydrogen_constraint = preset.hydrogen_constraint;
             cfg.overrides.skip_counterion_insertion = true;
-            self.to_save.md.backend = if family == ForceFieldFamily::Gfnn {
-                MdBackend::xTb
-            } else {
-                MdBackend::Dynamics
-            };
-        } else if previous_family.is_gfnff() {
+            self.to_save.md.backend = backend;
+            // Flexible hydrogens without mass repartitioning; ORCA's default is 0.5 fs.
+            if family == ForceFieldFamily::OrcaSurff && self.to_save.md.dt > 0.001 {
+                self.to_save.md.dt = 0.0005;
+            }
+        } else if previous_family.is_system_potential() {
             cfg.overrides.skip_counterion_insertion = false;
-            if self.to_save.md.backend == crate::md::MdBackend::xTb {
-                self.to_save.md.backend = crate::md::MdBackend::Dynamics;
+            if self.to_save.md.backend.is_xtb() || self.to_save.md.backend == MdBackend::Orca {
+                self.to_save.md.backend = MdBackend::Dynamics;
             }
         }
         self.ui.md.sync(cfg, self.to_save.md.dt);
 
         self.volatile.md_local.run = None;
         self.volatile.thread_receivers.xtb_md = None;
+        self.volatile.thread_receivers.orca_md = None;
         self.volatile.md_local.launching = false;
         self.volatile.md_local.mol_dynamics = None;
         self.volatile.md_local.draw_md_mols = false;
@@ -1042,16 +1242,29 @@ impl State {
     }
 }
 
-/// Whether GFN-FF has an xTB executable: installed, or a path typed into the parameters window.
-fn xtb_available(state: &State) -> bool {
-    let set_path = state
-        .force_fields
-        .params
-        .as_ref()
-        .and_then(|p| p.gfnff())
-        .and_then(|set| set.executable.as_ref());
+/// xTB's build runs GFN-FF and GFN2-xTB; g-xTB's runs g-xTB.
+pub(crate) fn xtb_tool(method: XtbMethod) -> Tool {
+    match method {
+        XtbMethod::Gxtb => Tool::Gxtb,
+        _ => Tool::Xtb,
+    }
+}
 
-    set_path.is_some_and(|path| path.is_file()) || is_installed(Tool::Xtb)
+/// Whether `tool` is available: installed, or a path typed into the parameters window.
+fn tool_available(state: &State, tool: Tool) -> bool {
+    let params = state.force_fields.params.as_ref();
+    let set_path = if tool == Tool::Orca {
+        params
+            .and_then(|p| p.surff())
+            .and_then(|set| set.executable.as_ref())
+    } else {
+        params
+            .and_then(|p| p.gfnff())
+            .filter(|set| xtb_tool(set.method) == tool)
+            .and_then(|set| set.executable.as_ref())
+    };
+
+    set_path.is_some_and(|path| path.is_file()) || is_installed(tool)
 }
 
 /// Shared by the sidebar and the MD panel, so the two cannot diverge. `compact` shows only the
@@ -1068,9 +1281,13 @@ pub fn selector(state: &mut State, ui: &mut Ui, id: &str, compact: bool, md_only
                 // others work in a simple manner.
                 // ForceFieldFamily::Charmm36,
                 ForceFieldFamily::Opls,
-                ForceFieldFamily::OplsNucleic,
                 ForceFieldFamily::Gfnn,
                 ForceFieldFamily::GfnffNative,
+                ForceFieldFamily::Gfn2,
+                ForceFieldFamily::Gfn2Native,
+                ForceFieldFamily::Gxtb,
+                ForceFieldFamily::GxtbNative,
+                ForceFieldFamily::OrcaSurff,
             ] {
                 ui.selectable_value(&mut family, value, family_name(value));
             }
@@ -1078,7 +1295,9 @@ pub fn selector(state: &mut State, ui: &mut Ui, id: &str, compact: bool, md_only
         .response
         .on_hover_text(
             "Assign this force field's atom types and charges to open and newly loaded molecules. \
-             Also updates MD defaults. Unsupported molecules are left unparameterized.",
+             Also updates MD defaults. Unsupported molecules are left unparameterized. \
+             GFN2-xTB and g-xTB are tight-binding methods, run as MD potentials: far costlier than GFN-FF. \
+             SURFF is ORCA 7's universal force field; it runs MD in ORCA only.",
         );
     if family != state.force_fields.family {
         if let Err(e) = state.select_force_field(family) {
@@ -1096,10 +1315,20 @@ pub fn selector(state: &mut State, ui: &mut Ui, id: &str, compact: bool, md_only
         return;
     }
 
-    let needs_xtb = state.force_fields.family == ForceFieldFamily::Gfnn
-        || state.to_save.md.backend == MdBackend::xTb;
-    if needs_xtb && !xtb_available(state) {
-        install_btn(state, Tool::Xtb, ui);
+    let needed = match state.force_fields.family {
+        ForceFieldFamily::Gfnn | ForceFieldFamily::Gfn2 => Some(Tool::Xtb),
+        ForceFieldFamily::Gxtb => Some(Tool::Gxtb),
+        ForceFieldFamily::OrcaSurff => Some(Tool::Orca),
+        _ => match state.to_save.md.backend {
+            MdBackend::xTb => Some(Tool::Xtb),
+            MdBackend::Gxtb => Some(Tool::Gxtb),
+            _ => None,
+        },
+    };
+    if let Some(tool) = needed
+        && !tool_available(state, tool)
+    {
+        install_btn(state, tool, ui);
     }
 
     let errors: Vec<_> = state
@@ -1141,15 +1370,18 @@ pub fn selector(state: &mut State, ui: &mut Ui, id: &str, compact: bool, md_only
             state.force_fields.retry_opls();
         }
     }
-    if !state.force_fields.gfnff_jobs.is_empty() {
+    let family = state.force_fields.family;
+    if family.is_system_potential() && !state.force_fields.gfnff_jobs.is_empty() {
+        let name = match family.xtb_method() {
+            Some(method) => method.name(),
+            None => "SURFF",
+        };
         ui.spinner();
-        ui.label("Preparing GFN-FF…");
+        ui.label(format!("Preparing {name}…"));
+        abort_btn(state, ui);
         ui.request_repaint_after(std::time::Duration::from_millis(50));
     }
-    if state.force_fields.family.is_gfnff()
-        && has_errors
-        && ui.small_button("Retry GFN-FF").clicked()
-    {
+    if family.is_system_potential() && has_errors && ui.small_button("Retry").clicked() {
         state.force_fields.invalidate();
     }
     if !state.force_fields.opls_jobs.is_empty() {
@@ -1163,6 +1395,18 @@ pub fn selector(state: &mut State, ui: &mut Ui, id: &str, compact: bool, md_only
              The public service allows five submissions per ten minutes; further requests \
              wait automatically in the background. Cached molecules are available immediately.",
         );
+        abort_btn(state, ui);
         ui.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Shown only while parameterization runs.
+fn abort_btn(state: &mut State, ui: &mut Ui) {
+    if ui
+        .button(RichText::new("Abort").color(Color32::LIGHT_RED))
+        .on_hover_text("Stop parameterizing. Affected molecules are left unparameterized; Retry restarts them.")
+        .clicked()
+    {
+        state.force_fields.abort();
     }
 }

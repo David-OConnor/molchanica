@@ -1,4 +1,4 @@
-//! Native xTB GFN-FF MD and trajectory playback.
+//! Native xTB MD (GFN-FF, GFN2-xTB, or g-xTB in its xtb build) and trajectory playback.
 
 use std::{
     collections::HashSet,
@@ -15,10 +15,14 @@ use std::{
 
 use bio_files::{
     gromacs::OutputEnergy,
-    xtb::{XtbFrame, XtbInput, XtbOutput},
+    xtb::{XtbFrame, XtbInput, XtbMdMethod, XtbOutput, XtbSolvent, XtbSolventModel},
 };
 use dynamics::{
-    FfMolType, ForceFieldFamily, Integrator, SimBoxInit, params::potential::SystemPotentialBackend,
+    FfMolType, Integrator,
+    params::{
+        gfnff::{GfnffEngine, XtbMethod},
+        potential::SystemPotentialBackend,
+    },
     snapshot::Snapshot,
 };
 use graphics::{EngineUpdates, Scene};
@@ -27,9 +31,11 @@ use mol_defs::molecules::common::MoleculeCommon;
 
 use crate::{
     cam::{VIEW_DIR_FRONT, reset_camera},
+    external_tools::find_executable,
     file_io::save_mol_set_as_gro,
     md::{
-        self, STATIC_ATOM_DIST_THRESH,
+        self, MdBackend,
+        force_fields::xtb_tool,
         trajectory::{AutoLoad, LoadKind, Trajectory, posits_frame_bytes, xtb_frame_bytes},
     },
     state::{ComputationType, State},
@@ -75,115 +81,35 @@ impl Drop for XtbRun {
     }
 }
 
+/// bio_files' equivalent.
+pub(crate) fn md_method(method: XtbMethod) -> XtbMdMethod {
+    match method {
+        XtbMethod::Gfnff => XtbMdMethod::Gfnff,
+        XtbMethod::Gfn2 => XtbMdMethod::Gfn2,
+        XtbMethod::Gxtb => XtbMdMethod::Gxtb,
+    }
+}
+
 fn prepare_input(state: &State) -> io::Result<PreparedInput> {
-    if state.force_fields.family != ForceFieldFamily::Gfnn {
-        return Err(io::Error::other("The xTB backend requires GFN-FF (xTB)."));
-    }
-
-    let cfg = &state.to_save.md.config;
-    let selected = md::get_mols_sel_for_md(state);
-    if selected.is_empty() {
-        return Err(io::Error::other("Select at least one molecule for xTB MD."));
-    }
-
-    if state.ui.md.peptide_static
-        && selected
-            .iter()
-            .any(|(kind, _, _)| *kind == FfMolType::Peptide)
-    {
-        return Err(io::Error::other("Disable Pep static for native xTB MD."));
-    }
-
-    let box_dims = match cfg.sim_box {
-        SimBoxInit::Fixed((lo, hi)) => {
-            let extent = hi - lo;
-            if extent.to_arr().iter().any(|v| !v.is_finite() || *v <= 0.) {
-                return Err(io::Error::other(
-                    "The fixed box for xTB molecule placement needs finite, positive dimensions.",
-                ));
-            }
-
-            Some((extent.x, extent.y, extent.z))
-        }
-        SimBoxInit::Pad(_) => None,
-    };
-    let ligand_selected = selected
-        .iter()
-        .any(|(kind, _, _)| *kind == FfMolType::SmallOrganic);
-    let near_lig =
-        (state.ui.md.peptide_only_near_ligs && ligand_selected).then_some(STATIC_ATOM_DIST_THRESH);
-    let (molecules, peptide_atoms) = md::setup_mols_dyn_with_residues(
-        &selected,
-        &state.mol_specific_params,
-        false,
-        near_lig,
-        md::MdPlacement::Pack(box_dims),
-        Some(&md::peptide_residue_map(state)),
-        ForceFieldFamily::Gfnn,
-    )
-    .map_err(|e| io::Error::other(e.to_string()))?;
-    let requested_count: usize = selected.iter().map(|(_, _, count)| (*count).max(1)).sum();
-    if molecules.len() != requested_count {
-        return Err(io::Error::other("Unable to place all xTB molecule copies."));
-    }
-
-    let mut atoms = Vec::new();
-    let mut mols = Vec::new();
-    let mut names = selected
-        .iter()
-        .flat_map(|(_, m, copies)| std::iter::repeat_n(m.ident.clone(), (*copies).max(1)));
-
-    for molecule in molecules {
-        let name = names.next().unwrap_or_else(|| "GFN-FF".into());
-        let mut molecule_atoms = molecule.atoms.clone();
-        for atom in &mut molecule_atoms {
-            atom.force_field_type = None;
-            atom.partial_charge = None;
-        }
-
-        if let Some(positions) = &molecule.atom_posits {
-            if positions.len() != molecule_atoms.len() {
-                return Err(io::Error::other(format!(
-                    "{name} has mismatched atom and coordinate counts after xTB placement."
-                )));
-            }
-
-            for (atom, position) in molecule_atoms.iter_mut().zip(positions) {
-                atom.posit = *position;
-            }
-        }
-
-        if let Some(atom) = molecule_atoms
-            .iter()
-            .find(|atom| atom.posit.to_arr().iter().any(|v| !v.is_finite()))
-        {
-            return Err(io::Error::other(format!(
-                "{name} atom {} has non-finite coordinates after xTB placement.",
-                atom.serial_number
-            )));
-        }
-
-        let viewer_atoms: Vec<_> = molecule_atoms.iter().map(Into::into).collect();
-        let bonds = molecule
-            .bonds
-            .iter()
-            .map(|b| mol_defs::molecules::Bond::from_generic(b, &viewer_atoms))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| io::Error::other("Invalid xTB input bonds"))?;
-        mols.push((
-            molecule.ff_mol_type,
-            MoleculeCommon::new(name, viewer_atoms, bonds, Default::default(), None),
-            1,
+    let family = state.force_fields.family;
+    if !family.is_xtb() {
+        return Err(io::Error::other(
+            "The xTB backend requires an xTB family force field.",
         ));
-        atoms.extend(molecule_atoms);
     }
 
+    let placed = md::place_system(state, family, &state.to_save.md.backend.to_string())?;
+    let atoms = placed
+        .molecules
+        .into_iter()
+        .flat_map(|(atoms, _)| atoms)
+        .collect();
     let input = native_input(state, atoms)?;
 
     Ok(PreparedInput {
         input,
-        mols,
-        peptide_atoms,
+        mols: placed.mols,
+        peptide_atoms: placed.peptide_atoms,
     })
 }
 
@@ -200,14 +126,44 @@ fn native_input(state: &State, atoms: Vec<bio_files::AtomGeneric>) -> io::Result
     let set = state
         .selected_force_field()
         .gfnff()
-        .ok_or_else(|| io::Error::other("GFN-FF parameters are not loaded"))?;
+        .ok_or_else(|| io::Error::other("xTB parameters are not loaded"))?;
+    let method = md_method(set.method);
+    let backend = MdBackend::for_xtb_method(set.method);
+    if state.to_save.md.backend != backend {
+        return Err(io::Error::other(format!(
+            "{} MD runs on the {backend} backend.",
+            method.name()
+        )));
+    }
+
+    // Validate as the program runs it; native sets otherwise differ in ALPB.
+    let mut program_set = set.clone();
+    program_set.engine = GfnffEngine::Executable;
     let cfg = &state.to_save.md.config;
-    set.validate_config(cfg)
+    program_set
+        .validate_config(cfg)
         .map_err(|e| io::Error::other(e.to_string()))?;
     let charge = set.charge().map_err(|e| io::Error::other(e.to_string()))?;
+    let gfnff = method == XtbMdMethod::Gfnff;
     let (elements, positions) = topology_system(&atoms);
-    let topology = set.cached_topology(&elements, &positions).ok().flatten();
+    let topology = gfnff
+        .then(|| set.cached_topology(&elements, &positions).ok().flatten())
+        .flatten();
+    // Native sets don't resolve the program.
+    let executable = set
+        .executable
+        .clone()
+        .or_else(|| find_executable(xtb_tool(set.method)).ok());
+    let solvent = if backend == MdBackend::Gxtb {
+        state.volatile.md_local.gxtb_solvent.clone()
+    } else {
+        set.alpb_solvent.as_deref().map(|name| XtbSolvent {
+            model: XtbSolventModel::Alpb,
+            name: name.trim().to_owned(),
+        })
+    };
     let input = XtbInput {
+        method,
         atoms,
         dt: state.to_save.md.dt as f64,
         num_steps: state.to_save.md.num_steps as usize,
@@ -219,13 +175,9 @@ fn native_input(state: &State, atoms: Vec<bio_files::AtomGeneric>) -> io::Result
             .unwrap_or(DEFAULT_FRAME_INTERVAL),
         relaxation_iters: cfg.max_init_relaxation_iters,
         charge,
-        alpb_solvent: set
-            .alpb_solvent
-            .as_deref()
-            .map(str::trim)
-            .map(str::to_owned),
-        parameter_file: set.parameter_file.clone(),
-        executable: set.executable.clone(),
+        solvent,
+        parameter_file: set.parameter_file.clone().filter(|_| gfnff),
+        executable,
         timeout: None,
         topology,
         frame_step: 1,
@@ -244,7 +196,7 @@ fn topology_system(atoms: &[bio_files::AtomGeneric]) -> (Vec<na_seq::Element>, V
 }
 
 fn prepare_run(state: &State) -> io::Result<PreparedInput> {
-    if let Some(md::runs::RunInputs::Xtb { geometry, mols }) =
+    if let Some(md::runs::RunInputs::Xtb { geometry, mols, .. }) =
         &state.volatile.md_local.opened_inputs
     {
         let input = native_input(state, geometry.clone())?;
@@ -294,13 +246,19 @@ pub fn launch_md(state: &mut State) {
     prepared.input.frame_step = auto_load.step;
 
     let options = state.volatile.md_local.xtb_options.clone();
-    let gfnff = state.selected_force_field().gfnff().cloned();
+    let backend = state.to_save.md.backend.to_string();
+    let method = prepared.input.method;
+    let gfnff = state
+        .selected_force_field()
+        .gfnff()
+        .filter(|_| method == XtbMdMethod::Gfnff)
+        .cloned();
     let (tx, receiver) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
     let computation = state.volatile.ongoing_computations.start(
         ComputationType::MolecularDynamics,
-        "xTB",
+        &backend,
         Some(format!("{} steps", prepared.input.num_steps)),
     );
     state.volatile.md_local.run = None;
@@ -353,7 +311,7 @@ pub fn launch_md(state: &mut State) {
     });
     state.volatile.thread_receivers.xtb_md = Some(XtbRun { receiver, cancel });
 
-    let mut msg = String::from("Running xTB MD...");
+    let mut msg = format!("Running {} MD in {backend}...", method.name());
     if let Some(limit) = auto_load.limit {
         msg += &format!(
             " Frame step {} on load, {}.",

@@ -22,7 +22,8 @@ use bio_files::{
 };
 use dynamics::{
     ComputationDevice, FfMolType, ForceFieldFamily, MdConfig, MdOverrides, MdState, MolDynamics,
-    ParamError, SimBoxInit, Solvent, compute_energy_snapshot, params::FfParamSet,
+    ParamError, SimBoxInit, Solvent, compute_energy_snapshot,
+    params::{FfParamSet, gfnff::XtbMethod},
     snapshot::Snapshot,
 };
 use graphics::{EngineUpdates, Entity, Scene};
@@ -43,6 +44,7 @@ use crate::{
 pub mod force_fields;
 pub mod gromacs;
 pub mod mdposit;
+pub mod orca;
 pub mod runs;
 pub mod trajectory;
 pub mod viewer;
@@ -105,6 +107,9 @@ pub struct MdStateLocal {
     pub gromacs_output: Option<GromacsOutput>,
     pub gromacs_setup: gromacs::Setup,
     pub xtb_options: bio_files::xtb::XtbMdOptions,
+    /// GBE or COSMO, for g-xTB's MD. ALPB is in the xTB parameter set.
+    pub gxtb_solvent: Option<bio_files::xtb::XtbSolvent>,
+    pub orca_options: orca::OrcaMdOptions,
     pub opened_inputs: Option<runs::RunInputs>,
     pub viewer: SnapshotViewer,
     // todo: putting back for now
@@ -425,7 +430,10 @@ pub fn filter_peptide_atoms(
 }
 
 /// Retain covalent topology for the selected peptide atoms.
-fn filter_peptide_bonds(mol: &MoleculeCommon, atoms: &[AtomGeneric]) -> Vec<BondGeneric> {
+pub(crate) fn filter_peptide_bonds(
+    mol: &MoleculeCommon,
+    atoms: &[AtomGeneric],
+) -> Vec<BondGeneric> {
     let included: HashSet<_> = atoms.iter().map(|a| a.serial_number).collect();
     mol.bonds
         .iter()
@@ -950,15 +958,13 @@ fn build_dynamics_with_residues(
         ..cfg.clone()
     };
 
-    let mut gfnff_params = param_set.gfnff().map(|backend| {
-        let mut set = FfParamSet::new_gfnff();
-        *set.gfnff_mut().unwrap() = backend.clone();
-
-        set
-    });
+    let mut gfnff_params = param_set
+        .gfnff()
+        .map(|backend| FfParamSet::from_xtb_set(backend.clone()));
     if let Some(set) = &mut gfnff_params {
-        force_fields::configure_gfnff_md(&mut cfg, set.gfnff_mut().unwrap())
-            .map_err(|e| ParamError::new(&e))?;
+        let set = set.gfnff_mut().unwrap();
+        let alpb = set.has_alpb();
+        force_fields::configure_gfnff_md(&mut cfg, set, alpb).map_err(|e| ParamError::new(&e))?;
     }
 
     println!("Initializing MD state...");
@@ -1448,6 +1454,134 @@ pub(crate) fn setup_mols_dyn(
     )
 }
 
+/// Molecules selected for MD, packed into the box, for an engine outside Dynamics.
+pub(crate) struct PlacedSystem {
+    /// Each copy's atoms at their placed positions, with no force field types or charges, and its
+    /// bonds. Serial numbers repeat across copies.
+    pub molecules: Vec<(Vec<AtomGeneric>, Vec<BondGeneric>)>,
+    /// For the viewer, in the same atom order.
+    pub mols: Vec<(FfMolType, MoleculeCommon, usize)>,
+    pub peptide_atoms: HashSet<(usize, usize)>,
+}
+
+/// Place the molecules selected for MD with `engine`, e.g. `xTB`.
+pub(crate) fn place_system(
+    state: &State,
+    family: ForceFieldFamily,
+    engine: &str,
+) -> io::Result<PlacedSystem> {
+    let cfg = &state.to_save.md.config;
+    let selected = get_mols_sel_for_md(state);
+    if selected.is_empty() {
+        return Err(io::Error::other(format!(
+            "Select at least one molecule for {engine} MD."
+        )));
+    }
+
+    if state.ui.md.peptide_static
+        && selected
+            .iter()
+            .any(|(kind, _, _)| *kind == FfMolType::Peptide)
+    {
+        return Err(io::Error::other(format!(
+            "Disable Pep static for {engine} MD."
+        )));
+    }
+
+    let box_dims = match cfg.sim_box {
+        SimBoxInit::Fixed((lo, hi)) => {
+            let extent = hi - lo;
+            if extent.to_arr().iter().any(|v| !v.is_finite() || *v <= 0.) {
+                return Err(io::Error::other(format!(
+                    "The fixed box for {engine} molecule placement needs finite, positive \
+                     dimensions."
+                )));
+            }
+
+            Some((extent.x, extent.y, extent.z))
+        }
+        SimBoxInit::Pad(_) => None,
+    };
+    let ligand_selected = selected
+        .iter()
+        .any(|(kind, _, _)| *kind == FfMolType::SmallOrganic);
+    let near_lig =
+        (state.ui.md.peptide_only_near_ligs && ligand_selected).then_some(STATIC_ATOM_DIST_THRESH);
+    let (molecules, peptide_atoms) = setup_mols_dyn_with_residues(
+        &selected,
+        &state.mol_specific_params,
+        false,
+        near_lig,
+        MdPlacement::Pack(box_dims),
+        Some(&peptide_residue_map(state)),
+        family,
+    )
+    .map_err(|e| io::Error::other(e.to_string()))?;
+    let requested_count: usize = selected.iter().map(|(_, _, count)| (*count).max(1)).sum();
+    if molecules.len() != requested_count {
+        return Err(io::Error::other(format!(
+            "Unable to place all {engine} molecule copies."
+        )));
+    }
+
+    let mut placed = Vec::new();
+    let mut mols = Vec::new();
+    let mut names = selected
+        .iter()
+        .flat_map(|(_, m, copies)| std::iter::repeat_n(m.ident.clone(), (*copies).max(1)));
+
+    for molecule in molecules {
+        let name = names.next().unwrap_or_else(|| engine.to_owned());
+        let mut atoms = molecule.atoms.clone();
+        for atom in &mut atoms {
+            atom.force_field_type = None;
+            atom.partial_charge = None;
+        }
+
+        if let Some(positions) = &molecule.atom_posits {
+            if positions.len() != atoms.len() {
+                return Err(io::Error::other(format!(
+                    "{name} has mismatched atom and coordinate counts after {engine} placement."
+                )));
+            }
+
+            for (atom, position) in atoms.iter_mut().zip(positions) {
+                atom.posit = *position;
+            }
+        }
+
+        if let Some(atom) = atoms
+            .iter()
+            .find(|atom| atom.posit.to_arr().iter().any(|v| !v.is_finite()))
+        {
+            return Err(io::Error::other(format!(
+                "{name} atom {} has non-finite coordinates after {engine} placement.",
+                atom.serial_number
+            )));
+        }
+
+        let viewer_atoms: Vec<_> = atoms.iter().map(Into::into).collect();
+        let bonds = molecule
+            .bonds
+            .iter()
+            .map(|b| Bond::from_generic(b, &viewer_atoms))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| io::Error::other(format!("Invalid {engine} input bonds")))?;
+        mols.push((
+            molecule.ff_mol_type,
+            MoleculeCommon::new(name, viewer_atoms, bonds, Default::default(), None),
+            1,
+        ));
+        placed.push((atoms, molecule.bonds));
+    }
+
+    Ok(PlacedSystem {
+        molecules: placed,
+        mols,
+        peptide_atoms,
+    })
+}
+
 pub(crate) enum MdPlacement {
     Pack(Option<(f32, f32, f32)>),
     PreserveInput(Option<(Vec3, Vec3)>),
@@ -1462,8 +1596,9 @@ pub(crate) fn setup_mols_dyn_with_residues(
     peptide_residues: Option<&HashMap<String, PeptideMdResidues>>,
     ff_family: ForceFieldFamily,
 ) -> Result<(Vec<MolDynamics>, HashSet<(usize, usize)>), ParamError> {
-    let gfnff = ff_family.is_gfnff();
-    if gfnff {
+    let xtb_method = ff_family.xtb_method();
+    let system_potential = ff_family.is_system_potential();
+    if system_potential {
         validate_gfnff_positions(mols)?;
     }
 
@@ -1488,7 +1623,7 @@ pub(crate) fn setup_mols_dyn_with_residues(
                 mols,
                 near_lig_thresh,
             );
-            if gfnff || matches!(placement, MdPlacement::PreserveInput(_)) {
+            if system_potential || matches!(placement, MdPlacement::PreserveInput(_)) {
                 let positions = mol
                     .atom_posits
                     .iter()
@@ -1551,22 +1686,26 @@ pub(crate) fn setup_mols_dyn_with_residues(
             }
         };
 
-        if gfnff {
-            if dynamics_mol.atoms.is_empty() {
-                return Err(ParamError::new(&format!(
-                    "{} has no atoms selected for GFN-FF MD.",
-                    mol.ident
-                )));
-            }
-
+        if system_potential && dynamics_mol.atoms.is_empty() {
+            return Err(ParamError::new(&format!(
+                "{} has no atoms selected for {} MD.",
+                mol.ident,
+                ff_family.name()
+            )));
+        }
+        if let Some(method) = xtb_method {
+            let max = method.max_atomic_number();
             if let Some(atom) = dynamics_mol
                 .atoms
                 .iter()
-                .find(|atom| !(1..=86).contains(&atom.element.atomic_number()))
+                .find(|atom| !(1..=max).contains(&atom.element.atomic_number()))
             {
                 return Err(ParamError::new(&format!(
-                    "{} atom {} has an unsupported element ({}) for GFN-FF.",
-                    mol.ident, atom.serial_number, atom.element
+                    "{} atom {} has an unsupported element ({}) for {}.",
+                    mol.ident,
+                    atom.serial_number,
+                    atom.element,
+                    method.name()
                 )));
             }
         }
@@ -1673,6 +1812,23 @@ pub enum MdBackend {
     Gromacs,
     xTb,
     Orca,
+    /// xTB's MD, in g-xTB's xtb build.
+    Gxtb,
+}
+
+impl MdBackend {
+    /// xTB's MD engine, in xTB or g-xTB.
+    pub fn is_xtb(self) -> bool {
+        matches!(self, Self::xTb | Self::Gxtb)
+    }
+
+    /// The program whose MD runs `method`.
+    pub fn for_xtb_method(method: XtbMethod) -> Self {
+        match method {
+            XtbMethod::Gxtb => Self::Gxtb,
+            _ => Self::xTb,
+        }
+    }
 }
 
 impl Display for MdBackend {
@@ -1682,6 +1838,7 @@ impl Display for MdBackend {
             Self::Gromacs => "GROMACS",
             Self::xTb => "xTB",
             Self::Orca => "ORCA",
+            Self::Gxtb => "g-xTB",
         };
 
         write!(f, "{v}")
@@ -1749,18 +1906,33 @@ pub fn start_md(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdate
         return;
     }
 
-    if (!gromacs_files
-        && state.force_fields.family.is_gfnff()
-        && !matches!(
-            state.to_save.md.backend,
-            MdBackend::Dynamics | MdBackend::xTb
-        ))
-        || (state.to_save.md.backend == MdBackend::xTb
-            && state.force_fields.family != ForceFieldFamily::Gfnn)
+    // xTB families run on Dynamics, or their own program's MD.
+    let backend = state.to_save.md.backend;
+    let xtb_method = state.force_fields.family.xtb_method();
+    let program = xtb_method.map(MdBackend::for_xtb_method);
+    if (backend.is_xtb() && program != Some(backend))
+        || (!gromacs_files
+            && program.is_some_and(|p| backend != MdBackend::Dynamics && backend != p))
     {
+        let message = match (xtb_method, program) {
+            (Some(method), Some(program)) => {
+                format!(
+                    "{} runs on the Dynamics or {program} backend.",
+                    method.name()
+                )
+            }
+            _ => format!("The {backend} backend runs xTB families only."),
+        };
+        handle_err(&mut state.ui, message);
+
+        return;
+    }
+
+    let surff = state.force_fields.family == ForceFieldFamily::OrcaSurff;
+    if surff != (state.to_save.md.backend == MdBackend::Orca) {
         handle_err(
             &mut state.ui,
-            "xTB supports GFN-FF (xTB) only; GFN-FF supports the Dynamics and xTB backends.".into(),
+            "SURFF runs on the ORCA backend only, and ORCA runs SURFF only.".into(),
         );
 
         return;
@@ -1786,12 +1958,14 @@ pub fn start_md(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdate
 
     match state.to_save.md.backend {
         MdBackend::Dynamics => {
-            let message = if state.force_fields.family.is_gfnff() {
-                "Running MD. Initializing GFN-FF and relaxing the molecules..."
-            } else {
-                "Running MD. Initializing water, and relaxing the molecules..."
+            let message = match state.force_fields.family.xtb_method() {
+                Some(method) => format!(
+                    "Running MD. Initializing {} and relaxing the molecules...",
+                    method.name()
+                ),
+                None => "Running MD. Initializing water, and relaxing the molecules...".into(),
             };
-            handle_success(&mut state.ui, message.to_string());
+            handle_success(&mut state.ui, message);
 
             // We will wait a frame so we can display the message above.
             state.volatile.md_local.launching = true;
@@ -1801,9 +1975,8 @@ pub fn start_md(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdate
             // We will wait a frame so we can display the message above.
             gromacs::launch_md(state)
         }
-        MdBackend::xTb => xtb::launch_md(state),
-        // todo: For now, we launch ORCA MD from the quantum chemistry window.
-        MdBackend::Orca => {}
+        MdBackend::xTb | MdBackend::Gxtb => xtb::launch_md(state),
+        MdBackend::Orca => orca::launch_md(state),
     }
 }
 
@@ -1817,9 +1990,10 @@ pub fn start_md_energy_computation(state: &mut State) {
     match launch_md_energy_computation(state) {
         Ok(snap) => {
             if let Some(en) = &snap.energy_data {
-                let data = if state.force_fields.family.is_gfnff() {
+                let data = if let Some(method) = state.force_fields.family.xtb_method() {
                     format!(
-                        "GFN-FF potential energy: {:.6} kcal/mol",
+                        "{} potential energy: {:.6} kcal/mol",
+                        method.name(),
                         en.energy_potential
                     )
                 } else {

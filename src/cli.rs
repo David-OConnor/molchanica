@@ -239,9 +239,9 @@ pub(super) fn execute_one(
         }
         "align" => {
             let (mobile, reference) = selection_args(args).ok_or_else(|| new_invalid("Usage: align mobile, reference"))?;
-            crate::ui::popup::protein_comparison::start_expressions(state, mobile.trim(), reference.trim()).map_err(|e| new_invalid(&e))?;
+            crate::ui::popup::superposition::start_expressions(state, mobile.trim(), reference.trim()).map_err(|e| new_invalid(&e))?;
 
-            Ok("Protein comparison started; see Compare proteins".into())
+            Ok("Superposition started; see the superposition window".into())
         }
         "view" => {
             let (name, action) = selection_args(args).unwrap_or((args, "recall"));
