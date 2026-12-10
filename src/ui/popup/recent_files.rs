@@ -341,6 +341,26 @@ fn type_filter(state: &mut State, ui: &mut Ui) {
     let mut changed = false;
 
     ui.horizontal_wrapped(|ui| {
+        if ui
+            .button(RichText::new("All").color(COLOR_HIGHLIGHT))
+            .on_hover_text("Show all file types.")
+            .clicked()
+        {
+            state.ui.popup.recent_files_hidden_types.clear();
+            changed = true;
+        }
+
+        if ui
+            .button(RichText::new("None").color(COLOR_HIGHLIGHT))
+            .on_hover_text("Hide all file types.")
+            .clicked()
+        {
+            state.ui.popup.recent_files_hidden_types = TYPES_DISPLAY_ORDER.to_vec();
+            changed = true;
+        }
+
+        ui.add_space(COL_SPACING);
+
         for type_ in TYPES_DISPLAY_ORDER {
             let count = state
                 .to_save
@@ -378,16 +398,6 @@ fn type_filter(state: &mut State, ui: &mut Ui) {
                     .collect();
                 changed = true;
             }
-        }
-
-        if !state.ui.popup.recent_files_hidden_types.is_empty()
-            && ui
-                .button(RichText::new("All").color(COLOR_HIGHLIGHT))
-                .on_hover_text("Show all file types.")
-                .clicked()
-        {
-            state.ui.popup.recent_files_hidden_types.clear();
-            changed = true;
         }
     });
 

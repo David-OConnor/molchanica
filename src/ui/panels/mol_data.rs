@@ -36,13 +36,46 @@ use crate::{
     state::{MetadataTarget, State},
     ui::{
         COL_SPACING, COLOR_ACTION, COLOR_HIGHLIGHT, MAX_TITLE_LEN, load_all_idents_button, popup,
-        popup::MetadataSource, util::Idents,
+        popup::{MetadataSource, quantum_chem::QuickRun},
+        util::Idents,
     },
     util,
     util::{
         RedrawFlags, handle_err, handle_success, make_egui_color, make_lig_3d, make_lig_from_res,
     },
 };
+
+/// "Quick geom opt" and "Quick elec ρ": g-xTB runs with the built-in axtb. Returns which was clicked.
+fn quick_qc_btns(ui: &mut Ui) -> Option<QuickRun> {
+    let opt = button!(
+        ui,
+        "Quick geom opt",
+        COLOR_ACTION,
+        "Optimize this molecule's geometry with g-xTB, using the built-in axtb, then move its \
+        atoms to the result. Normal convergence.\n\n\
+        Neutral charge."
+    )
+    .clicked();
+
+    let density = button!(
+        ui,
+        "Quick elec ρ",
+        COLOR_ACTION,
+        "Calculate and open the total electron density at the current geometry, \
+        from a g-xTB single point with the built-in axtb. Valence basis \
+        (q-vSZP), so core electrons aren't included.\n\n\
+        Neutral charge."
+    )
+    .clicked();
+
+    if opt {
+        Some(QuickRun::GeomOpt)
+    } else if density {
+        Some(QuickRun::Density)
+    } else {
+        None
+    }
+}
 
 /// `posit_override` is for example, relative atom positions, such as a positioned ligand.
 /// `q_type` is the molecule's partial charge type.
@@ -1019,7 +1052,7 @@ pub(in crate::ui) fn display_mol_data(
         let mut join_clicked = false;
         let mut cancel_join = false;
         let mut make_3d = false;
-        let mut quick_density = false;
+        let mut quick_run = None;
         let mut load_all_idents = false;
 
         let loading_idents = state.volatile.thread_receivers.all_idents_avail.is_some();
@@ -1105,16 +1138,7 @@ pub(in crate::ui) fn display_mol_data(
                         }
                     }
 
-                    quick_density = button!(
-                        ui,
-                        "Quick elec ρ",
-                        COLOR_ACTION,
-                        "Calculate and open the total electron density at the current geometry, \
-                        from a g-xTB single point with the built-in axtb. Valence basis \
-                        (q-vSZP), so core electrons aren't included.\n\n\
-                        Neutral charge."
-                    )
-                    .clicked();
+                    quick_run = quick_qc_btns(ui);
 
                     if load_all_idents_button(ui, loading_idents) {
                         // Deferred; starting the lookup needs `state` mutably.
@@ -1200,6 +1224,11 @@ pub(in crate::ui) fn display_mol_data(
                     if ui.button("View on LMSD").clicked() {
                         lmsd::open_overview(&l.lmsd_id);
                     }
+
+                    quick_run = quick_qc_btns(ui);
+                }
+                MolGenericRef::NucleicAcid(_) => {
+                    quick_run = quick_qc_btns(ui);
                 }
                 _ => (),
             }
@@ -1214,8 +1243,8 @@ pub(in crate::ui) fn display_mol_data(
             m.idents.push(MolIdent::PubChem(cid));
         }
 
-        if quick_density {
-            popup::quantum_chem::start_quick_density(state, ui);
+        if let Some(run) = quick_run {
+            popup::quantum_chem::start_quick(state, ui, run);
         }
 
         if load_all_idents

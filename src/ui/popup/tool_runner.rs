@@ -29,7 +29,7 @@ use super::{
     external_tools::tool_links,
     flex_lists::{self, PageLists},
     quantum_chem::{
-        self, GeometryFrom, PythonPreview, QcRequest,
+        self, GeometryFrom, PythonPreview, QcApply, QcRequest,
         axtb::AxtbForm,
         hartree::HartreeForm,
         orca::{GeometrySources, OrcaForm},
@@ -59,7 +59,7 @@ use crate::{
         misc::{self, selector_box, selector_option},
         util::open_dir,
     },
-    util::{handle_err, handle_success},
+    util::{RedrawFlags, handle_err, handle_success},
     wavefunction,
 };
 
@@ -283,18 +283,26 @@ impl ToolWindows {
 }
 
 /// Finish quantum chemistry runs even when the window is closed.
-pub(in crate::ui) fn poll_quantum_chem(state: &mut State, ctx: &egui::Context) {
-    let Some(result) = state.ui.tool_windows.quantum_chem().poll() else {
+pub(in crate::ui) fn poll_quantum_chem(
+    state: &mut State,
+    redraw: &mut RedrawFlags,
+    ctx: &egui::Context,
+) {
+    let Some(quick) = state.ui.tool_windows.quantum_chem().poll() else {
         return;
     };
 
-    match result.and_then(|path| {
-        let name = state.ui.tool_windows.quantum_chem().run_name(&path);
-        wavefunction::open(state, &path, name, false)
-            .map_err(|e| format!("Couldn't load {}: {e}", path.display()))
-    }) {
-        Ok(i) => wavefunction::start_plots(state, &[i], ctx),
-        Err(error) => handle_err(&mut state.ui, error),
+    match quick {
+        QuickFinish::Density(result) => match result.and_then(|path| {
+            let name = state.ui.tool_windows.quantum_chem().run_name(&path);
+            wavefunction::open(state, &path, name, false)
+                .map_err(|e| format!("Couldn't load {}: {e}", path.display()))
+        }) {
+            Ok(i) => wavefunction::start_plots(state, &[i], ctx),
+            Err(error) => handle_err(&mut state.ui, error),
+        },
+        QuickFinish::Geometry(Ok(apply)) => quantum_chem::apply_result(state, apply, redraw),
+        QuickFinish::Geometry(Err(error)) => handle_err(&mut state.ui, error),
     }
 }
 
@@ -1141,14 +1149,24 @@ enum JobResult {
 pub(super) enum JobAction {
     Run,
     QuickDensity,
+    /// Optimize, then apply the final geometry to the molecule.
+    QuickOpt,
     Install,
     ProjectInput,
+}
+
+/// What a quick run from the molecule panel leaves to do once it finishes.
+pub(super) enum QuickFinish {
+    /// The Molden file to open.
+    Density(Result<PathBuf, String>),
+    /// The final geometry to apply.
+    Geometry(Result<QcApply, String>),
 }
 
 impl JobAction {
     fn label(self) -> &'static str {
         match self {
-            Self::Run | Self::QuickDensity => "Running",
+            Self::Run | Self::QuickDensity | Self::QuickOpt => "Running",
             Self::Install => "Installing",
             Self::ProjectInput => "Converting input",
         }
@@ -1456,8 +1474,8 @@ impl ToolWindow {
             .map(|(_, name)| name.clone())
     }
 
-    /// Returns the Molden file to open when a quick density run finishes.
-    pub(crate) fn poll(&mut self) -> Option<Result<PathBuf, String>> {
+    /// Returns what's left to do when a quick run finishes.
+    pub(super) fn poll(&mut self) -> Option<QuickFinish> {
         let receiver = self.receiver.as_ref()?;
         let (result, elapsed) = match receiver.try_recv() {
             Ok(result) => result,
@@ -1474,10 +1492,13 @@ impl ToolWindow {
             }
         };
 
-        let density = match (&result, self.started) {
-            (JobResult::Run(run), Some((_, JobAction::QuickDensity))) => {
-                Some(run.as_ref().map_err(Clone::clone).and_then(molden_file))
-            }
+        let quick = match (&result, self.started) {
+            (JobResult::Run(run), Some((_, JobAction::QuickDensity))) => Some(
+                QuickFinish::Density(run.as_ref().map_err(Clone::clone).and_then(molden_file)),
+            ),
+            (JobResult::Run(run), Some((_, JobAction::QuickOpt))) => Some(QuickFinish::Geometry(
+                run.as_ref().map_err(Clone::clone).and_then(final_geometry),
+            )),
             _ => None,
         };
 
@@ -1518,7 +1539,7 @@ impl ToolWindow {
         self.control = None;
         self.started = None;
 
-        density
+        quick
     }
 
     pub(crate) fn for_binding() -> Self {
@@ -3285,6 +3306,24 @@ fn molden_file(result: &AdapterResult) -> Result<PathBuf, String> {
         "{reason}\nRun files: {}",
         result.directory.display()
     ))
+}
+
+/// The run's final geometry, and the molecule to apply it to: as "Apply geometry to" does.
+fn final_geometry(result: &AdapterResult) -> Result<QcApply, String> {
+    let details = &result.details;
+    let path = details["final_geometry"].as_str();
+    let target = MolTarget::from_json(&details["molecule"]);
+
+    match (path, target) {
+        (Some(path), Some(target)) => Ok(QcApply::Geometry {
+            target,
+            path: PathBuf::from(path),
+        }),
+        _ => Err(format!(
+            "The run has no final geometry to apply.\nRun files: {}",
+            result.directory.display()
+        )),
+    }
 }
 
 fn primary_file(tool: Tool, result: &AdapterResult) -> Option<PathBuf> {
