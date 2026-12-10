@@ -485,8 +485,17 @@ fn geometry(state: &State, from: GeometryFrom) -> Result<Geometry, &'static str>
     })
 }
 
-/// Runs a g-xTB single point with the built-in axtb.
-pub(in crate::ui) fn start_quick_density(state: &mut State, ui: &Ui) {
+/// A g-xTB run on the active molecule with the built-in axtb, from the molecule panel.
+#[derive(Clone, Copy)]
+pub(in crate::ui) enum QuickRun {
+    /// Single point, then open the electron density.
+    Density,
+    /// Optimize, then apply the final geometry to the molecule.
+    GeomOpt,
+}
+
+/// Runs g-xTB with the built-in axtb on the active molecule.
+pub(in crate::ui) fn start_quick(state: &mut State, ui: &Ui, run: QuickRun) {
     let tool = Tool::Axtb;
 
     if state.ui.tool_windows.quantum_chem().busy() {
@@ -513,7 +522,19 @@ pub(in crate::ui) fn start_quick_density(state: &mut State, ui: &Ui) {
         .copied()
         .unwrap_or_else(|| crate::quantum_chem::default_threads().min(8));
 
-    let activity = format!("Electron density for {}", geometry.name);
+    let (activity, action, task) = match run {
+        QuickRun::Density => (
+            format!("Electron density for {}", geometry.name),
+            JobAction::QuickDensity,
+            AxtbTask::SinglePoint,
+        ),
+        QuickRun::GeomOpt => (
+            format!("Geometry optimization of {}", geometry.name),
+            JobAction::QuickOpt,
+            AxtbTask::Optimize,
+        ),
+    };
+
     let name = Some(geometry.name.clone());
     let window = state.ui.tool_windows.quantum_chem();
     window.set_tool(tool);
@@ -522,19 +543,20 @@ pub(in crate::ui) fn start_quick_density(state: &mut State, ui: &Ui) {
         &state.volatile.ongoing_computations,
         activity,
         name,
-        JobAction::QuickDensity,
-        move |control| run_quick_density(geometry, threads, control),
+        action,
+        move |control| run_quick(geometry, task, threads, control),
     );
 }
 
-/// A g-xTB single point with axtb.
-fn run_quick_density(
+/// g-xTB with axtb, at default settings.
+fn run_quick(
     geometry: Geometry,
+    task: AxtbTask,
     threads: u32,
     control: &RunControl,
 ) -> io::Result<AdapterResult> {
     let mut params = AxtbParams {
-        task: AxtbTask::SinglePoint,
+        task,
         threads,
         molden: true,
         geometry: xyz_rows(&geometry.atoms),
@@ -898,7 +920,7 @@ fn files_beside(input: &str, folder: Option<&Path>) -> Vec<JobFile> {
 }
 
 /// Apply a run's geometry or charges to the molecule it was made from.
-fn apply_result(state: &mut State, apply: QcApply, redraw: &mut RedrawFlags) {
+pub(super) fn apply_result(state: &mut State, apply: QcApply, redraw: &mut RedrawFlags) {
     let target = match &apply {
         QcApply::Geometry { target, .. } | QcApply::Charges { target, .. } => target.clone(),
     };
