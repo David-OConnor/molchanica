@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use bio_files::orca::basis_sets::BasisSet;
 use egui::{
-    Align, Button, CollapsingHeader, Color32, ComboBox, DragValue, FontSelection, Grid, RichText,
-    ScrollArea, TextEdit, TextStyle, Ui, text::LayoutJob,
+    Align, Button, CollapsingHeader, Color32, ComboBox, DragValue, FontSelection, Frame, Grid,
+    RichText, ScrollArea, TextEdit, TextStyle, Ui, text::LayoutJob,
 };
 use egui_file_dialog::{FileDialogConfig, Filter};
 use lin_alg::f64::Vec3;
@@ -21,6 +21,8 @@ use crate::{
     quantum_chem::{
         KCAL_PER_HARTREE,
         atom_order::{AtomOrder, match_atoms},
+        input_geometry::{self, OrcaGeometry},
+        runs::SavedInput,
     },
     ui::{
         COLOR_ACTION, COLOR_AMBER, ROW_SPACING,
@@ -210,6 +212,96 @@ impl OrcaForm {
         }
     }
 
+    /// Default parameters, keeping the CPU cores and the other input modes' inputs.
+    pub fn reset(&mut self) {
+        let nprocs = self.params.nprocs;
+
+        *self = Self {
+            mode: self.mode,
+            text: std::mem::take(&mut self.text),
+            files: std::mem::take(&mut self.files),
+            files_text: std::mem::take(&mut self.files_text),
+            input_file: std::mem::take(&mut self.input_file),
+            text_source: self.text_source.take(),
+            ..Default::default()
+        };
+        self.params.nprocs = nprocs;
+    }
+
+    /// The form as a saved run had it, keeping the CPU cores. Enter input gets the run's input,
+    /// with the files it refers to from the run folder. Parameters are restored for runs made from
+    /// them: exactly if their form was saved, otherwise approximately, from the input. Returns a
+    /// note if approximate.
+    pub fn restore(&mut self, saved: &SavedInput) -> Option<&'static str> {
+        let input = saved.file("input.inp").unwrap_or_default();
+        let mode = saved.input_mode().unwrap_or("parameters");
+        let mut note = None;
+
+        if mode == "parameters" {
+            let params = saved.params().unwrap_or_else(|| {
+                note = Some(
+                    "This run's parameters weren't saved, so they're read from its input, and \
+                     may differ from it. Enter input has the exact input.",
+                );
+                OrcaParams::from_input(&input, saved.summary(), &saved.directory)
+            });
+            let nprocs = self.params.nprocs;
+            let rows = params.geometry.clone();
+            // Inputs written by Molchanica start with `# <title>`.
+            let header = input
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("# "))
+                .filter(|_| input.contains("# Written by Molchanica"))
+                .map(|title| title.trim().to_owned());
+            let title = saved.form["title"]
+                .as_str()
+                .map(str::to_owned)
+                .or(header)
+                .or_else(|| saved.title())
+                .unwrap_or_else(|| "Molecule".into());
+
+            // Not `set_geometry`, which clears the QM/MM regions.
+            *self = Self {
+                geometry_source: Some(GeometrySource::new(rows, title, saved.target(), None)),
+                params,
+                ..Default::default()
+            };
+            self.params.nprocs = nprocs;
+
+            if self.params.qmmm_ff == "system.ORCAFF.prms" {
+                self.params.prepared_qmmm_ff = saved.file(&self.params.qmmm_ff).map(Into::into);
+            }
+        }
+
+        self.files.clear();
+        self.files_text.clear();
+        self.text = input;
+        self.text_source = Some(self.params.clone());
+        self.sync_files();
+        for file in &mut self.files {
+            let path = saved.directory.join(&file.name);
+            if path.is_file() {
+                file.source = Some(FileSource::Path(path));
+            }
+        }
+
+        // The file chosen, if it's still there.
+        let input_file = saved.form["input_file"]
+            .as_str()
+            .filter(|path| mode == "upload" && Path::new(path).is_file());
+        self.mode = match (mode, input_file) {
+            ("parameters", _) => InputMode::Parameters,
+            (_, Some(path)) => {
+                self.input_file = path.to_owned();
+                InputMode::Upload
+            }
+            _ => InputMode::Text,
+        };
+
+        note
+    }
+
     /// Record that the text was written from the current parameters, and set the files it refers
     /// to from them.
     pub fn set_text_from_params(&mut self, text: String) {
@@ -314,18 +406,27 @@ impl OrcaForm {
             .collect()
     }
 
-    /// Put molecules' atoms in the NEB product, or in a file the input refers to.
-    pub fn set_atoms(&mut self, slot: GeometrySlot, atoms: &[(Element, Vec3)], name: String) {
-        let rows = xyz_rows(atoms);
-
+    /// Put molecules' atoms, as `* xyz` rows, in the NEB product, or in a file the input refers to.
+    pub fn set_atoms(&mut self, slot: GeometrySlot, rows: String, name: String) {
         match slot {
             GeometrySlot::Product => self.set_product(rows, name),
             GeometrySlot::File(file) => {
-                let label = format!("{name}, {} atoms", atoms.len());
+                let label = format!("{name}, {} atoms", rows.lines().count());
                 let text = xyz_file(&rows, &name);
                 self.set_file(file, FileSource::Written { label, text });
             }
         }
+    }
+
+    /// Replace the entered input's molecule with `* xyz` rows: its own rows, or the file its
+    /// `* xyzfile` reads.
+    pub fn set_text_geometry(&mut self, rows: String, name: String) -> Result<(), String> {
+        match input_geometry::orca(&self.text, &rows)? {
+            OrcaGeometry::Text(text) => self.text = text,
+            OrcaGeometry::File(file) => self.set_atoms(GeometrySlot::File(file), rows, name),
+        }
+
+        Ok(())
     }
 
     pub fn set_amber_file(&mut self, file: String, contents: &str, label: String) {
@@ -512,6 +613,8 @@ pub(in crate::ui::popup) struct FormEvent {
     pub make_text: bool,
     /// Replace the geometry with these molecules'.
     pub use_geometry: Option<GeometryFrom>,
+    /// Replace the entered input's molecule with these molecules'.
+    pub text_geometry: Option<GeometryFrom>,
     /// Put these molecules' atoms in a product or file.
     pub use_atoms: Option<(GeometrySlot, GeometryFrom)>,
     /// Choose a file from disk for a product or file.
@@ -543,6 +646,10 @@ pub(in crate::ui::popup) fn form_ui(
                 }
             }
         });
+
+        if form.mode == InputMode::Parameters && super::reset_btn(ui) {
+            form.reset();
+        }
     });
     ui.add_space(ROW_SPACING);
 
@@ -590,11 +697,13 @@ pub(in crate::ui::popup) fn form_ui(
                 {
                     event.make_text = true;
                 }
+                super::text_input_btns(&mut form.text, ui);
                 ui.hyperlink_to(
                     "Input reference",
                     "https://www.faccts.de/docs/orca/7.0/manual/contents/essentials/input.html",
                 );
             });
+            event.text_geometry = super::text_geometry_btns(sources, ui);
             ui.label(
                 RichText::new("Runs as written. Edits here don't carry back to the parameters.")
                     .small(),
@@ -604,7 +713,7 @@ pub(in crate::ui::popup) fn form_ui(
 
             // Up to the window's height, less the lines above, the drag bar, and the files.
             let files_height = 26. + 24. * form.files.len() as f32;
-            let max_height = (height - 52. - files_height).max(100.);
+            let max_height = (height - 76. - files_height).max(100.);
             let editor = TextEdit::multiline(&mut form.text)
                 .code_editor()
                 .desired_rows(20)
@@ -800,7 +909,7 @@ use crate::quantum_chem::orca::{
     JobFileSource, MAX_SCAN_COORDS, METHODS, MdThermostat, MolTarget, NEB_PRODUCT, NebKind,
     OPT_THRESHOLDS, OrcaParams, OrcaTask, QmmmMm, Reference, RiApprox, SOLVENTS, ScanCoord,
     ScanKind, ScfAid, ScfConv, Solvation, electron_count, geometry_atoms, geometry_elements,
-    geometry_positions, referenced_files, reorder_rows, round_to, xyz_file, xyz_rows,
+    geometry_positions, referenced_files, reorder_rows, round_to, xyz_file,
 };
 
 const DOCS: &str = "https://www.faccts.de/docs/orca/7.0/manual/";
@@ -942,6 +1051,12 @@ fn system_sections_ui(
     event: &mut FormEvent,
     ui: &mut Ui,
 ) {
+    // QM/MM shows this by its QM atoms instead.
+    let size_warning = match params.task {
+        OrcaTask::Qmmm => None,
+        _ => params.size_warning(geometry.atom_count),
+    };
+
     molecule_heading("orca", geometry, ui, |ui| {
         let use_geometry = molecule_ui(
             &mut params.geometry,
@@ -950,7 +1065,7 @@ fn system_sections_ui(
             geometry,
             sources,
             GEOMETRY_HELP,
-            Some("Large for QM; consider xTB, a composite method, or a smaller model."),
+            size_warning.as_deref(),
             ui,
         );
         if use_geometry.is_some() {
@@ -1084,8 +1199,8 @@ fn system_sections_ui(
 }
 
 /// A form's molecule: the geometry, buttons to replace it with loaded molecules', and the charge
-/// and multiplicity. `large_warning` is shown past 150 atoms. Returns which molecules to take the
-/// geometry from, if a button for it was clicked.
+/// and multiplicity, with `size_warning` if any. Returns which molecules to take the geometry
+/// from, if a button for it was clicked.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn molecule_ui(
     rows: &mut String,
@@ -1094,7 +1209,7 @@ pub(super) fn molecule_ui(
     geometry: &GeometryInfo,
     sources: &GeometrySources,
     geometry_help: &str,
-    large_warning: Option<&str>,
+    size_warning: Option<&str>,
     ui: &mut Ui,
 ) -> Option<GeometryFrom> {
     let atom_count = geometry.atom_count;
@@ -1129,9 +1244,7 @@ pub(super) fn molecule_ui(
     if !geometry.has_hydrogens && atom_count > 1 {
         ui.colored_label(COLOR_AMBER, "No hydrogens. Add them before running.");
     }
-    if let Some(warning) = large_warning
-        && atom_count > 150
-    {
+    if let Some(warning) = size_warning {
         ui.colored_label(COLOR_AMBER, warning);
     }
 
@@ -1439,7 +1552,7 @@ fn freq_ui(params: &mut OrcaParams, ui: &mut Ui) {
     }
 }
 
-/// A QM/MM region's atoms: pickers, what they added, and the ranges.
+/// A QM/MM region's atoms, boxed: pickers, what they added, and the ranges.
 fn qmmm_region_ui(
     label: &str,
     value: &mut String,
@@ -1450,66 +1563,82 @@ fn qmmm_region_ui(
     let count = atoms.elements.len();
     let present = atom_mask(value, count);
     let picks = atoms.regions.map_or(&[][..], |r| r.picks.as_slice());
+    let shortcuts = atoms.regions.map_or(&[][..], |r| r.shortcuts.as_slice());
     // Name, ranges.
     let mut chosen = None;
+    let mut clear = false;
 
-    ui.horizontal_wrapped(|ui| {
-        ui.label(label);
-        let button = ui
-            .add_enabled(!picks.is_empty(), Button::new(format!("Add to {label}…")))
-            .on_disabled_hover_text("Choose molecules for the current geometry.");
-        egui::Popup::menu(&button)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                let id = ui.make_persistent_id(("region_filter", label));
-                let mut filter = ui.data(|d| d.get_temp::<String>(id).unwrap_or_default());
-                let search =
-                    TextEdit::singleline(&mut filter).hint_text("Find residue or molecule");
-                if ui.add(search).changed() {
-                    ui.data_mut(|d| d.insert_temp(id, filter.clone()));
-                }
-
-                let needle = filter.trim().to_lowercase();
-                ScrollArea::vertical().max_height(300.).show(ui, |ui| {
-                    for (name, range) in picks {
-                        if name.to_lowercase().contains(&needle) && ui.button(name).clicked() {
-                            chosen = Some((name, range));
-                            ui.close();
-                        }
+    Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            let button = ui
+                .add_enabled(!picks.is_empty(), Button::new(format!("Add to {label}…")))
+                .on_disabled_hover_text("Choose molecules for the current geometry.");
+            egui::Popup::menu(&button)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    let id = ui.make_persistent_id(("region_filter", label));
+                    let mut filter = ui.data(|d| d.get_temp::<String>(id).unwrap_or_default());
+                    let search =
+                        TextEdit::singleline(&mut filter).hint_text("Find residue or molecule");
+                    if ui.add(search).changed() {
+                        ui.data_mut(|d| d.insert_temp(id, filter.clone()));
                     }
+
+                    let needle = filter.trim().to_lowercase();
+                    ScrollArea::vertical().max_height(300.).show(ui, |ui| {
+                        for (name, range) in picks {
+                            if name.to_lowercase().contains(&needle) && ui.button(name).clicked() {
+                                chosen = Some((name, range));
+                                ui.close();
+                            }
+                        }
+                    });
                 });
-            });
 
-        for shortcut in atoms.regions.iter().flat_map(|r| &r.shortcuts) {
-            let added = range_atoms(&shortcut.atoms, count).all(|i| present[i]);
-            let response = ui
-                .add_enabled(!added, Button::new(&shortcut.button))
-                .on_hover_text(&shortcut.hover)
-                .on_disabled_hover_text("Already added.");
-            if response.clicked() {
-                chosen = Some((&shortcut.name, &shortcut.atoms));
+            if !value.trim().is_empty() {
+                clear = ui.button("Clear").clicked();
             }
+        });
+
+        if !shortcuts.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for shortcut in shortcuts {
+                    let added = range_atoms(&shortcut.atoms, count).all(|i| present[i]);
+                    let response = ui
+                        .add_enabled(!added, Button::new(&shortcut.button))
+                        .on_hover_text(&shortcut.hover)
+                        .on_disabled_hover_text("Already added.");
+                    if response.clicked() {
+                        chosen = Some((&shortcut.name, &shortcut.atoms));
+                    }
+                }
+            });
         }
+
+        if clear {
+            value.clear();
+            origins.clear();
+        }
+        if let Some((name, ranges)) = chosen {
+            if !value.is_empty() {
+                value.push(' ');
+            }
+            value.push_str(ranges);
+            origins.push((name.clone(), ranges.clone()));
+        }
+
+        if atoms.regions.is_some()
+            && let Some(origin) = origin_label(value, origins, count)
+        {
+            ui.colored_label(Color32::GREEN, origin);
+        }
+        ui.add(
+            TextEdit::singleline(value)
+                .hint_text("0:23 31 44:56")
+                .desired_width(f32::INFINITY),
+        );
     });
-
-    if let Some((name, ranges)) = chosen {
-        if !value.is_empty() {
-            value.push(' ');
-        }
-        value.push_str(ranges);
-        origins.push((name.clone(), ranges.clone()));
-    }
-
-    if atoms.regions.is_some()
-        && let Some(origin) = origin_label(value, origins, count)
-    {
-        ui.colored_label(Color32::GREEN, origin);
-    }
-    ui.add(
-        TextEdit::singleline(value)
-            .hint_text("0:23 31 44:56")
-            .desired_width(f32::INFINITY),
-    );
 }
 
 /// The atoms in ranges like `0:23 31`, skipping those not below `count`.
@@ -1639,6 +1768,9 @@ fn task_options_ui(
                     ("Active atoms", &mut params.active_atoms, &mut origins.active),
                 ] {
                     qmmm_region_ui(label, value, origins, atoms, ui);
+                }
+                if let Some(warning) = params.size_warning(atoms.elements.len()) {
+                    ui.colored_label(COLOR_AMBER, warning);
                 }
                 ui.label("Indices start at 0. Empty active atoms lets all atoms move. Charge and multiplicity apply to the QM region.");
             }

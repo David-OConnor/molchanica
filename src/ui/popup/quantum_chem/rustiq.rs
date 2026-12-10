@@ -24,7 +24,9 @@ use super::{
 };
 use crate::{
     quantum_chem::{
+        input_geometry,
         orca::{MolTarget, geometry_elements},
+        runs::SavedInput,
         rustiq::{
             BASIS_SETS, BSE, DOCS, Guess, Reference, RustiqMethod, RustiqParams, frozen_core,
         },
@@ -98,6 +100,13 @@ impl RustiqForm {
         self.preview_source = None;
     }
 
+    /// Replace the entered runfile's molecule with `* xyz` rows.
+    pub fn set_text_geometry(&mut self, rows: &str, name: &str) -> Result<(), String> {
+        self.text = input_geometry::rustiq(&self.text, rows, name)?;
+
+        Ok(())
+    }
+
     /// Where the geometry came from, while its elements still match.
     fn source(&self) -> Option<&GeometrySource> {
         self.geometry_source
@@ -133,6 +142,68 @@ impl RustiqForm {
         self.preview_source = Some(self.params.clone());
     }
 
+    /// Default parameters, keeping the CPU threads and the other input modes' inputs.
+    pub fn reset(&mut self) {
+        let threads = self.params.threads;
+
+        *self = Self {
+            mode: self.mode,
+            text: std::mem::take(&mut self.text),
+            input_file: std::mem::take(&mut self.input_file),
+            text_source: self.text_source.take(),
+            ..Default::default()
+        };
+        self.params.threads = threads;
+    }
+
+    /// The form as a saved run had it, keeping the CPU threads. Runs saved without their form
+    /// are read from their runfile. Enter input gets the runfile as given, or as written.
+    pub fn restore(&mut self, saved: &SavedInput) {
+        let threads = self.params.threads;
+        let defaults = RustiqParams {
+            threads,
+            ..Default::default()
+        };
+
+        let mut params = saved
+            .params()
+            .or_else(|| {
+                let runfile = saved.file("calculation.toml")?;
+                defaults.with_runfile(&runfile, Some(&saved.directory)).ok()
+            })
+            .unwrap_or(defaults);
+        params.threads = threads;
+
+        let rows = params.geometry.clone();
+        let title = saved.title().unwrap_or_else(|| "Molecule".into());
+
+        *self = Self {
+            params,
+            ..Default::default()
+        };
+        self.set_geometry(rows, title, saved.target(), None);
+
+        match saved.file("input.toml") {
+            Some(text) => {
+                self.text = text;
+                self.text_source = Some(self.params.clone());
+            }
+            None => self.write_text(),
+        }
+        // The file chosen, if it's still there.
+        let input_file = saved.form["input_file"]
+            .as_str()
+            .filter(|path| Path::new(path).is_file());
+        self.mode = match (saved.input_mode(), input_file) {
+            (Some("upload"), Some(path)) => {
+                self.input_file = path.to_owned();
+                InputMode::Upload
+            }
+            (Some("text" | "upload"), _) => InputMode::Text,
+            _ => InputMode::Parameters,
+        };
+    }
+
     /// Write the runfile text from the parameters, with the geometry inline.
     fn write_text(&mut self) {
         self.refresh();
@@ -147,6 +218,8 @@ pub(in crate::ui::popup) struct FormEvent {
     pub pick_file: bool,
     /// Replace the geometry with these molecules'.
     pub use_geometry: Option<GeometryFrom>,
+    /// Replace the entered runfile's molecule with these molecules'.
+    pub text_geometry: Option<GeometryFrom>,
 }
 
 /// The input mode selector, and the selected mode's inputs.
@@ -173,6 +246,10 @@ pub(in crate::ui::popup) fn form_ui(
                 }
             }
         });
+
+        if form.mode == InputMode::Parameters && super::reset_btn(ui) {
+            form.reset();
+        }
     });
     ui.add_space(ROW_SPACING);
 
@@ -221,11 +298,13 @@ pub(in crate::ui::popup) fn form_ui(
                 {
                     form.write_text();
                 }
+                super::text_input_btns(&mut form.text, ui);
                 ui.hyperlink_to(
                     "Input reference",
                     format!("{DOCS}/user-guide/configuration.html"),
                 );
             });
+            event.text_geometry = super::text_geometry_btns(sources, ui);
             ui.label(
                 RichText::new(
                     "Runs as written. The geometry is an absolute path, or the XYZ itself in a \
@@ -235,7 +314,7 @@ pub(in crate::ui::popup) fn form_ui(
             );
 
             // Up to the window's height, less the lines above and the drag bar.
-            let max_height = (height - 52.).max(100.);
+            let max_height = (height - 76.).max(100.);
             let editor = TextEdit::multiline(&mut form.text)
                 .code_editor()
                 .desired_rows(20)

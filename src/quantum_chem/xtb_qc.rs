@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use super::{
     ScanPeak,
     progress::{self, ProgressWatcher},
+    runs,
 };
 use crate::{
     external_tools::{
@@ -43,7 +44,7 @@ const DEBYE_PER_AU: f64 = 2.541_746_5;
 const ZERO_FREQUENCY: f64 = 0.1;
 
 /// Which xtb build runs: xTB's release, or g-xTB's. Both executables are named `xtb`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum XtbProgram {
     #[default]
     Xtb,
@@ -222,7 +223,8 @@ const GBSA_SOLVENTS: &[&str] = &[
 const GBSA_GFN2_ONLY: &[&str] = &["dmf", "hexane"];
 
 /// Everything "Set parameters here" sets.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct XtbParams {
     pub program: XtbProgram,
     pub method: XtbMethod,
@@ -556,6 +558,8 @@ pub struct XtbJob {
     summary: Value,
     /// For the computation status display.
     pub activity: String,
+    /// Saved in the run folder, to restore the form.
+    pub form: Option<Value>,
 }
 
 impl XtbJob {
@@ -592,6 +596,7 @@ impl XtbJob {
             target,
             summary,
             activity: format!("{} of {title}", params.task.label().to_lowercase()),
+            form: runs::params_form(params, title),
         })
     }
 
@@ -653,6 +658,7 @@ pub(super) fn run_in(
     executable: &Path,
 ) -> io::Result<AdapterResult> {
     control.set_directory(&directory);
+    runs::save_form(&directory, job.form.as_ref());
 
     fs::write(directory.join(GEOMETRY), &job.xyz)?;
     if let Some(xcontrol) = &job.xcontrol {
@@ -719,7 +725,7 @@ pub(super) fn run_in(
 
     let mut files = Vec::new();
     collect_files(&directory, &mut files)?;
-    files.retain(|path| path.file_name().is_some_and(|name| name != "result.json"));
+    files.retain(|path| runs::is_output(path));
     files.sort();
 
     details["tool_slug"] = json!(job.program.slug());

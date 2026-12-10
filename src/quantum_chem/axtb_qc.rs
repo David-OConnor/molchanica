@@ -37,6 +37,7 @@ use crate::{
         orca::{
             MolTarget, collect_files, create_results_dir, electron_count, keyword_enum, overridden,
         },
+        runs,
         xtb_qc::{self, OptLevel, XtbMethod, XtbParams, XtbProgram, XtbSolvation, XtbTask},
     },
 };
@@ -154,7 +155,8 @@ impl From<AxtbConventions> for axtb_gxtb::Conventions {
 }
 
 /// Everything "Set parameters here" sets.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct AxtbParams {
     pub method: AxtbMethod,
     pub task: AxtbTask,
@@ -401,6 +403,8 @@ pub struct AxtbJob {
     target: Option<MolTarget>,
     /// For the computation status display.
     pub activity: String,
+    /// Saved in the run folder, to restore the form.
+    pub form: Option<Value>,
 }
 
 impl AxtbJob {
@@ -439,6 +443,7 @@ impl AxtbJob {
             positions,
             target,
             activity: format!("{} of {title}", params.task.label().to_lowercase()),
+            form: runs::params_form(params, title),
         })
     }
 
@@ -591,6 +596,7 @@ pub(super) fn run_in(
     directory: std::path::PathBuf,
 ) -> io::Result<AdapterResult> {
     control.set_directory(&directory);
+    runs::save_form(&directory, job.form.as_ref());
     fs::write(directory.join(GEOMETRY), &job.xyz)?;
 
     let mut log = Log(File::create(directory.join(OUTPUT))?);
@@ -653,7 +659,7 @@ pub(super) fn run_in(
 
     let mut files = Vec::new();
     collect_files(&directory, &mut files)?;
-    files.retain(|path| path.file_name().is_some_and(|name| name != "result.json"));
+    files.retain(|path| runs::is_output(path));
     files.sort();
 
     details["tool_slug"] = json!("axtb");

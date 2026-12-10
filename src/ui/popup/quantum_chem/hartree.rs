@@ -24,6 +24,7 @@ use crate::{
             IntegralBackend, METHODS, MethodKind,
         },
         orca::{Choice, MolTarget, geometry_elements},
+        runs::SavedInput,
         xtb_qc,
     },
     ui::{COLOR_AMBER, popup::flex_lists::PageLists},
@@ -58,6 +59,45 @@ impl HartreeForm {
         }
 
         xtb_qc::geometry_error(&self.params.geometry)
+    }
+
+    /// Default parameters, keeping the CPU threads.
+    pub fn reset(&mut self) {
+        let threads = self.params.threads;
+
+        *self = Self::default();
+        self.params.threads = threads;
+    }
+
+    /// The form as a saved run had it, keeping the CPU threads. Runs saved without their form
+    /// are read from their log's equivalent command, summary, and geometry.
+    pub fn restore(&mut self, saved: &SavedInput) {
+        let mut params = saved.params().unwrap_or_else(|| {
+            let log = saved.file("hartree.out").unwrap_or_default();
+            let command = log
+                .lines()
+                .skip_while(|line| line.trim() != "Equivalent CLI:")
+                .nth(1)
+                .unwrap_or_default();
+
+            let mut params = HartreeParams::default().with_command(command);
+            params.task = saved
+                .summary_option("task", HartreeTask::ALL, HartreeTask::label)
+                .unwrap_or_default();
+            params.geometry = saved.geometry(&["molecule.xyz"]).unwrap_or_default();
+
+            params
+        });
+        params.threads = self.params.threads;
+
+        let rows = params.geometry.clone();
+        let title = saved.title().unwrap_or_else(|| "Molecule".into());
+
+        *self = Self {
+            params,
+            ..Default::default()
+        };
+        self.set_geometry(rows, title, saved.target(), None);
     }
 
     /// Replace the geometry with molecules' atoms.
@@ -119,6 +159,9 @@ pub(in crate::ui::popup) fn form_ui(
     ui: &mut Ui,
 ) -> Option<GeometryFrom> {
     let mut use_geometry = None;
+    if super::reset_btn(ui) {
+        form.reset();
+    }
     form.refresh();
 
     // Start from the active molecule, once there is one.

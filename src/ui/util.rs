@@ -397,6 +397,18 @@ pub fn update_file_dialogs(
     #[cfg(feature = "synthesis")]
     state.ui.synthesis_reactions.protocol_export.update(ctx);
 
+    // File → Open, which can pick several files and folders.
+    if let Some(paths) = state.volatile.dialogs.load.take_picked_multiple() {
+        for path in &paths {
+            if let Err(e) = state.open_file(path, scene, engine_updates) {
+                handle_err(&mut state.ui, format!("{}: {e}", path.display()));
+            }
+        }
+
+        set_flashlight(scene);
+        engine_updates.lighting = true;
+    }
+
     if let Some(path) = &state.volatile.dialogs.load.take_picked() {
         if let Err(e) = match state.volatile.operating_mode {
             OperatingMode::Primary => state.open_file(path, scene, engine_updates),

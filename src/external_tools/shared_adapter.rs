@@ -358,7 +358,7 @@ pub(super) fn create_results_dir(executables: &Path, tool: Tool) -> io::Result<P
     Ok(directory)
 }
 
-pub(super) fn collect_files(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+pub(crate) fn collect_files(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     if !path.is_dir() {
         return Ok(());
     }

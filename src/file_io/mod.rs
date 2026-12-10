@@ -649,6 +649,10 @@ impl State {
             return self.open_sequences(path);
         }
 
+        if path.is_dir() || crate::quantum_chem::runs::is_run_file(path) {
+            return self.open_quantum_chem(path);
+        }
+
         match ext.as_str() {
             "mcproj" => crate::project::load(self, scene, engine_updates, path)?,
             // The cif branch here also handles 2fo-fc mmCIF files.
@@ -694,6 +698,34 @@ impl State {
                     .unwrap_or("<unknown>")
             ),
         );
+
+        Ok(())
+    }
+
+    /// Open a saved quantum chemistry run, or an ORCA input, in the quantum chemistry window.
+    fn open_quantum_chem(&mut self, path: &Path) -> io::Result<()> {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        let message = match self.ui.tool_windows.open_quantum_chem_run(path) {
+            Ok(Some(tool)) => format!("Opened a saved {} run", tool.spec().name()),
+            Ok(None) => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "This isn't a quantum chemistry run. Open it with Open saved run in its                      tool's window.",
+                ));
+            }
+            Err(_) if crate::quantum_chem::orca::is_input_file(path) => {
+                self.ui.tool_windows.open_orca_input(path)?;
+                format!("Opened ORCA input {name}")
+            }
+            Err(error) => return Err(error),
+        };
+
+        self.ui.popup.quantum_chem = true;
+        handle_success(&mut self.ui, message);
 
         Ok(())
     }
@@ -1772,6 +1804,7 @@ impl Default for FileDialogs {
                 "All",
                 Filter::new(move |path: &Path| {
                     bio_files::molden::is_molden(path)
+                        || crate::quantum_chem::runs::is_run_file(path)
                         || path
                             .extension()
                             .and_then(|ext| ext.to_str())
@@ -1800,6 +1833,10 @@ impl Default for FileDialogs {
                 "Sequence (FASTA, GenBank, SnapGene, AB1)",
                 sequence::seq_exts_open(),
             )
+            .add_file_filter(
+                "Quantum chemistry run or ORCA input",
+                Filter::new(crate::quantum_chem::runs::is_run_file),
+            )
             //
             .add_save_extension("Protein (CIF)", "cif")
             .add_save_extension("Mol2", "mol2")
@@ -1818,7 +1855,11 @@ impl Default for FileDialogs {
             //
             .add_save_extension("Pharmacophore", "pmp"); // Our own phormacophore format
 
-        let load = FileDialog::with_config(cfg_all.clone()).default_file_filter("All");
+        let mut load = FileDialog::with_config(cfg_all.clone()).default_file_filter("All");
+        // Double-clicking a quantum chemistry run's folder opens it.
+        load.set_open_directory_filter(Filter::new(|dir: &Path| {
+            !crate::quantum_chem::runs::is_run_folder(dir)
+        }));
         let save = FileDialog::with_config(cfg_all).default_save_extension("Protein");
 
         let cfg_screening = FileDialogConfig {

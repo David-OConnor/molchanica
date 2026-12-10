@@ -26,12 +26,14 @@ use bio_files::orca::{
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::MolType;
 use na_seq::Element;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
     ScanPeak,
     atom_order::same_atoms,
     progress::{self, ProgressWatcher},
+    runs,
 };
 use crate::external_tools::{
     RunControl, Tool, find_executable, paths::find_on_path, process::run_tool_with_io,
@@ -198,7 +200,9 @@ macro_rules! keyword_enum {
         }
     ) => {
         $(#[$meta])*
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        #[derive(
+            Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+        )]
         pub enum $name {
             $( $(#[$vmeta])* $variant ),+
         }
@@ -440,7 +444,8 @@ impl ScanKind {
 pub const MAX_SCAN_COORDS: usize = 3;
 
 /// One coordinate of a relaxed surface scan.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ScanCoord {
     pub kind: ScanKind,
     /// Geometry row indices, from 0, as ORCA counts. Only the first `kind.atom_count()` are used.
@@ -600,7 +605,8 @@ pub const BASIS_CATEGORIES: [BasisSetCategory; 5] = [
     BasisSetCategory::CorrelationConsistent,
 ];
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OrcaPlots {
     pub wavefunction: bool,
     pub density: bool,
@@ -672,19 +678,80 @@ impl OrcaPlots {
     }
 }
 
+/// `bio_files`' ORCA types in saved forms, by keyword or name, as they have no serde.
+mod saved {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    use super::{BASIS_CATEGORIES, BasisSet, BasisSetCategory, GeomOptThresh, OPT_THRESHOLDS};
+
+    pub fn ser_basis<S: Serializer>(basis: &BasisSet, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&basis.keyword())
+    }
+
+    pub fn de_basis<'de, D: Deserializer<'de>>(d: D) -> Result<BasisSet, D::Error> {
+        let keyword = String::deserialize(d)?;
+
+        BASIS_CATEGORIES
+            .iter()
+            .flat_map(|category| category.get_sets())
+            .find(|basis| basis.keyword() == keyword)
+            .ok_or_else(|| D::Error::custom(format!("unknown basis set {keyword}")))
+    }
+
+    pub fn ser_category<S: Serializer>(
+        category: &BasisSetCategory,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("{category:?}"))
+    }
+
+    pub fn de_category<'de, D: Deserializer<'de>>(d: D) -> Result<BasisSetCategory, D::Error> {
+        let name = String::deserialize(d)?;
+
+        BASIS_CATEGORIES
+            .into_iter()
+            .find(|category| format!("{category:?}") == name)
+            .ok_or_else(|| D::Error::custom(format!("unknown basis set category {name}")))
+    }
+
+    pub fn ser_thresh<S: Serializer>(thresh: &GeomOptThresh, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&thresh.keyword())
+    }
+
+    pub fn de_thresh<'de, D: Deserializer<'de>>(d: D) -> Result<GeomOptThresh, D::Error> {
+        let keyword = String::deserialize(d)?;
+
+        OPT_THRESHOLDS
+            .into_iter()
+            .find(|thresh| thresh.keyword() == keyword)
+            .ok_or_else(|| D::Error::custom(format!("unknown optimization threshold {keyword}")))
+    }
+}
+
 /// Everything "Set parameters here" sets. Each dropdown that may lack an option has a text
 /// override; when not empty, it replaces the dropdown's value.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OrcaParams {
     pub task: OrcaTask,
     pub qmmm_calculation: OrcaTask,
     pub qmmm_ff: String,
+    /// Not saved: a restored run reads it from its folder.
+    #[serde(skip)]
     pub prepared_qmmm_ff: Option<std::sync::Arc<str>>,
     pub qm_atoms: String,
     pub active_atoms: String,
     pub method: String,
     pub method_custom: String,
+    #[serde(
+        serialize_with = "saved::ser_category",
+        deserialize_with = "saved::de_category"
+    )]
     pub basis_cat: BasisSetCategory,
+    #[serde(
+        serialize_with = "saved::ser_basis",
+        deserialize_with = "saved::de_basis"
+    )]
     pub basis: BasisSet,
     pub basis_custom: String,
     pub charge: i32,
@@ -699,6 +766,10 @@ pub struct OrcaParams {
     pub grid: DftGrid,
     pub ri: RiApprox,
     pub aux_basis: AuxBasis,
+    #[serde(
+        serialize_with = "saved::ser_thresh",
+        deserialize_with = "saved::de_thresh"
+    )]
     pub opt_thresh: GeomOptThresh,
     /// 0 for ORCA's default.
     pub opt_max_iter: u32,
@@ -977,6 +1048,14 @@ pub fn geometry_positions(geometry: &str) -> Option<Vec<Vec3>> {
             Some(Vec3::new(coord()?, coord()?, coord()?))
         })
         .collect()
+}
+
+/// A QM/MM atom index or inclusive range, e.g. `5` or `3:9`.
+fn parse_atom_range(token: &str) -> Option<(usize, usize)> {
+    let (a, b) = token.split_once(':').unwrap_or((token, token));
+    let (a, b) = (a.parse().ok()?, b.parse().ok()?);
+
+    (a <= b).then_some((a, b))
 }
 
 impl OrcaParams {
@@ -1449,9 +1528,7 @@ impl OrcaParams {
             .split_whitespace()
             .chain(self.active_atoms.split_whitespace())
         {
-            let (a, b) = token.split_once(':').unwrap_or((token, token));
-            if !matches!((a.parse::<usize>(), b.parse::<usize>()), (Ok(a), Ok(b)) if a <= b && b < count)
-            {
+            if !matches!(parse_atom_range(token), Some((_, b)) if b < count) {
                 return Some(
                     "Use zero-based atom indices or inclusive ranges within this geometry.",
                 );
@@ -1459,6 +1536,301 @@ impl OrcaParams {
         }
 
         None
+    }
+
+    /// Approximately, the parameters `input` was written from, for runs saved without their
+    /// form: from its keywords and blocks, and the run's summary. Anything they don't show is left
+    /// at its default. `directory`: the run folder, for files the input refers to.
+    pub fn from_input(input: &str, summary: &Value, directory: &Path) -> Self {
+        let mut params = Self::default();
+        let words: Vec<&str> = input
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix('!'))
+            .flat_map(str::split_whitespace)
+            .collect();
+        let has = |keyword: &str| {
+            !keyword.is_empty() && words.iter().any(|word| word.eq_ignore_ascii_case(keyword))
+        };
+        // The number after `key` in any line, e.g. `NImages 8`.
+        let value_after = |key: &str| {
+            input.lines().find_map(|line| {
+                let mut words = line.split_whitespace();
+                let (first, second) = (words.next()?, words.next()?);
+
+                first.eq_ignore_ascii_case(key).then(|| second.to_owned())
+            })
+        };
+        // A QM/MM region, e.g. `QMAtoms {0:20 25} end`.
+        let region = |key: &str| {
+            input.lines().find_map(|line| {
+                let rest = line.trim().strip_prefix(key)?;
+                let (inside, _) = rest.trim().strip_prefix('{')?.split_once('}')?;
+
+                Some(inside.trim().to_owned())
+            })
+        };
+
+        macro_rules! from_keywords {
+            ($($field:ident: $kind:ty),+ $(,)?) => {
+                $(
+                    if let Some(value) = <$kind>::ALL.iter().copied().find(|v| has(v.keyword())) {
+                        params.$field = value;
+                    }
+                )+
+            };
+        }
+        from_keywords!(
+            reference: Reference,
+            dispersion: Dispersion,
+            scf_conv: ScfConv,
+            scf_aid: ScfAid,
+            grid: DftGrid,
+            ri: RiApprox,
+            aux_basis: AuxBasis,
+            freq: FreqKind,
+            charge_scheme: ChargeScheme,
+        );
+        if let Some(thresh) = OPT_THRESHOLDS.into_iter().find(|t| has(&t.keyword())) {
+            params.opt_thresh = thresh;
+        }
+
+        let method = summary["method"].as_str().unwrap_or_default().trim();
+        match METHODS
+            .iter()
+            .find(|m| m.value.eq_ignore_ascii_case(method))
+        {
+            Some(choice) => params.method = choice.value.to_owned(),
+            None if !method.is_empty() => params.method_custom = method.to_owned(),
+            None => {}
+        }
+
+        let basis = summary["basis"].as_str().unwrap_or_default().trim();
+        let listed = BASIS_CATEGORIES.into_iter().find_map(|category| {
+            let set = category
+                .get_sets()
+                .into_iter()
+                .find(|set| set.keyword().eq_ignore_ascii_case(basis))?;
+
+            Some((category, set))
+        });
+        match listed {
+            Some((category, set)) => (params.basis_cat, params.basis) = (category, set),
+            None if !basis.is_empty() => params.basis_custom = basis.to_owned(),
+            None => {}
+        }
+
+        let task = summary["task"].as_str().unwrap_or_default();
+        let by_label = |label: &str| OrcaTask::ALL.iter().copied().find(|t| t.label() == label);
+        let neb_kind = task
+            .strip_prefix("Reaction path (")
+            .and_then(|rest| rest.strip_suffix(')'));
+        match task.split_once(" · ") {
+            Some((mm, calculation)) if mm == "QM/MM" || mm == "QM/SURFF" => {
+                params.task = OrcaTask::Qmmm;
+                params.qmmm_mm = if mm == "QM/SURFF" {
+                    QmmmMm::Surff
+                } else {
+                    QmmmMm::OrcaFf
+                };
+                params.qmmm_calculation = by_label(calculation).unwrap_or(OrcaTask::SinglePoint);
+            }
+            _ => match neb_kind {
+                Some(kind) => {
+                    params.task = OrcaTask::Neb;
+                    params.neb_kind = NebKind::ALL
+                        .iter()
+                        .copied()
+                        .find(|k| k.keyword() == kind)
+                        .unwrap_or_default();
+                }
+                None => params.task = by_label(task).unwrap_or_default(),
+            },
+        }
+
+        // E.g. `CPCM(water)`.
+        let solvation = words.iter().find_map(|word| {
+            let (model, solvent) = word.strip_suffix(')')?.split_once('(')?;
+            let model = Solvation::ALL
+                .iter()
+                .copied()
+                .find(|s| !s.keyword().is_empty() && s.keyword().eq_ignore_ascii_case(model))?;
+
+            Some((model, solvent.to_owned()))
+        });
+        if let Some((model, solvent)) = solvation {
+            params.solvation = model;
+            params.solvent = solvent;
+        }
+
+        // The coordinates line, e.g. `* xyz 0 1`, and the rows after it.
+        let mut lines = input.lines().map(str::trim);
+        if let Some(header) = lines.find(|line| line.starts_with('*') && line.len() > 1) {
+            let words: Vec<&str> = header[1..].split_whitespace().collect();
+            if let [kind, charge, multiplicity, rest @ ..] = words.as_slice() {
+                params.charge = charge.parse().unwrap_or_default();
+                params.multiplicity = multiplicity.parse().unwrap_or(1);
+
+                params.geometry = match (kind.to_ascii_lowercase().as_str(), rest) {
+                    ("xyzfile", [file, ..]) => {
+                        let file = file.trim_matches('"');
+                        fs::read_to_string(directory.join(file))
+                            .ok()
+                            .and_then(|xyz| super::runs::xyz_rows(&xyz))
+                            .unwrap_or_default()
+                    }
+                    _ => lines
+                        .by_ref()
+                        .take_while(|line| *line != "*")
+                        .filter(|line| !line.starts_with('#'))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                };
+            }
+        }
+        if let Some(charge) = summary["charge"].as_i64() {
+            params.charge = charge as i32;
+        }
+        if let Some(multiplicity) = summary["multiplicity"].as_u64() {
+            params.multiplicity = multiplicity as u32;
+        }
+
+        fn parse<T: std::str::FromStr>(value: Option<String>) -> Option<T> {
+            value?.parse().ok()
+        }
+        let flag = |key: &str| value_after(key).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+
+        params.maxcore_mb = parse(value_after("%maxcore")).unwrap_or_default();
+        params.qmmm_total_charge = parse(value_after("Charge_Total")).unwrap_or_default();
+        params.neb_images = parse(value_after("NImages")).unwrap_or(params.neb_images);
+        params.neb_preopt = flag("PreOpt");
+        params.tddft_roots = parse(value_after("NRoots")).unwrap_or(params.tddft_roots);
+        params.tddft_triplets = flag("Triplets");
+        params.mayer_thresh =
+            parse(value_after("Mayer_BondOrderThresh")).unwrap_or(params.mayer_thresh);
+        params.qm_atoms = region("QMAtoms").unwrap_or_default();
+        params.active_atoms = region("ActiveAtoms").unwrap_or_default();
+        if let Some(name) = value_after("ORCAFFFilename") {
+            params.qmmm_ff = name.trim_matches('"').to_owned();
+        }
+
+        // E.g. `B 0 6 = 1.45, 3.0, 40`.
+        let scan: Vec<ScanCoord> = input
+            .lines()
+            .filter_map(|line| {
+                let (name, range) = line.split_once('=')?;
+                let mut names = name.split_whitespace();
+                let kind = names.next()?;
+                let kind = ScanKind::ALL
+                    .iter()
+                    .copied()
+                    .find(|k| k.keyword() == kind)?;
+                let atoms: Vec<u32> = names.map(str::parse).collect::<Result<_, _>>().ok()?;
+                let range: Vec<&str> = range.split(',').map(str::trim).collect();
+                let [start, end, steps] = range.as_slice() else {
+                    return None;
+                };
+
+                let mut coord = ScanCoord {
+                    kind,
+                    start: start.parse().ok()?,
+                    end: end.parse().ok()?,
+                    steps: steps.parse().ok()?,
+                    ..Default::default()
+                };
+                if atoms.len() != kind.atom_count() {
+                    return None;
+                }
+                coord.atoms_mut().copy_from_slice(&atoms);
+
+                Some(coord)
+            })
+            .collect();
+        if !scan.is_empty() {
+            params.scan = scan;
+        }
+        params.scan_simultaneous = flag("Simul_Scan");
+
+        params.plots.wavefunction = input.lines().any(|line| line.trim() == MOLDEN_REQUEST);
+        if let Some(points) = input
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(ESP_REQUEST)?.trim().parse().ok())
+        {
+            params.plots.esp = true;
+            params.plots.grid_points = points;
+        }
+
+        if params.task == OrcaTask::Neb {
+            params.neb_product = fs::read_to_string(directory.join(NEB_PRODUCT))
+                .ok()
+                .and_then(|xyz| super::runs::xyz_rows(&xyz))
+                .unwrap_or_default();
+        }
+
+        params
+    }
+
+    /// Atoms treated quantum mechanically: the QM region for QM/MM, otherwise all.
+    pub fn qm_atom_count(&self, atom_count: usize) -> usize {
+        if self.task != OrcaTask::Qmmm {
+            return atom_count;
+        }
+
+        let mut atoms: Vec<usize> = self
+            .qm_atoms
+            .split_whitespace()
+            .filter_map(parse_atom_range)
+            .flat_map(|(a, b)| a..=b.min(atom_count.saturating_sub(1)))
+            .collect();
+        atoms.sort_unstable();
+        atoms.dedup();
+
+        atoms.len()
+    }
+
+    /// The method's dropdown group. `None` for a typed-in method.
+    fn method_group(&self) -> Option<&'static str> {
+        METHODS
+            .iter()
+            .find(|m| m.value.eq_ignore_ascii_case(self.method()))
+            .map(|m| m.group)
+    }
+
+    /// QM atoms past which this method gets slow. `None`: no practical limit.
+    fn qm_size_limit(&self) -> Option<usize> {
+        let method = self.method();
+        if is_xtb(method) || is_surff(method) {
+            return None;
+        }
+
+        match self.method_group() {
+            Some("Force field (no basis)" | "Semi-empirical (no basis)") => None,
+            Some("Composite (built-in basis)") => Some(400),
+            Some("Double hybrid") => Some(100),
+            Some("Wavefunction") if method.to_ascii_uppercase().starts_with("CCSD") => Some(25),
+            Some("Wavefunction") => Some(100),
+            _ => Some(150),
+        }
+    }
+
+    /// A warning when the QM part is large for the method.
+    pub fn size_warning(&self, atom_count: usize) -> Option<String> {
+        let limit = self.qm_size_limit()?;
+        if self.qm_atom_count(atom_count) <= limit {
+            return None;
+        }
+
+        let composite = self.method_group() == Some("Composite (built-in basis)");
+        let cheaper = if composite {
+            "xTB"
+        } else {
+            "xTB or a composite method"
+        };
+
+        Some(if self.task == OrcaTask::Qmmm {
+            format!("Large QM region for this method; consider a smaller selection, or {cheaper}.")
+        } else {
+            format!("Large for QM; consider {cheaper}, or a smaller model.")
+        })
     }
 
     /// Problems with these parameters that ORCA would reject or misread.
@@ -1689,6 +2061,8 @@ pub struct OrcaJob {
     pub summary: Value,
     /// For the computation status display.
     pub activity: String,
+    /// The form that made this job; saved in the run folder, to restore it.
+    pub form: Option<Value>,
     files: Vec<JobFile>,
     geometry_file: Option<String>,
     esp_grid_points: Option<u32>,
@@ -1723,6 +2097,13 @@ impl OrcaJob {
             esp_grid_points: params.plots.esp.then_some(params.plots.grid_points),
             activity: format!("{} of {title}", params.task.label().to_lowercase()),
             target,
+            form: serde_json::to_value(params).ok().map(|params| {
+                json!({
+                    "input_mode": "parameters",
+                    "title": title,
+                    "params": params,
+                })
+            }),
         }
     }
 
@@ -1740,6 +2121,7 @@ impl OrcaJob {
             target: None,
             summary: json!({}),
             activity: "running an input".to_owned(),
+            form: Some(json!({ "input_mode": mode })),
             geometry_file: None,
             esp_grid_points,
         }
@@ -1829,6 +2211,16 @@ pub fn parallel_ready() -> bool {
     find_executable(Tool::Orca).is_ok_and(|orca| mpi_problem(&orca).is_none())
 }
 
+/// Whether `path` looks like an ORCA input: an `.inp` file with a keyword line.
+pub fn is_input_file(path: &Path) -> bool {
+    let inp = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("inp"));
+
+    inp && fs::read_to_string(path)
+        .is_ok_and(|text| text.lines().any(|line| line.trim_start().starts_with('!')))
+}
+
 /// Run ORCA to completion, keeping its files. Blocking; call it from a worker thread.
 pub fn run(job: OrcaJob, control: &RunControl) -> io::Result<AdapterResult> {
     run_in(job, control, create_results_dir("orca")?)
@@ -1847,6 +2239,7 @@ pub(super) fn run_in(
     let input = directory.join(format!("{BASE}.inp"));
     let out_path = directory.join(format!("{BASE}.out"));
     fs::write(&input, &job.input)?;
+    runs::save_form(&directory, job.form.as_ref());
 
     for file in &job.files {
         if !is_bare_file_name(&file.name) || file.name.eq_ignore_ascii_case(&format!("{BASE}.inp"))
@@ -1979,7 +2372,7 @@ pub(super) fn run_in(
 
     let mut files = Vec::new();
     collect_files(&directory, &mut files)?;
-    files.retain(|path| path.file_name().is_some_and(|name| name != "result.json"));
+    files.retain(|path| runs::is_output(path));
     files.sort();
 
     details["tool_slug"] = json!("orca");

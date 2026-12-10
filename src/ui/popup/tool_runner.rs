@@ -8,7 +8,6 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     fs, io,
     io::Read,
-    mem,
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
@@ -20,7 +19,7 @@ use egui::{
     Button, CollapsingHeader, Color32, ComboBox, DragValue, RichText, ScrollArea, TextEdit, Ui,
     UiBuilder,
 };
-use egui_file_dialog::{FileDialog, FileDialogConfig, OpeningMode};
+use egui_file_dialog::{FileDialog, FileDialogConfig, Filter, OpeningMode};
 use graphics::{AdapterInfo, DeviceType, EngineUpdates, Scene};
 use mol_defs::molecules::peptide::MoleculePeptide;
 use na_seq::{SeqType, Sequence};
@@ -48,7 +47,12 @@ use crate::{
         tool_form::{FieldGroup, FieldKind, FormContract, FormField, Preset},
     },
     file_io::sequence::{load_sequences, seq_exts_open},
-    quantum_chem::{orca::MolTarget, runs::RecentRun, xtb_qc::XtbProgram},
+    quantum_chem::{
+        input_geometry,
+        orca::MolTarget,
+        runs::{self, RecentRun, SavedInput},
+        xtb_qc::XtbProgram,
+    },
     state::{ComputationGuard, ComputationType, Computations, State},
     ui::{
         COL_SPACING, COLOR_ACTION, COLOR_AMBER, COLOR_HIGHLIGHT, ROW_SPACING,
@@ -61,6 +65,10 @@ use crate::{
 
 /// Outputs larger than this are not previewed inline.
 const MAX_PREVIEW_BYTES: u64 = 2_000_000;
+
+const OPEN_RUN_HELP: &str = "Open a saved run's results and inputs. Choose its folder \
+    (double-click it), or a file in it, e.g. result.json, input.inp, xtb.out, \
+    submitted-form.json, or raw-results.zip. Select several to open them all.";
 
 /// Taller errors scroll, so a run's output can't crowd out the form.
 const ERROR_MAX_HEIGHT: f32 = 160.;
@@ -236,6 +244,41 @@ impl ToolWindows {
     /// Restore the quantum chemistry backend saved in the prefs.
     pub(crate) fn restore_quantum_backend(&mut self, tool: Tool) {
         self.quantum_chem.set_tool(tool);
+    }
+
+    /// Open the saved quantum chemistry run `path` is part of in its window: results, and the
+    /// inputs in the job setup. `Ok(None)` if it's another tool's run.
+    pub(crate) fn open_quantum_chem_run(&mut self, path: &Path) -> io::Result<Option<Tool>> {
+        let location = runs::locate(path)?;
+        let Some(tool) = location
+            .tool
+            .filter(|tool| ToolWindowKind::QuantumChemistry.tools().contains(tool))
+        else {
+            return Ok(None);
+        };
+
+        self.quantum_chem.load_saved_run(location.directory, tool);
+
+        Ok(Some(tool))
+    }
+
+    /// Put an ORCA input file in the quantum chemistry window, as entered input.
+    pub(crate) fn open_orca_input(&mut self, path: &Path) -> io::Result<()> {
+        let window = &mut self.quantum_chem;
+        if window.busy() {
+            return Err(io::Error::other(
+                "A quantum chemistry run is going. Open the input once it finishes.",
+            ));
+        }
+
+        window.orca.input_file = path.display().to_string();
+        window.orca.edit_input_file()?;
+        window.set_tool(Tool::Orca);
+        window.results_heading = None;
+        window.error = None;
+        window.message = None;
+
+        Ok(())
     }
 }
 
@@ -416,6 +459,81 @@ impl Form {
             self.mode = working;
             self.project_mode();
         }
+    }
+
+    /// The form as a saved Psi4 or PySCF run had it, keeping the CPU threads. Runs saved
+    /// without their form are read from the payload they submitted.
+    fn restore(&mut self, tool: Tool, saved: &SavedInput) {
+        let threads = self.values.get("threads").cloned();
+        let text_field = if tool == Tool::Psi4 {
+            "psi4_input"
+        } else {
+            "pyscf_input"
+        };
+        let upload_field = format!("{text_field}_file");
+
+        let strings = |value: &Value| -> HashMap<String, String> {
+            value
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+                .collect()
+        };
+
+        let (mut mode, mut values) = match saved.form.get("values") {
+            Some(values) => (
+                saved.input_mode().unwrap_or_default().to_owned(),
+                strings(values),
+            ),
+            None => {
+                let mut values = strings(&saved.submitted);
+                let mut mode = values.remove("input_mode").unwrap_or_default();
+
+                // File fields were sent as their contents, so can't be restored as paths. An
+                // input file's contents become entered input.
+                if let Some(contents) = values.remove(&upload_field) {
+                    values.insert(text_field.into(), contents);
+                    mode = "text".into();
+                }
+                for field in &self.contract.fields {
+                    if field.kind() == FieldKind::File {
+                        values.remove(&field.name);
+                    }
+                }
+                // Runs exporting cubes are sent as scripts, with their parameters.
+                if mode == "text" && values.contains_key("coordinates") {
+                    mode = "parameters".into();
+                }
+
+                (mode, values)
+            }
+        };
+        if mode.is_empty() {
+            mode = self.contract.default_mode();
+        }
+        // A file chosen that's gone is the input it held, entered.
+        if mode == "upload"
+            && let Some(path) = values.get(&upload_field)
+            && !Path::new(path.trim()).is_file()
+        {
+            values.remove(&upload_field);
+            mode = "text".into();
+        }
+
+        self.values = self.contract.defaults();
+        self.values.extend(values);
+        self.keep_threads(tool, threads);
+        self.mode = mode.clone();
+        self.authoritative_mode = mode;
+        self.projection_error = None;
+        self.preset = None;
+        self.opened_protein = None;
+        self.molecule = saved.title();
+        self.geometry_target = saved
+            .target()
+            .zip(self.values.get("coordinates").cloned())
+            .map(|(target, rows)| (rows, target));
     }
 
     /// Psi4's and PySCF's CPU threads are a saved preference, which examples and resets keep.
@@ -1001,7 +1119,6 @@ enum FileAction {
     OrcaFile(quantum_chem::orca::GeometrySlot),
     RustiqInput,
     Export(PathBuf),
-    LoadRun(Tool),
 }
 
 #[derive(Clone)]
@@ -1059,6 +1176,8 @@ pub(crate) struct ToolWindow {
     preview: Option<String>,
     dialog: FileDialog,
     file_action: Option<FileAction>,
+    /// For Open saved run. Opens a run folder, rather than entering it.
+    run_dialog: FileDialog,
     sequence_dialog: FileDialog,
     sequence_file_target: Option<(Tool, SequenceTarget)>,
     /// A sequence to load into the selected tool's input, and a job name.
@@ -1119,6 +1238,13 @@ impl ToolWindow {
             preview: None,
             dialog: FileDialog::new(),
             file_action: None,
+            run_dialog: {
+                let mut dialog = FileDialog::new();
+                dialog
+                    .set_open_directory_filter(Filter::new(|dir: &Path| !runs::is_run_folder(dir)));
+
+                dialog
+            },
             sequence_dialog: FileDialog::with_config(
                 FileDialogConfig::default()
                     .add_file_filter_extensions("Sequence files", seq_exts_open()),
@@ -1263,6 +1389,39 @@ impl ToolWindow {
         form.authoritative_mode = form.mode.clone();
         form.projection_error = None;
         self.error = None;
+    }
+
+    /// Replace the molecule in the selected backend's entered input with `* xyz` rows, keeping
+    /// the rest.
+    pub(super) fn set_text_geometry(&mut self, rows: String, name: String) {
+        let result = match self.tool {
+            Tool::Orca => self.orca.set_text_geometry(rows, name),
+            Tool::RustIq => self.rustiq.set_text_geometry(&rows, &name),
+            Tool::Psi4 | Tool::PyScf => match self.forms.get_mut(&self.tool) {
+                Some(form) => {
+                    let (key, replace): (_, fn(&str, &str) -> Result<String, String>) =
+                        match self.tool {
+                            Tool::Psi4 => ("psi4_input", input_geometry::psi4),
+                            _ => ("pyscf_input", input_geometry::pyscf),
+                        };
+                    let text = form.values.entry(key.into()).or_default();
+
+                    replace(text, &rows).map(|replaced| {
+                        *text = replaced;
+                        form.molecule = Some(name);
+                        form.authoritative_mode = form.mode.clone();
+                        form.projection_error = None;
+                    })
+                }
+                None => Ok(()),
+            },
+            _ => Ok(()),
+        };
+
+        match result {
+            Ok(()) => self.error = None,
+            Err(error) => self.set_error(error),
+        }
     }
 
     /// `name`: the molecules the run is for, for naming its results.
@@ -1410,9 +1569,12 @@ impl ToolWindow {
                     )
                     .clicked();
             }
-            if ui.button("Open saved run").clicked() {
-                self.file_action = Some(FileAction::LoadRun(tool));
-                self.dialog.pick_file();
+            if ui
+                .button("Open saved run")
+                .on_hover_text(OPEN_RUN_HELP)
+                .clicked()
+            {
+                self.open_run_dialog(tool);
             }
         });
         if install {
@@ -1688,7 +1850,10 @@ impl ToolWindow {
         });
 
         if let Some(from) = use_geometry {
-            self.request = Some(QcRequest::FormGeometry(from));
+            self.request = Some(match form.mode.as_str() {
+                "text" => QcRequest::TextGeometry(from),
+                _ => QcRequest::FormGeometry(from),
+            });
         }
 
         if let Some((target, index)) = use_sequence
@@ -1725,6 +1890,7 @@ impl ToolWindow {
 
         let mut install = false;
         let mut run = false;
+        let mut open_runs = false;
         let installed = !install_pending && external_tools::is_installed(self.tool);
         let busy = busy || project_input;
 
@@ -1755,15 +1921,11 @@ impl ToolWindow {
             ui.label(RichText::new(note).small());
 
             // The quantum chemistry window has this in its top row; see `saved_run_btns`.
-            if kind != ToolWindowKind::QuantumChemistry
-                && ui
+            if kind != ToolWindowKind::QuantumChemistry {
+                open_runs = ui
                     .button("Open saved run")
-                    .on_hover_text("Choose result.json from a saved run folder.")
-                    .clicked()
-            {
-                self.file_action = Some(FileAction::LoadRun(self.tool));
-                self.dialog.config_mut().default_file_filter = None;
-                self.dialog.pick_file();
+                    .on_hover_text(OPEN_RUN_HELP)
+                    .clicked();
             }
         });
 
@@ -1787,6 +1949,14 @@ impl ToolWindow {
             && form.mode == "parameters"
             && external_tools::psi4::wants_cubes(&form.values))
         .then(|| form.values.clone());
+        // Saved with the run, to restore the form.
+        let saved_form = (run && kind == ToolWindowKind::QuantumChemistry).then(|| {
+            json!({
+                "input_mode": form.mode,
+                "title": form.molecule,
+                "values": form.values,
+            })
+        });
 
         if project_input {
             let target = form.mode.clone();
@@ -1866,10 +2036,14 @@ impl ToolWindow {
                                 payload[key] = json!(input);
                             }
 
+                            let prepare = |directory: &Path| {
+                                runs::save_form(directory, saved_form.as_ref());
+                                Ok(payload)
+                            };
                             let mut result = if remote {
-                                remote::run(tool, payload, token, &control)
+                                remote::run_prepared(tool, token, &control, prepare)
                             } else {
-                                shared_adapter::run(tool, payload, &control)
+                                shared_adapter::run_prepared(tool, &control, prepare)
                             }?;
                             if let Some(target) = geometry_target
                                 && let Err(error) = result.record_molecule(target.to_json())
@@ -1886,6 +2060,10 @@ impl ToolWindow {
                     self.job_name = job_name;
                 }
             }
+        }
+
+        if open_runs {
+            self.open_run_dialog(tool);
         }
 
         self.footer_end(footer, busy, ui);
@@ -1911,6 +2089,7 @@ impl ToolWindow {
             edit_input,
             make_text,
             use_geometry,
+            text_geometry,
             use_atoms,
             pick_from_disk,
         } = event;
@@ -1948,6 +2127,9 @@ impl ToolWindow {
         }
         if let Some((slot, from)) = use_atoms {
             self.request = Some(QcRequest::OrcaAtoms(slot, from));
+        }
+        if let Some(from) = text_geometry {
+            self.request = Some(QcRequest::TextGeometry(from));
         }
 
         let not_ready = self.orca.not_ready().map(str::to_owned);
@@ -2046,6 +2228,7 @@ impl ToolWindow {
         let quantum_chem::rustiq::FormEvent {
             pick_file,
             use_geometry,
+            text_geometry,
         } = event;
 
         if pick_file {
@@ -2055,6 +2238,9 @@ impl ToolWindow {
         }
         if let Some(from) = use_geometry {
             self.request = Some(QcRequest::RustiqGeometry(from));
+        }
+        if let Some(from) = text_geometry {
+            self.request = Some(QcRequest::TextGeometry(from));
         }
 
         let not_ready = self.rustiq.not_ready();
@@ -2222,8 +2408,19 @@ impl ToolWindow {
     }
 
     /// Show a saved run's results, loading them from its folder unless this window has them
-    /// already. `tool`: the run's backend, if its results don't record it.
+    /// already. The quantum chemistry window also switches to its backend, and sets the form as
+    /// the run had it; that's done even if the run has no results, so it can be run again.
     pub(super) fn load_saved_run(&mut self, directory: PathBuf, tool: Tool) {
+        let mut notes = Vec::new();
+        if self.kind == ToolWindowKind::QuantumChemistry {
+            if self.busy() {
+                notes.push("The job setup is unchanged while a run is going.");
+            } else {
+                self.set_tool(tool);
+                notes.extend(self.restore_input(tool, &directory));
+            }
+        }
+
         let loaded = self
             .results
             .iter()
@@ -2231,16 +2428,8 @@ impl ToolWindow {
 
         let index = match loaded {
             Some(index) => index,
-            None => match AdapterResult::load(directory) {
+            None => match runs::load_result(&directory) {
                 Ok(mut result) => {
-                    let saved_slug = result.details.get("tool_slug").and_then(Value::as_str);
-                    // axtb, RustiQ, and Hartree are built in, so not in `Tool::ALL`.
-                    let tool = Tool::ALL
-                        .into_iter()
-                        .chain([Tool::Axtb, Tool::RustIq, Tool::Hartree])
-                        .find(|candidate| Some(candidate.spec().catalog_slug) == saved_slug)
-                        .unwrap_or(tool);
-
                     if tool == Tool::Orca && result.details["scan_peak"].is_null() {
                         crate::quantum_chem::orca::read_scan_results(
                             &result.directory,
@@ -2253,7 +2442,14 @@ impl ToolWindow {
                     self.results.len() - 1
                 }
                 Err(error) => {
-                    self.error = Some(error.to_string());
+                    let mut error = error.to_string();
+                    if self.kind == ToolWindowKind::QuantumChemistry && notes.is_empty() {
+                        error.push_str(" Its inputs are in the job setup.");
+                    }
+
+                    self.error = Some(error);
+                    self.message = None;
+                    self.results_heading = None;
                     return;
                 }
             },
@@ -2264,39 +2460,87 @@ impl ToolWindow {
         self.preview = self.selected_file.as_ref().map(|path| preview_text(path));
         self.selected_result = index;
         self.error = None;
-        self.message = None;
+        self.message = (!notes.is_empty()).then(|| notes.join(" "));
         self.results_heading = Some("Saved run loaded");
+    }
+
+    /// Set `tool`'s form as the run in `directory` had it. Returns a note on what couldn't be.
+    fn restore_input(&mut self, tool: Tool, directory: &Path) -> Option<&'static str> {
+        let saved = SavedInput::read(directory);
+
+        match tool {
+            Tool::Orca => return self.orca.restore(&saved),
+            Tool::Xtb => self.xtb.restore(&saved),
+            Tool::Gxtb => self.gxtb.restore(&saved),
+            Tool::Axtb => self.axtb.restore(&saved),
+            Tool::RustIq => self.rustiq.restore(&saved),
+            Tool::Hartree => self.hartree.restore(&saved),
+            Tool::Psi4 | Tool::PyScf => {
+                if let Entry::Vacant(entry) = self.forms.entry(tool) {
+                    let mut form = Form::new(tool).ok()?;
+                    if let Some(threads) = self.threads.get(&tool) {
+                        form.values.insert("threads".into(), threads.to_string());
+                    }
+                    entry.insert(form);
+                }
+
+                self.forms.get_mut(&tool)?.restore(tool, &saved);
+            }
+            _ => {}
+        }
+
+        None
+    }
+
+    /// Open the saved run `path` is part of: its folder, a file or folder in it, or its results
+    /// archive. Returns its backend.
+    pub(crate) fn open_saved_run(&mut self, path: &Path) -> Result<Tool, String> {
+        let location = runs::locate(path).map_err(|error| error.to_string())?;
+
+        let tool = match location.tool {
+            Some(tool) if self.kind.tools().contains(&tool) => tool,
+            Some(tool) => {
+                return Err(format!(
+                    "{} is a {} run, which this window doesn't run.",
+                    path.display(),
+                    tool.spec().name()
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "Couldn't tell which program made the run in {}.",
+                    location.directory.display()
+                ));
+            }
+        };
+
+        self.load_saved_run(location.directory, tool);
+
+        Ok(tool)
+    }
+
+    /// Choose saved runs to open, starting in `tool`'s runs folder.
+    fn open_run_dialog(&mut self, tool: Tool) {
+        if let Some(folder) = runs::folder(tool) {
+            let config = self.run_dialog.config_mut();
+            config.opening_mode = OpeningMode::AlwaysInitialDir;
+            config.initial_directory = folder;
+        }
+
+        self.run_dialog.pick_multiple();
     }
 
     /// Open saved run, starting in `tool`'s runs folder, and Open run folder: the selected
     /// result's, or else that runs folder.
     pub(super) fn saved_run_btns(&mut self, tool: Tool, ui: &mut Ui) {
-        let runs = crate::quantum_chem::runs::folder(tool);
+        let runs = runs::folder(tool);
 
         if ui
             .button("Open saved run")
-            .on_hover_text("Choose result.json from a saved run folder.")
+            .on_hover_text(OPEN_RUN_HELP)
             .clicked()
         {
-            self.file_action = Some(FileAction::LoadRun(tool));
-
-            let config = self.dialog.config_mut();
-            config.default_file_filter = None;
-            let previous = runs.clone().map(|runs| {
-                (
-                    mem::replace(&mut config.opening_mode, OpeningMode::AlwaysInitialDir),
-                    mem::replace(&mut config.initial_directory, runs),
-                )
-            });
-
-            // Reads the config only as it opens.
-            self.dialog.pick_file();
-
-            if let Some((mode, directory)) = previous {
-                let config = self.dialog.config_mut();
-                config.opening_mode = mode;
-                config.initial_directory = directory;
-            }
+            self.open_run_dialog(tool);
         }
 
         let folder = self
@@ -2324,6 +2568,8 @@ impl ToolWindow {
 
     /// Route a file the dialog returned: into a form field, or as the destination of an export.
     fn handle_picked_file(&mut self, ui: &Ui) {
+        self.handle_picked_runs(ui);
+
         self.dialog.update(ui.ctx());
         let Some(path) = self.dialog.take_picked() else {
             return;
@@ -2374,11 +2620,26 @@ impl ToolWindow {
                     Err(error) => self.error = Some(error.to_string()),
                 }
             }
-            Some(FileAction::LoadRun(tool)) => {
-                let directory = path.parent().unwrap_or(Path::new(".")).to_owned();
-                self.load_saved_run(directory, tool);
-            }
             None => {}
+        }
+    }
+
+    /// Open each run picked in [`Self::run_dialog`].
+    fn handle_picked_runs(&mut self, ui: &Ui) {
+        self.run_dialog.update(ui.ctx());
+        let Some(paths) = self.run_dialog.take_picked_multiple() else {
+            return;
+        };
+
+        let errors: Vec<String> = paths
+            .iter()
+            .filter_map(|path| self.open_saved_run(path).err())
+            .collect();
+        if !errors.is_empty() {
+            self.error = Some(errors.join(
+                "
+",
+            ));
         }
     }
 
@@ -3204,7 +3465,12 @@ fn preset_ui(tool: Tool, form: &mut Form, ui: &mut Ui) {
             form.apply_preset(tool, index);
         }
 
-        if ui.button("Reset fields").clicked()
+        let reset = if matches!(tool, Tool::Psi4 | Tool::PyScf) {
+            "Reset input to defaults"
+        } else {
+            "Reset fields"
+        };
+        if ui.button(reset).clicked()
             && let Ok(mut fresh) = Form::new(tool)
         {
             fresh.keep_threads(tool, form.values.get("threads").cloned());
@@ -3570,6 +3836,16 @@ fn draw_field(
                         *use_geometry = Some(from);
                     }
                 });
+            } else if field.input_modes == "text" {
+                ui.horizontal(|ui| {
+                    ui.label(&label);
+                    quantum_chem::text_input_btns(value, ui);
+                });
+                if matches!(tool, Tool::Psi4 | Tool::PyScf)
+                    && let Some(from) = quantum_chem::text_geometry_btns(sources, ui)
+                {
+                    *use_geometry = Some(from);
+                }
             } else {
                 ui.label(&label);
             }
@@ -3605,7 +3881,12 @@ fn draw_field(
             // A text mode's input, e.g. Enter JSON: the form's main box, so it resizes. It grows
             // with its text up to the form's height, less room for its label and drag bar.
             if field.input_modes == "text" {
-                let max_height = (form_height - 52.).max(100.);
+                // Less the molecule buttons, where shown.
+                let reserved = match tool {
+                    Tool::Psi4 | Tool::PyScf => 76.,
+                    _ => 52.,
+                };
+                let max_height = (form_height - reserved).max(100.);
                 let id = ui.make_persistent_id("text_input_height");
                 misc::resizable_text_edit(ui, id, editor, max_height, max_height)
             } else {

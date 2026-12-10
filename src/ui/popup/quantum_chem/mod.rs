@@ -24,8 +24,8 @@ use std::{
 
 use bio_files::xyz::Xyz;
 use egui::{
-    CollapsingHeader, Color32, ComboBox, DragValue, Grid, Id, RichText, TextBuffer, TextEdit,
-    TextFormat, TextStyle, Ui, text::LayoutJob,
+    Button, CollapsingHeader, Color32, ComboBox, DragValue, Grid, Id, RichText, TextBuffer,
+    TextEdit, TextFormat, TextStyle, Ui, text::LayoutJob,
 };
 use egui_file_dialog::{FileDialogConfig, Filter};
 use graphics::{EngineUpdates, Scene};
@@ -97,6 +97,8 @@ pub(super) enum GeometryFrom {
 pub(super) enum QcRequest {
     /// Put these molecules' atoms in the selected form's geometry.
     FormGeometry(GeometryFrom),
+    /// Put these molecules' atoms in the selected backend's entered input, in place of its own.
+    TextGeometry(GeometryFrom),
     /// Put these molecules' atoms in the ORCA geometry.
     OrcaGeometry(GeometryFrom),
     OrcaBuildForceField,
@@ -157,8 +159,7 @@ pub(super) fn window(
 
     let qc = state.ui.tool_windows.quantum_chem();
     let busy = qc.busy();
-    let prev_tool = qc.tool();
-    let mut tool = prev_tool;
+    let shown_tool = qc.tool();
 
     ui.horizontal(|ui| {
         recent_runs(state.ui.tool_windows.quantum_chem(), ui);
@@ -166,7 +167,7 @@ pub(super) fn window(
             .ui
             .tool_windows
             .quantum_chem()
-            .saved_run_btns(tool, ui);
+            .saved_run_btns(shown_tool, ui);
 
         ui.add_space(COL_SPACING);
         compute_selector(
@@ -175,6 +176,9 @@ pub(super) fn window(
             "Run on this computer. Install the selected backend first.",
         );
     });
+
+    // Opening a run switches to its backend.
+    let mut tool = state.ui.tool_windows.quantum_chem().tool();
     ui.horizontal(|ui| {
         ui.label("Backend");
         ui.add_enabled_ui(!busy, |ui| {
@@ -192,7 +196,7 @@ pub(super) fn window(
         tool_links(tool, ui);
     });
     state.ui.tool_windows.quantum_chem().set_tool(tool);
-    if tool != prev_tool {
+    if state.to_save.quantum_backend != Some(tool) {
         state.to_save.quantum_backend = Some(tool);
         state.to_save.save_flag = true;
     }
@@ -283,6 +287,11 @@ fn recent_runs(window: &mut ToolWindow, ui: &mut Ui) {
         // Closed; read afresh when it next opens.
         None => window.recent_runs = None,
     }
+}
+
+/// The form saved with a run from an input file, to choose it again.
+fn upload_form(path: &Path) -> Value {
+    serde_json::json!({ "input_mode": "upload", "input_file": path })
 }
 
 /// Each atom's element and current position.
@@ -666,7 +675,20 @@ fn handle_request(
             let window = state.ui.tool_windows.quantum_chem();
 
             match geometry {
-                Ok(geometry) => window.orca.set_atoms(slot, &geometry.atoms, geometry.name),
+                Ok(geometry) => {
+                    window
+                        .orca
+                        .set_atoms(slot, xyz_rows(&geometry.atoms), geometry.name)
+                }
+                Err(error) => window.set_error(error.to_owned()),
+            }
+        }
+        QcRequest::TextGeometry(from) => {
+            let geometry = geometry(state, from);
+            let window = state.ui.tool_windows.quantum_chem();
+
+            match geometry {
+                Ok(geometry) => window.set_text_geometry(xyz_rows(&geometry.atoms), geometry.name),
                 Err(error) => window.set_error(error.to_owned()),
             }
         }
@@ -704,7 +726,10 @@ fn handle_request(
                     fs::read_to_string(path)
                         .map(|text| {
                             let files = files_beside(&text, path.parent());
-                            OrcaJob::from_text(text, "upload", files)
+                            let mut job = OrcaJob::from_text(text, "upload", files);
+                            job.form = Some(upload_form(path));
+
+                            job
                         })
                         .map_err(|error| format!("Couldn't read the input file: {error}"))
                 }
@@ -787,7 +812,11 @@ fn handle_request(
                             )
                         })
                         .and_then(|text| {
-                            RustiqJob::from_text(text, path.parent(), &form.params, "upload")
+                            let mut job =
+                                RustiqJob::from_text(text, path.parent(), &form.params, "upload")?;
+                            job.form = Some(upload_form(path));
+
+                            Ok(job)
                         })
                 }
             };
@@ -1200,6 +1229,43 @@ pub(super) const TWO_COLUMN_MIN_WIDTH: f32 = 620.;
 
 /// The preview, read-only, with lines the last change made highlighted. Collapsible, and its
 /// height drags from the bar beneath it. `space` is the height it shares with the form below.
+/// For Set parameters here. Returns whether it was clicked.
+pub(super) fn reset_btn(ui: &mut Ui) -> bool {
+    ui.button("Reset input to defaults")
+        .on_hover_text("Set every parameter to its default. CPU threads are kept.")
+        .clicked()
+}
+
+/// Copy input and Clear input, for an entered input.
+pub(super) fn text_input_btns(text: &mut String, ui: &mut Ui) {
+    let empty = text.trim().is_empty();
+
+    if ui
+        .add_enabled(!empty, Button::new("Copy input"))
+        .on_hover_text("Copy this input to the clipboard.")
+        .clicked()
+    {
+        ui.ctx().copy_text(text.clone());
+    }
+    if ui.add_enabled(!empty, Button::new("Clear input")).clicked() {
+        text.clear();
+    }
+}
+
+/// Buttons to replace an entered input's molecule with loaded molecules'. Returns which was clicked.
+pub(super) fn text_geometry_btns(
+    sources: &orca::GeometrySources,
+    ui: &mut Ui,
+) -> Option<GeometryFrom> {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Molecule").on_hover_text(
+            "Replace the input's atoms, keeping the rest. Charge and multiplicity are unchanged.",
+        );
+        orca::geometry_buttons(sources, ui)
+    })
+    .inner
+}
+
 pub(super) fn input_preview_ui(preview: &InputPreview, id: &'static str, space: f32, ui: &mut Ui) {
     let max_height = space - FORM_MIN_HEIGHT;
     let fit_height = (space * 0.35).clamp(60., 280.);

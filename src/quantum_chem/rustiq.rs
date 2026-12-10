@@ -42,7 +42,7 @@ use crate::{
             Choice, MolTarget, collect_files, create_results_dir, electron_count, keyword_enum,
             overridden,
         },
-        xtb_qc,
+        runs, xtb_qc,
     },
 };
 
@@ -631,7 +631,7 @@ fn memory_limit(text: &str) -> Result<MemoryLimit, String> {
 }
 
 /// A TOML string. Multi-line text is written as a multi-line literal, for readable XYZ.
-fn toml_string(text: &str) -> String {
+pub(super) fn toml_string(text: &str) -> String {
     if text.contains('\n') && !text.contains("'''") {
         return format!("'''\n{text}'''");
     }
@@ -708,7 +708,8 @@ fn inline_xyz(text: &str) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// Everything "Set parameters here" sets.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct RustiqParams {
     pub method: RustiqMethod,
     pub reference: Reference,
@@ -827,6 +828,66 @@ impl RustiqParams {
         self.runfile().to_toml(&xyz)
     }
 
+    /// These parameters, with what a runfile sets. `base`: the folder its geometry path is
+    /// relative to.
+    pub fn with_runfile(&self, text: &str, base: Option<&Path>) -> io::Result<Self> {
+        let runfile = Runfile::parse(text)?;
+        let molecule = &runfile.molecule;
+        let hf = &runfile.method.hf;
+        let mp2 = runfile.method.mp2.as_ref();
+
+        let xyz = geometry_xyz(&molecule.geometry, base)?;
+        let basis = runfile.basis.name.trim();
+        let listed = BASIS_SETS
+            .iter()
+            .find(|choice| choice.value.eq_ignore_ascii_case(basis));
+        let memory = mp2
+            .and_then(|mp2| {
+                mp2.memory_limit
+                    .trim()
+                    .strip_suffix("GiB")?
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or(0.);
+
+        Ok(Self {
+            method: if mp2.is_some() {
+                RustiqMethod::Mp2
+            } else {
+                RustiqMethod::Hf
+            },
+            reference: Reference::ALL
+                .iter()
+                .copied()
+                .find(|r| r.keyword().eq_ignore_ascii_case(&hf.method))
+                .unwrap_or_default(),
+            basis: listed.map_or_else(|| self.basis.clone(), |choice| choice.value.to_owned()),
+            basis_custom: match listed {
+                Some(_) => String::new(),
+                None => basis.to_owned(),
+            },
+            charge: molecule.charge,
+            multiplicity: molecule.multiplicity.into(),
+            guess: Guess::ALL
+                .iter()
+                .copied()
+                .find(|g| g.keyword().eq_ignore_ascii_case(&hf.guess.kind))
+                .unwrap_or_default(),
+            max_iterations: hf.max_iterations as u32,
+            convergence: hf.convergence_threshold,
+            diis: hf.diis.enabled,
+            diis_history: hf.diis.max_history as u32,
+            linear_dependency: hf.orthogonalization.linear_dependency_threshold,
+            schwarz: runfile.integrals.schwarz_threshold,
+            frozen_orbitals: mp2.map_or(self.frozen_orbitals, |mp2| mp2.frozen_orbitals as u32),
+            mp2_memory_gib: memory,
+            geometry: runs::xyz_rows(&xyz).unwrap_or_default(),
+            ..self.clone()
+        })
+    }
+
     /// Problems RustiQ would reject, or that make for a poor run. `elements`: the geometry's.
     pub fn warnings(&self, elements: &[Option<Element>]) -> Vec<String> {
         let mut warnings = Vec::new();
@@ -904,6 +965,8 @@ pub struct RustiqJob {
     target: Option<MolTarget>,
     /// For the computation status display.
     pub activity: String,
+    /// Saved in the run folder, to restore the form.
+    pub form: Option<Value>,
 }
 
 impl RustiqJob {
@@ -932,6 +995,7 @@ impl RustiqJob {
             molden: params.molden,
             target,
             activity: format!("{} of {title}", params.method.keyword()),
+            form: runs::params_form(params, title),
         })
     }
 
@@ -965,6 +1029,7 @@ impl RustiqJob {
             molden: params.molden,
             target: None,
             activity: format!("{method} of {title}"),
+            form: Some(json!({ "input_mode": input_mode })),
         })
     }
 }
@@ -1075,6 +1140,7 @@ pub fn run(job: RustiqJob, control: &RunControl) -> io::Result<AdapterResult> {
     let settings = job.runfile.settings().map_err(io::Error::other)?;
     let directory = create_results_dir("rustiq")?;
     control.set_directory(&directory);
+    runs::save_form(&directory, job.form.as_ref());
 
     fs::write(directory.join(GEOMETRY), &job.xyz)?;
     fs::write(directory.join(RUNFILE), job.runfile.to_toml(GEOMETRY))?;
@@ -1110,7 +1176,7 @@ pub fn run(job: RustiqJob, control: &RunControl) -> io::Result<AdapterResult> {
 
     let mut files = Vec::new();
     collect_files(&directory, &mut files)?;
-    files.retain(|path| path.file_name().is_some_and(|name| name != "result.json"));
+    files.retain(|path| runs::is_output(path));
     files.sort();
 
     details["tool_slug"] = json!("rustiq");
