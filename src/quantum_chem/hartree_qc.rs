@@ -34,7 +34,7 @@ use crate::{
             Choice, MolTarget, collect_files, create_results_dir, electron_count, keyword_enum,
             overridden,
         },
-        xtb_qc,
+        runs, xtb_qc,
     },
 };
 
@@ -217,7 +217,8 @@ pub enum MethodKind {
 // ---------------------------------------------------------------------------------------------
 
 /// Everything "Set parameters here" sets.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct HartreeParams {
     pub task: HartreeTask,
     /// A CLI method keyword.
@@ -576,6 +577,94 @@ impl HartreeParams {
         }
     }
 
+    /// These parameters, with what a run log's equivalent CLI command sets, e.g. `hartree
+    /// molecule.xyz --method b3lyp-d3 --basis def2-svp`. For runs saved without their form; the
+    /// task isn't read, as optimize-then-frequencies runs two commands.
+    pub fn with_command(&self, command: &str) -> Self {
+        fn words(command: &str) -> Vec<String> {
+            let mut words = Vec::new();
+            let mut word = String::new();
+            let mut quoted = false;
+            for c in command.chars() {
+                match c {
+                    '"' => quoted = !quoted,
+                    c if c.is_whitespace() && !quoted => {
+                        if !word.is_empty() {
+                            words.push(std::mem::take(&mut word));
+                        }
+                    }
+                    c => word.push(c),
+                }
+            }
+            if !word.is_empty() {
+                words.push(word);
+            }
+
+            words
+        }
+
+        fn parse<T: std::str::FromStr>(value: Option<String>) -> Option<T> {
+            value?.parse().ok()
+        }
+
+        let words = words(command);
+        let has = |flag: &str| words.iter().any(|word| word == flag);
+        let value = |flag: &str| {
+            let i = words.iter().position(|word| word == flag)?;
+            words.get(i + 1).cloned()
+        };
+        let mut params = self.clone();
+
+        if let Some(method) = value("--method") {
+            let (method, dispersion) = DispersionKind::ALL
+                .iter()
+                .copied()
+                .filter(|_| !METHODS.iter().any(|choice| choice.value == method))
+                .find_map(|kind| {
+                    let suffix = Some(kind.keyword()).filter(|suffix| !suffix.is_empty())?;
+                    Some((method.strip_suffix(suffix)?.to_owned(), kind))
+                })
+                .unwrap_or((method, DispersionKind::Off));
+
+            params.dispersion = dispersion;
+            match METHODS.iter().find(|choice| choice.value == method) {
+                Some(choice) => {
+                    params.method = choice.value.to_owned();
+                    params.method_custom.clear();
+                }
+                None => params.method_custom = method,
+            }
+        }
+        if let Some(basis) = value("--basis") {
+            params.basis = basis;
+        }
+
+        params.charge = parse(value("--charge")).unwrap_or(0);
+        params.multiplicity = parse(value("--multiplicity")).unwrap_or(1);
+        params.grid = parse(value("--grid"));
+        params.integrals = IntegralBackend::ALL
+            .iter()
+            .copied()
+            .find(|backend| !backend.keyword().is_empty() && has(backend.keyword()))
+            .unwrap_or_default();
+        params.cosx = has("--cosx");
+        params.x2c = has("--x2c");
+        params.ri_mp2 = has("--ri-mp2");
+        params.all_electron = has("--all-electron");
+        params.symmetry_number = parse(value("--symmetry-number")).unwrap_or(1);
+
+        let solvation = HartreeSolvation::ALL
+            .iter()
+            .copied()
+            .find(|model| !model.keyword().is_empty() && has(model.keyword()));
+        if let Some(model) = solvation {
+            params.solvation = model;
+            params.solvent = value(model.keyword()).unwrap_or_default();
+        }
+
+        params
+    }
+
     /// The CLI commands and the geometry, with rows past `max_atoms` left out.
     pub fn preview(&self, title: &str, max_atoms: usize) -> String {
         format!(
@@ -681,6 +770,8 @@ pub struct HartreeJob {
     target: Option<MolTarget>,
     /// For the computation status display.
     pub activity: String,
+    /// Saved in the run folder, to restore the form.
+    pub form: Option<Value>,
 }
 
 impl HartreeJob {
@@ -699,6 +790,7 @@ impl HartreeJob {
             xyz: xtb_qc::xyz(&params.geometry, title, usize::MAX),
             target,
             activity: format!("{} of {title}", resolved.label),
+            form: runs::params_form(params, title),
         };
         job.molecule()?;
 
@@ -735,6 +827,7 @@ impl Progress<'_> {
 pub fn run(job: HartreeJob, control: &RunControl) -> io::Result<AdapterResult> {
     let directory = create_results_dir("hartree")?;
     control.set_directory(&directory);
+    runs::save_form(&directory, job.form.as_ref());
     fs::write(directory.join(GEOMETRY), &job.xyz)?;
 
     let mut progress = Progress {
@@ -767,7 +860,7 @@ pub fn run(job: HartreeJob, control: &RunControl) -> io::Result<AdapterResult> {
 
     let mut files = Vec::new();
     collect_files(&directory, &mut files)?;
-    files.retain(|path| path.file_name().is_some_and(|name| name != "result.json"));
+    files.retain(|path| runs::is_output(path));
     files.sort();
 
     details["tool_slug"] = json!("hartree");

@@ -39,7 +39,7 @@ fn focus_after_close(ctx: &Context, field: &str) {
 fn commands(state: &State) -> Vec<action_search::Command<Run>> {
     let actions: &[(&str, Run)] = &[
         ("Open molecule or other file", |state, _, _, _| {
-            state.volatile.dialogs.load.pick_file();
+            state.volatile.dialogs.load.pick_multiple();
         }),
         ("Open recent files", |state, _, _, _| {
             state.ui.popup.recent_files = true;

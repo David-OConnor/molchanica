@@ -19,6 +19,7 @@ use super::{
 use crate::{
     quantum_chem::{
         orca::{MolTarget, electron_count, geometry_elements},
+        runs::SavedInput,
         xtb_qc::{
             DOCS, GXTB_DOCS, OptLevel, SOLVENTS, XtbMethod, XtbParams, XtbProgram, XtbSolvation,
             XtbTask,
@@ -60,6 +61,53 @@ impl XtbForm {
         }
 
         self.params.geometry_error()
+    }
+
+    /// Default parameters, keeping the CPU threads.
+    pub fn reset(&mut self) {
+        let threads = self.params.threads;
+
+        *self = Self::new(self.params.program);
+        self.params.threads = threads;
+    }
+
+    /// The form as a saved run had it, keeping the CPU threads. Runs saved without their form
+    /// are read from their summary and geometry.
+    pub fn restore(&mut self, saved: &SavedInput) {
+        let program = self.params.program;
+        let mut params = saved.params().unwrap_or_else(|| {
+            let mut params = XtbParams::for_program(program);
+            if let Some(method) = saved.summary_option("method", XtbMethod::ALL, XtbMethod::label) {
+                params.set_method(method);
+            }
+            params.task = saved
+                .summary_option("task", XtbTask::ALL, XtbTask::label)
+                .unwrap_or_default();
+            (params.charge, params.multiplicity) = saved.charge_multiplicity();
+            if let Some((model, solvent)) = saved.solvation()
+                && let Some(model) = XtbSolvation::ALL.iter().find(|m| m.label() == model)
+            {
+                params.solvation = *model;
+                match SOLVENTS.iter().any(|choice| choice.value == solvent) {
+                    true => params.solvent = solvent.to_owned(),
+                    false => params.solvent_custom = solvent.to_owned(),
+                }
+            }
+            params.geometry = saved.geometry(&["geometry.xyz"]).unwrap_or_default();
+
+            params
+        });
+        params.program = program;
+        params.threads = self.params.threads;
+
+        let rows = params.geometry.clone();
+        let title = saved.title().unwrap_or_else(|| "Molecule".into());
+
+        *self = Self {
+            params,
+            ..Default::default()
+        };
+        self.set_geometry(rows, title, saved.target(), None);
     }
 
     /// Replace the geometry with molecules' atoms.
@@ -121,6 +169,9 @@ pub(in crate::ui::popup) fn form_ui(
     ui: &mut Ui,
 ) -> Option<GeometryFrom> {
     let mut use_geometry = None;
+    if super::reset_btn(ui) {
+        form.reset();
+    }
     form.refresh();
 
     // Start from the active molecule, once there is one.

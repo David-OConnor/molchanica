@@ -96,12 +96,9 @@ fn disp_atom_data(
         label!(ui, res_txt, res_color);
     }
 
-    if show_role {
-        let role = match atom.role {
-            Some(r) => format!("Role: {r}"),
-            None => String::new(),
-        };
-        label!(ui, role, Color32::LIGHT_GRAY);
+    // No empty label when there's no role; see `mol_descrip`.
+    if show_role && let Some(r) = atom.role {
+        label!(ui, format!("Role: {r}"), Color32::LIGHT_GRAY);
     }
 
     if let Some(tir) = &atom.type_in_res {
@@ -126,7 +123,6 @@ fn disp_atom_data(
 
         let q_type = q_type.map(|t| format!(" ({t})")).unwrap_or_default();
 
-        // todo: In some cases, this is getting rendered over the initial text? EGUI error?
         label!(ui, format!("{plus}q: {q:.2}{q_type}"), color);
     }
 }
@@ -1465,7 +1461,15 @@ pub(in crate::ui) fn mol_descrip(mol: &MolGenericRef, ui: &mut Ui) {
         ui.label(method.to_str_short());
     }
 
-    if let Some(title) = mol.common().metadata.get("_struct.title") {
+    // Skip an empty title: in a wrapping row, egui places an empty label at the row's left edge,
+    // so everything after it draws over the text before it.
+    if let Some(title) = mol
+        .common()
+        .metadata
+        .get("_struct.title")
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+    {
         // Limit size to prevent UI problems.
         let mut title_abbrev: String = title.chars().take(MAX_TITLE_LEN).collect();
 

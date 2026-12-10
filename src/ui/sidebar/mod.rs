@@ -555,10 +555,10 @@ pub(in crate::ui) fn sidebar(
                 ui.menu_button(RichText::new("File").color(color_open_tools), |ui| {
                     if ui
                         .button("Open")
-                        .on_hover_text("Open a molecule, sequence electron density, trajectory, parameters file, or other file from disk.")
+                        .on_hover_text("Open a molecule, sequence electron density, trajectory, parameters file, saved quantum chemistry run, or other file from disk.")
                         .clicked()
                     {
-                        state.volatile.dialogs.load.pick_file();
+                        state.volatile.dialogs.load.pick_multiple();
                         ui.close();
                     }
 
