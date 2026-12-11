@@ -93,18 +93,12 @@ pub enum ToolCheckUpdate {
     },
 }
 
-/// Whether a tool resolves to a file that exists, without running anything.
-///
-/// A filesystem lookup only, so it is cheap enough for startup, where [`check`] is not: the
-/// Python-based tools import Torch before they will answer a version probe, which is seconds each.
-/// It cannot tell a working install from a broken one — that is what [`check`] and the tools panel
-/// are for — but it does distinguish "installed" from "absent", which is what enabling or greying
-/// out a button needs.
+/// Whether a tool is available, without waiting for a subprocess.
 pub fn is_installed(tool: Tool) -> bool {
     if tool.spec().kind == ToolKind::Library {
         return true;
     }
-    if find_executable(tool).is_err() {
+    if super::paths::find_executable_if_ready(tool).is_err() {
         return false;
     }
 
@@ -128,6 +122,14 @@ pub fn check(tool: Tool) -> ToolStatus {
 
     let executable = match find_executable(tool) {
         Ok(path) => path,
+        Err(error) if tool.can_locate_executable() && error.kind() != io::ErrorKind::NotFound => {
+            return ToolStatus {
+                tool,
+                result: CheckResult::Error,
+                detail: error.to_string(),
+                path: None,
+            };
+        }
         Err(error) => return ToolStatus::cant_find(tool, error.to_string()),
     };
 
@@ -191,35 +193,40 @@ pub fn check(tool: Tool) -> ToolStatus {
         }
     }
 
+    match probe_version(tool, &executable) {
+        Ok(detail) => ToolStatus {
+            tool,
+            result: CheckResult::Pass,
+            detail,
+            path: Some(executable),
+        },
+        Err(error) => failed(error.to_string()),
+    }
+}
+
+pub(crate) fn probe_version(tool: Tool, executable: &Path) -> io::Result<String> {
+    let spec = tool.spec();
     let timeout = if spec.slow_probe {
         PROBE_TIMEOUT
     } else {
         PROBE_TIMEOUT_NATIVE
     };
 
-    let output = match probe(&executable, spec.version_args, timeout) {
-        Ok(output) => output,
-        Err(error) => return failed(error.to_string()),
-    };
+    let output = probe(executable, spec.version_args, timeout)?;
 
     if !output
         .to_lowercase()
         .contains(&spec.version_marker.to_lowercase())
     {
-        return failed(format!(
+        return Err(io::Error::other(format!(
             "{} did not identify itself as {}. Its output was: {}",
             executable.display(),
             spec.name(),
             first_line(&output)
-        ));
+        )));
     }
 
-    ToolStatus {
-        tool,
-        result: CheckResult::Pass,
-        detail: version_line(&output, spec.version_marker).to_owned(),
-        path: Some(executable),
-    }
+    Ok(version_line(&output, spec.version_marker).to_owned())
 }
 
 /// Probe every tool concurrently, streaming each result as soon as it is available.

@@ -49,6 +49,10 @@ pub enum Tool {
 }
 
 impl Tool {
+    pub(crate) fn can_locate_executable(self) -> bool {
+        matches!(self, Self::Orca | Self::Gromacs)
+    }
+
     /// Every tool, in the order the status panel lists them: prediction and design first, then the
     /// simulation and file-format helpers. Libraries compiled into Molchanica are left out.
     pub const ALL: [Self; 18] = [
@@ -721,8 +725,7 @@ pub static REGISTRY: &[ToolSpec] = &[
         bundle_subdir: None,
         required_assets: &[],
         molchanica_managed: false,
-        install_hint: "Register at https://www.faccts.de/orca/ and put `orca` on PATH, \
-                       or set MOLCHANICA_ORCA_EXECUTABLE.",
+        install_hint: "Download ORCA from FACCTs, then use Locate executable in Tools.",
         // Not a valid ORCA flag, but it prints its banner anyway, which is what we match on. The
         // banner check matters: `orca` on Linux is often the GNOME screen reader.
         version_args: &["--help"],

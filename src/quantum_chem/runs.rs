@@ -14,7 +14,7 @@ use chrono::{DateTime, Local};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::orca::MolTarget;
+use super::orca::{MolTarget, collect_files};
 use crate::external_tools::{
     Tool, process_executables_dir,
     shared_adapter::{self, AdapterResult},
@@ -516,6 +516,38 @@ pub fn save_form(directory: &Path, form: Option<&Value>) {
 pub fn is_output(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|name| name != RESULT_FILE && name != FORM_FILE)
+}
+
+pub(super) fn save_parameter_result(
+    directory: PathBuf,
+    slug: &str,
+    target: Option<&MolTarget>,
+    mut details: Value,
+) -> io::Result<AdapterResult> {
+    let mut files = Vec::new();
+    collect_files(&directory, &mut files)?;
+    files.retain(|path| is_output(path));
+    files.sort();
+
+    details["tool_slug"] = json!(slug);
+    details["input_mode"] = json!("parameters");
+    details["run_log_dir"] = json!(directory);
+    details["output_files"] = json!(files);
+    if let Some(target) = target {
+        details["molecule"] = target.to_json();
+    }
+
+    fs::write(
+        directory.join(RESULT_FILE),
+        serde_json::to_vec_pretty(&json!({ "result": details }))?,
+    )?;
+
+    Ok(AdapterResult {
+        archive: directory.join(ARCHIVE),
+        directory,
+        files,
+        details,
+    })
 }
 
 /// What a saved run was set up with, to restore its form.

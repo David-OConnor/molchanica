@@ -134,7 +134,7 @@ pub(crate) struct EditorSnapshot {
 }
 
 impl EditorSnapshot {
-    fn signature(state: &State) -> String {
+    pub(crate) fn signature(state: &State) -> String {
         let common = &state.mol_editor.mol.common;
 
         format!(

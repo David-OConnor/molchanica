@@ -265,6 +265,7 @@ pub(super) fn execute_one(
             if command.eq_ignore_ascii_case("turn") {
                 let center = util::orbit_center(state);
                 arc_rotation(&mut scene.camera, axis, amount.to_radians(), center);
+                cam::level_horizon(scene);
             } else {
                 scene.camera.position += axis * amount;
             }

@@ -878,7 +878,7 @@ fn handle_physical_key(
                     redraw.set_all();
                 }
                 KeyCode::Enter => {
-                    move_cam_to_sel(state, &mut scene.camera, updates);
+                    move_cam_to_sel(state, scene, updates);
                 }
                 KeyCode::BracketLeft => match op_mode {
                     OperatingMode::Primary => {
@@ -1111,7 +1111,7 @@ fn handle_scroll(
         // enough for now.
         if matches!(
             scene.input_settings.control_scheme,
-            ControlScheme::FreeCamera | ControlScheme::Arc { center: _ }
+            ControlScheme::FreeCamera | ControlScheme::Arc { .. } | ControlScheme::ArcLocked { .. }
         ) {
             let fwd = scene.camera.orientation.rotate_vec(FWD_VEC);
             scene.camera.position += fwd * -scroll * SCROLL_MOVE_AMT;

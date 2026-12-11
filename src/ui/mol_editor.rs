@@ -16,6 +16,7 @@ use crate::{
     file_io::save_mol,
     label, mol_editor,
     mol_editor::{
+        QmOptimization,
         add_atoms::{
             HCountOp, add_atom, add_from_template, adjust_h_count, h_count, index_of_sn,
             refresh_hydrogens,
@@ -30,13 +31,16 @@ use crate::{
     sfc_mesh::{apply_mesh_colors, get_mesh_colors},
     state::{State, StateUi},
     ui::{
-        COL_SPACING, COLOR_ACTIVE, COLOR_INACTIVE, COLOR_REMOVE, misc,
+        COL_SPACING, COLOR_ACTIVE, COLOR_INACTIVE, COLOR_OUT_ERROR, COLOR_REMOVE, misc,
         misc::{active_color, section_box},
         panels::{
             md_viewer::energy_disp, mol_data::selected_data_mol_editor,
             view::mesh_coloring_selector,
         },
-        popup::pharmacophore::pharmacophore_edit_tools,
+        popup::{
+            pharmacophore::pharmacophore_edit_tools,
+            quantum_chem::{QuickRun, start_quick},
+        },
         util::color_egui_from_f32,
     },
     util::{RedrawFlags, handle_err},
@@ -377,9 +381,12 @@ pub(in crate::ui) fn editor(
             redraw = true;
         }
 
-        if ui.button("Relax")
-            .on_hover_text("Relax geometry; adjust atom positions to minimize energy, based on a standard small-molecule force field.")
-            .clicked() || actions::take(ui, "relax") {
+        if ui
+            .button("Geom opt (Amber)")
+            .on_hover_text("Minimize the molecule’s energy by steepest descent using the Dynamics MD engine and Amber GAFF2 parameters.")
+            .clicked()
+            || actions::take(ui, "relax")
+        {
             set_manip(
                 state,
                 scene,
@@ -392,8 +399,39 @@ pub(in crate::ui) fn editor(
             mol_editor::relax(state, scene, updates);
         }
 
+        let can_optimize_qm = state.mol_editor.can_optimize_qm();
+        if ui
+            .add_enabled(can_optimize_qm, egui::Button::new("Geom opt (QM)"))
+            .on_hover_text("Optimize the molecule with g-xTB using axtb, with neutral charge and normal convergence. Usually slower than Amber.")
+            .on_disabled_hover_text("Requires atoms in the editor and no running MD or QM optimization.")
+            .clicked()
+            || (actions::take(ui, "qm_opt") && can_optimize_qm)
+        {
+            set_manip(
+                state,
+                scene,
+                &mut Default::default(),
+                &mut false,
+                ManipMode::None,
+                updates,
+            );
 
+            start_quick(state, ui, QuickRun::EditorGeomOpt);
+        }
     });
+
+    match &state.mol_editor.qm_optimization {
+        QmOptimization::Idle => (),
+        QmOptimization::Running(_) => {
+            ui.label("Optimizing geometry with g-xTB…");
+        }
+        QmOptimization::Finished(Ok(energy_change)) => {
+            ui.label(energy_change);
+        }
+        QmOptimization::Finished(Err(error)) => {
+            ui.colored_label(COLOR_OUT_ERROR, error);
+        }
+    }
 
     ui.horizontal_wrapped(|ui| {
         ui.strong("Build");

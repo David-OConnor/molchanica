@@ -1,5 +1,5 @@
 use egui::{Color32, Id, Key, RichText, Ui};
-use graphics::{ControlScheme, EngineUpdates, FWD_VEC, Scene};
+use graphics::{EngineUpdates, FWD_VEC, Scene};
 use lin_alg::f64::Vec3;
 
 use crate::{
@@ -69,7 +69,13 @@ pub(super) fn palette(state: &State, ui: &mut Ui) {
                 matches!(state.ui.selection, Selection::AtomLig(_)),
             ),
             ("rotate", "Rotate around bond", "R", can_rotate(state)),
-            ("relax", "Relax geometry", "", true),
+            ("relax", "Optimize geometry (Amber)", "", true),
+            (
+                "qm_opt",
+                "Optimize geometry (QM)",
+                "",
+                state.mol_editor.can_optimize_qm(),
+            ),
             ("cleanup", "Clean up geometry", "", true),
             ("simulate", "Start / pause IMD", "", true),
         ];
@@ -197,14 +203,12 @@ pub(super) fn utilities(
             let distance = cam::frame_dist(&scene.camera, radius);
             scene.camera.position = lin_alg::f32::Vec3::from(center)
                 - scene.camera.orientation.rotate_vec(FWD_VEC) * distance;
-            let controls = ControlScheme::Arc {
-                center: center.into(),
-            };
-            if state.volatile.mol_manip.mode == ManipMode::None {
-                scene.input_settings.control_scheme = controls;
+            let controls = if state.volatile.mol_manip.mode == ManipMode::None {
+                &mut scene.input_settings.control_scheme
             } else {
-                state.volatile.control_scheme_prev = controls;
-            }
+                &mut state.volatile.control_scheme_prev
+            };
+            *controls = cam::arc_controls(*controls, center.into());
             cam::set_fog(state, &mut scene.camera);
             state.ui.cam_snapshot = None;
             updates.camera = true;

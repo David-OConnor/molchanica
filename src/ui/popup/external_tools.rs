@@ -10,6 +10,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs, io, mem,
     panic::{self, AssertUnwindSafe},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
     time::Duration,
@@ -17,6 +18,7 @@ use std::{
 
 use dynamics::ForceFieldFamily;
 use egui::{Color32, RichText, ScrollArea, Ui};
+use egui_file_dialog::FileDialog;
 
 use crate::{
     button,
@@ -36,7 +38,11 @@ pub struct ExternalToolsUi {
     statuses: HashMap<Tool, ToolStatus>,
     /// Probes in flight: a full one from [`Self::start_probe`], and single-tool ones started as
     /// each queued job finishes.
-    probes: Vec<mpsc::Receiver<ToolCheckUpdate>>,
+    probes: Vec<(mpsc::Receiver<ToolCheckUpdate>, Vec<Tool>)>,
+    executable_dialog: Option<(Tool, FileDialog)>,
+    executable_probe: Option<(Tool, mpsc::Receiver<io::Result<PathBuf>>)>,
+    executable_error: Option<(Tool, String)>,
+    refresh_surff_executable: bool,
     queue: JobQueue,
     install_results: HashMap<Tool, InstallResult>,
     disk_usage: HashMap<Tool, DiskUsage>,
@@ -253,6 +259,100 @@ impl ExternalToolsUi {
         !self.probes.is_empty()
     }
 
+    fn locate_executable(&mut self, tool: Tool, saved: Option<&Path>, ui: &mut Ui) {
+        let checking = self.executable_probe.as_ref().map(|(tool, _)| *tool);
+        if ui
+            .add_enabled(checking.is_none(), egui::Button::new("Locate executable…"))
+            .clicked()
+        {
+            let mut dialog = FileDialog::new().id(egui::Id::unique("external_tool_executable"));
+            dialog.labels_mut().title_select_file = format!("Locate {tool} executable");
+            let current = saved.or_else(|| self.statuses.get(&tool)?.path.as_deref());
+            if let Some(parent) = current.and_then(Path::parent).filter(|path| path.is_dir()) {
+                dialog.config_mut().initial_directory = parent.to_owned();
+            }
+            dialog.pick_file();
+            self.executable_dialog = Some((tool, dialog));
+            self.executable_error = None;
+        }
+
+        if checking == Some(tool) {
+            ui.spinner();
+            ui.label("Checking executable…");
+        }
+        if let Some((_, error)) = self
+            .executable_error
+            .as_ref()
+            .filter(|(failed, _)| *failed == tool)
+        {
+            ui.colored_label(Color32::ORANGE, error);
+        }
+    }
+
+    fn executable_controls(&mut self, tool: Tool, saved: Option<&Path>, ui: &mut Ui) -> bool {
+        if !tool.can_locate_executable() {
+            return false;
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            self.locate_executable(tool, saved, ui);
+            if let Some(name) = tool
+                .spec()
+                .exe_override_env
+                .filter(|name| std::env::var_os(name).is_some())
+            {
+                ui.small(format!("Overridden by {name}"));
+            }
+            let Some(path) = saved else { return false };
+            ui.small(format!("Saved: {}", path.display()));
+
+            ui.add_enabled(
+                self.executable_probe.is_none(),
+                egui::Button::new("Use automatic discovery"),
+            )
+            .clicked()
+        })
+        .inner
+    }
+
+    fn poll_executable_picker(&mut self, ctx: &egui::Context) -> Option<(Tool, PathBuf)> {
+        if let Some((tool, dialog)) = &mut self.executable_dialog {
+            dialog.update(ctx);
+            if let Some(path) = dialog.take_picked() {
+                let tool = *tool;
+                let (sender, receiver) = mpsc::channel();
+                let ctx = ctx.clone();
+                thread::spawn(move || {
+                    let _ = sender.send(verify_executable_selection(tool, &path));
+                    ctx.request_repaint();
+                });
+                self.executable_probe = Some((tool, receiver));
+                self.executable_dialog = None;
+            } else if *dialog.state() == egui_file_dialog::DialogState::Cancelled {
+                self.executable_dialog = None;
+            }
+        }
+
+        let (tool, receiver) = self.executable_probe.as_ref()?;
+        let tool = *tool;
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(io::Error::other("Executable check stopped"))
+            }
+        };
+        self.executable_probe = None;
+
+        match result {
+            Ok(path) => Some((tool, path)),
+            Err(error) => {
+                self.executable_error = Some((tool, error.to_string()));
+                None
+            }
+        }
+    }
+
     /// Start a probe of every tool on a worker thread, superseding any probe in flight.
     ///
     /// Off the UI thread because a probe launches a subprocess per tool, and the Python-based ones
@@ -262,7 +362,8 @@ impl ExternalToolsUi {
         self.probes.clear();
         self.statuses.clear();
         self.disk_usage.clear();
-        self.probes.push(external_tools::check_all());
+        self.probes
+            .push((external_tools::check_all(), Tool::ALL.to_vec()));
         self.probed_once = true;
         self.confirm_uninstall = None;
     }
@@ -271,22 +372,30 @@ impl ExternalToolsUi {
     fn recheck(&mut self, tool: Tool) {
         self.statuses.remove(&tool);
         self.disk_usage.remove(&tool);
-        self.probes.push(external_tools::check_tools(vec![tool]));
+        for (_, tools) in &mut self.probes {
+            tools.retain(|&pending| pending != tool);
+        }
+        self.probes.retain(|(_, tools)| !tools.is_empty());
+        self.probes
+            .push((external_tools::check_tools(vec![tool]), vec![tool]));
     }
 
     fn poll(&mut self) {
         let statuses = &mut self.statuses;
         let disk_usage = &mut self.disk_usage;
 
-        self.probes.retain(|receiver| {
+        self.probes.retain(|(receiver, tools)| {
             loop {
                 match receiver.try_recv() {
-                    Ok(ToolCheckUpdate::Status(status)) => {
+                    Ok(ToolCheckUpdate::Status(status)) if tools.contains(&status.tool) => {
                         statuses.insert(status.tool, status);
                     }
-                    Ok(ToolCheckUpdate::ManagedDiskUsage { tool, result }) => {
+                    Ok(ToolCheckUpdate::ManagedDiskUsage { tool, result })
+                        if tools.contains(&tool) =>
+                    {
                         disk_usage.insert(tool, result.map_err(|error| error.to_string()));
                     }
+                    Ok(_) => (),
                     Err(mpsc::TryRecvError::Empty) => break true,
                     // The worker either finished normally or died. In either case, drop the
                     // receiver so the panel can be retried rather than showing "checking" forever.
@@ -373,6 +482,21 @@ impl ExternalToolsUi {
     }
 }
 
+fn verify_executable_selection(tool: Tool, path: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    if absolute.to_str().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The path must be valid UTF-8 to save it.",
+        ));
+    }
+
+    let executable = external_tools::paths::tool_executable_path(tool, &absolute)?;
+    external_tools::status::probe_version(tool, &executable)?;
+
+    Ok(absolute)
+}
+
 /// Where a tool's job is in the queue, with a way to take it back out while it waits.
 fn queue_place_ui(ui: &mut Ui, queue: &JobQueue, place: &QueuePlace, tool: Tool) {
     match place {
@@ -446,7 +570,18 @@ fn open_install_folder() -> io::Result<()> {
 
 /// Record finished jobs, and apply what they change elsewhere in the app. Runs every frame, since
 /// jobs also finish with the window closed.
-pub(in crate::ui) fn process_finished_jobs(state: &mut crate::state::State) {
+pub(in crate::ui) fn process_finished_jobs(state: &mut crate::state::State, ctx: &egui::Context) {
+    if let Some((tool, path)) = state.ui.external_tools.poll_executable_picker(ctx) {
+        save_executable(state, tool, Some(path));
+    }
+
+    if external_tools::paths::orca_lookup_pending() {
+        state.ui.external_tools.refresh_surff_executable = true;
+        ctx.request_repaint_after(Duration::from_millis(50));
+    } else if mem::take(&mut state.ui.external_tools.refresh_surff_executable) {
+        state.force_fields.refresh_orca();
+    }
+
     let tools = &mut state.ui.external_tools;
 
     let finished = tools.collect_finished();
@@ -489,12 +624,35 @@ pub(in crate::ui) fn process_finished_jobs(state: &mut crate::state::State) {
     }
 }
 
+fn save_executable(state: &mut crate::state::State, tool: Tool, path: Option<PathBuf>) {
+    let paths = &mut state.to_save.external_executables;
+    if let Some(path) = path {
+        paths.insert(tool, path);
+    } else {
+        paths.remove(&tool);
+    }
+    external_tools::paths::set_saved_executables(paths);
+    state.ui.external_tools.executable_error = None;
+    state.ui.external_tools.refresh_surff_executable |= tool == Tool::Orca;
+    state.ui.external_tools.recheck(tool);
+    state.update_save_prefs();
+}
+
 /// The window's Install button, for use beside a feature that needs the tool. Shows queue progress
 /// once clicked.
 pub fn install_btn(state: &mut crate::state::State, tool: Tool, ui: &mut Ui) {
     let computations = &state.volatile.ongoing_computations;
     let tools = &mut state.ui.external_tools;
     let spec = tool.spec();
+
+    if tool.can_locate_executable() {
+        let saved = state
+            .to_save
+            .external_executables
+            .get(&tool)
+            .map(PathBuf::as_path);
+        ui.horizontal_wrapped(|ui| tools.locate_executable(tool, saved, ui));
+    }
 
     if !spec.can_install_here() {
         ui.label(RichText::new(spec.install_command()).color(COLOR_INACTIVE));
@@ -552,6 +710,11 @@ pub fn external_tools_window(state: &mut crate::state::State, ui: &mut Ui) {
             )
             .clicked()
         {
+            #[cfg(target_os = "linux")]
+            {
+                external_tools::paths::refresh_orca_lookup();
+                tools.refresh_surff_executable = true;
+            }
             tools.start_probe();
         }
     });
@@ -618,6 +781,8 @@ pub fn external_tools_window(state: &mut crate::state::State, ui: &mut Ui) {
     }
 
     ui.add_space(ROW_SPACING);
+    let saved_paths = &state.to_save.external_executables;
+    let mut clear_saved = None;
     ScrollArea::vertical()
         .auto_shrink([false, true])
         .show(ui, |ui| {
@@ -638,6 +803,7 @@ pub fn external_tools_window(state: &mut crate::state::State, ui: &mut Ui) {
                     continue;
                 }
                 visible_tools += 1;
+                let saved = saved_paths.get(&tool).map(PathBuf::as_path);
                 let Some(status) = statuses.get(&tool) else {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("[Checking…]").color(COLOR_ACTION).monospace());
@@ -650,6 +816,9 @@ pub fn external_tools_window(state: &mut crate::state::State, ui: &mut Ui) {
                     ui.indent(spec.slug(), |ui| {
                         ui.horizontal_wrapped(|ui| tool_links(tool, ui));
                         ui.label(RichText::new(spec.summary()).color(COLOR_INACTIVE));
+                        if tools.executable_controls(tool, saved, ui) {
+                            clear_saved = Some(tool);
+                        }
                     });
                     ui.add_space(6.0);
                     continue;
@@ -768,6 +937,9 @@ pub fn external_tools_window(state: &mut crate::state::State, ui: &mut Ui) {
                 ui.indent(spec.slug(), |ui| {
                     ui.horizontal_wrapped(|ui| tool_links(tool, ui));
                     ui.label(RichText::new(spec.summary()).color(COLOR_INACTIVE));
+                    if tools.executable_controls(tool, saved, ui) {
+                        clear_saved = Some(tool);
+                    }
 
                     match status.result {
                         CheckResult::Pass => {
@@ -781,6 +953,14 @@ pub fn external_tools_window(state: &mut crate::state::State, ui: &mut Ui) {
                             );
                         }
                         CheckResult::CantFind => {
+                            if tool.can_locate_executable()
+                                && (saved.is_some()
+                                    || spec
+                                        .exe_override_env
+                                        .is_some_and(|name| std::env::var_os(name).is_some()))
+                            {
+                                ui.colored_label(Color32::ORANGE, &status.detail);
+                            }
                             if !spec.is_supported() {
                                 ui.label(
                                     RichText::new("Installation is unavailable on this platform.")
@@ -899,6 +1079,10 @@ pub fn external_tools_window(state: &mut crate::state::State, ui: &mut Ui) {
                 ui.label(RichText::new("No tools match the search.").color(COLOR_INACTIVE));
             }
         });
+
+    if let Some(tool) = clear_saved {
+        save_executable(state, tool, None);
+    }
 
     ui.add_space(ROW_SPACING);
     ui.label(

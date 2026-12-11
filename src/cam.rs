@@ -50,6 +50,22 @@ pub fn front_orientation() -> Quaternion {
     Quaternion::from_axis_angle(UP_VEC, TAU / 2.)
 }
 
+pub(crate) fn level_horizon(scene: &mut Scene) {
+    if matches!(
+        scene.input_settings.control_scheme,
+        ControlScheme::ArcLocked { .. }
+    ) {
+        scene.camera.level_horizon();
+    }
+}
+
+pub(crate) fn arc_controls(previous: ControlScheme, center: Vec3) -> ControlScheme {
+    match previous {
+        ControlScheme::ArcLocked { .. } => ControlScheme::ArcLocked { center },
+        _ => ControlScheme::Arc { center },
+    }
+}
+
 /// Apply the selected depth mode to the near clip plane and distant-object fade.
 pub fn set_fog(state: &State, cam: &mut Camera) {
     let near = match state.to_save.depth_mode {
@@ -259,12 +275,7 @@ pub fn move_cam_to_mol(
     alignment: lin_alg::f64::Vec3,
     engine_updates: &mut EngineUpdates,
 ) {
-    cam_look_at_outside(
-        &mut scene.camera,
-        target.center,
-        alignment.into(),
-        target.distance,
-    );
+    cam_look_at_outside(scene, target.center, alignment.into(), target.distance);
 
     engine_updates.camera = true;
 
@@ -272,7 +283,7 @@ pub fn move_cam_to_mol(
     engine_updates.lighting = true;
 
     *orbit_center = target.molecule;
-    if let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme {
+    if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut() {
         *center = target.center;
     }
 
@@ -360,7 +371,8 @@ const VIEW_DIRS: usize = 64;
 
 /// Move the camera to look at a point of interest. Takes the starting location into account.
 /// todo: Smooth interpolated zoom.
-pub fn cam_look_at(cam: &mut Camera, target: lin_alg::f64::Vec3) {
+pub fn cam_look_at(scene: &mut Scene, target: lin_alg::f64::Vec3) {
+    let cam = &mut scene.camera;
     let tgt: Vec3 = target.into();
     let diff = tgt - cam.position;
 
@@ -373,6 +385,7 @@ pub fn cam_look_at(cam: &mut Camera, target: lin_alg::f64::Vec3) {
     cam.orientation = rotator * cam.orientation;
 
     cam.position = tgt - dir * MOVE_TO_TARGET_DIST;
+    level_horizon(scene);
 }
 
 fn direction_or(vector: Vec3, fallback: Vec3) -> Vec3 {
@@ -393,10 +406,11 @@ fn place_camera(cam: &mut Camera, target: Vec3, direction: Vec3, distance: f32) 
     cam.orientation = Quaternion::from_unit_vecs(VIEW_DIR_FRONT, direction) * front_orientation();
 }
 
-pub fn cam_look_at_outside(cam: &mut Camera, target: Vec3, alignment: Vec3, dist: f32) {
+pub fn cam_look_at_outside(scene: &mut Scene, target: Vec3, alignment: Vec3, dist: f32) {
     // Look from the outside toward the alignment point, through the target.
     let direction = direction_or(alignment - target, VIEW_DIR_FRONT);
-    place_camera(cam, target, direction, dist);
+    place_camera(&mut scene.camera, target, direction, dist);
+    level_horizon(scene);
 }
 
 fn mean_position(positions: impl Iterator<Item = Vec3>) -> Vec3 {
@@ -476,6 +490,7 @@ pub fn reset_camera(
 ) {
     let (center, size) = reset_frame(state);
     place_camera(&mut scene.camera, center, look_vec, size + CAM_INIT_OFFSET);
+    level_horizon(scene);
 
     set_static_light(scene, center, size);
     set_flashlight(scene);
@@ -491,7 +506,7 @@ pub fn reset_camera(
 
 /// Move the camera to the selected atom or residue. If there is none, but there
 /// is an active molecule, move the camera to that.
-pub fn move_cam_to_sel(state: &mut State, cam: &mut Camera, updates: &mut EngineUpdates) {
+pub fn move_cam_to_sel(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates) {
     let target = if state.ui.selection == Selection::None {
         state.active_mol().map(|mol| mol.common().centroid())
     } else {
@@ -501,7 +516,7 @@ pub fn move_cam_to_sel(state: &mut State, cam: &mut Camera, updates: &mut Engine
         return;
     };
 
-    cam_look_at(cam, target);
+    cam_look_at(scene, target);
     updates.camera = true;
     state.ui.cam_snapshot = None;
 }
@@ -614,6 +629,7 @@ pub fn frame_mol(
     // A relative rotation preserves the camera's roll.
     cam.orientation = Quaternion::from_unit_vecs(fwd, dir) * cam.orientation;
     cam.position = center - dir * dist;
+    level_horizon(scene);
 
     set_flashlight(scene);
     updates.camera = true;
@@ -681,11 +697,8 @@ pub fn zoom_selection(
         + buffer;
     let distance = frame_dist(&scene.camera, radius);
     scene.camera.position = center - scene.camera.orientation.rotate_vec(FWD_VEC) * distance;
-    if matches!(
-        scene.input_settings.control_scheme,
-        ControlScheme::Arc { .. }
-    ) {
-        scene.input_settings.control_scheme = ControlScheme::Arc { center };
+    if let Some(pivot) = scene.input_settings.control_scheme.orbit_center_mut() {
+        *pivot = center;
     }
     set_fog(state, &mut scene.camera);
     updates.camera = true;

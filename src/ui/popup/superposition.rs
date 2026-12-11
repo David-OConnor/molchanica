@@ -888,7 +888,7 @@ fn results(
             Ok(selection) => {
                 state.ui.selection = selection;
                 if indices.len() == 1 {
-                    cam::move_cam_to_sel(state, &mut scene.camera, updates);
+                    cam::move_cam_to_sel(state, scene, updates);
                 }
                 redraw.set_all();
             }

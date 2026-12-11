@@ -22,7 +22,7 @@ use dynamics::{
     MolDynamics, ParamError, Solvent, TAU_TEMP_DEFAULT, params::FfParamSet, snapshot::Snapshot,
 };
 use egui::FontFamily;
-use graphics::{ControlScheme, EngineUpdates, Entity, EntityUpdate, FWD_VEC, Scene, TextOverlay};
+use graphics::{EngineUpdates, Entity, EntityUpdate, FWD_VEC, Scene, TextOverlay};
 use lin_alg::{
     f32::{Quaternion as QuaternionF32, Vec3 as Vec3F32},
     f64::Vec3,
@@ -173,6 +173,14 @@ impl MdEditor {
     }
 }
 
+#[derive(Default)]
+pub(crate) enum QmOptimization {
+    #[default]
+    Idle,
+    Running(String),
+    Finished(Result<String, String>),
+}
+
 /// For editing small organic molecules.
 pub struct MolEditorState {
     pub mol: MoleculeSmall,
@@ -184,6 +192,7 @@ pub struct MolEditorState {
     /// I.e. state.pockets[i]
     pub pocket_i_in_state: Option<usize>,
     pub md: MdEditor,
+    pub(crate) qm_optimization: QmOptimization,
     /// Bond index.
     // todo: DRY with mol char?
     pub rotatable_bonds: Vec<usize>,
@@ -208,6 +217,7 @@ impl Default for MolEditorState {
             mol_i_in_state: Default::default(),
             pocket_i_in_state: Default::default(),
             md: Default::default(),
+            qm_optimization: Default::default(),
             rotatable_bonds: Default::default(),
             selected_comp: Default::default(),
             show_pharmacophore_renders: Default::default(),
@@ -250,6 +260,7 @@ impl MolEditorState {
         const DIST: f64 = 1.3;
 
         self.md.invalidate();
+        self.qm_optimization = QmOptimization::Idle;
 
         // Start from a fresh molecule, so nothing (identifiers, name, metadata, source file etc.)
         // carries over from the one this replaces. Keep the pocket, if any: it's what the
@@ -490,6 +501,7 @@ impl MolEditorState {
         manip_mode: ManipMode,
     ) {
         self.md.invalidate();
+        self.qm_optimization = QmOptimization::Idle;
         state_ui.selection = Selection::None;
         self.mol = mol.clone();
         self.mol.common.ident = MOL_IDENT.to_owned();
@@ -504,9 +516,8 @@ impl MolEditorState {
         self.db_check = None;
 
         self.move_to_origin();
-        scene.input_settings.control_scheme = ControlScheme::Arc {
-            center: Vec3F32::new_zero(),
-        };
+        scene.input_settings.control_scheme =
+            cam::arc_controls(scene.input_settings.control_scheme, Vec3F32::new_zero());
 
         redraw(&mut scene.entities, self, state_ui, manip_mode, updates);
 
@@ -522,6 +533,23 @@ impl MolEditorState {
             }
             self.mol.common.reset_posits();
         }
+    }
+
+    pub(crate) fn can_optimize_qm(&self) -> bool {
+        !self.md.running
+            && !self.mol.common.atoms.is_empty()
+            && !matches!(self.qm_optimization, QmOptimization::Running(_))
+    }
+
+    pub(crate) fn apply_qm_geometry(&mut self, positions: Vec<Vec3>) {
+        let mol = &mut self.mol.common;
+        for (atom, &position) in mol.atoms.iter_mut().zip(&positions) {
+            atom.posit = position;
+        }
+        mol.atom_posits = positions;
+
+        self.md.invalidate();
+        self.update_h_bonds();
     }
 
     /// Load the latest md_posits into atom positions, and update entities.
@@ -756,9 +784,10 @@ pub fn enter_edit_mode(state: &mut State, scene: &mut Scene, updates: &mut Engin
 
     // Reset positions to be around the origin.
     state.mol_editor.move_to_origin();
-    scene.input_settings.control_scheme = ControlScheme::Arc {
-        center: state.mol_editor.mol.common.centroid().into(),
-    };
+    scene.input_settings.control_scheme = cam::arc_controls(
+        control_scheme,
+        state.mol_editor.mol.common.centroid().into(),
+    );
 
     // Select the first atom.
     state.ui.selection = if state.mol_editor.mol.common.atoms.is_empty() {
@@ -801,6 +830,7 @@ pub fn enter_edit_mode(state: &mut State, scene: &mut Scene, updates: &mut Engin
 // todo: Into a GUI util?
 pub fn exit_edit_mode(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates) {
     state.volatile.operating_mode = OperatingMode::Primary;
+    state.mol_editor.qm_optimization = QmOptimization::Idle;
 
     // Restore the camera to how it was prior to entering the editor.
     if let Some(cam) = state.volatile.primary_mode_cam.take() {
@@ -1108,8 +1138,7 @@ pub(super) fn build_dynamics(
     }];
 
     let cfg = MdConfig {
-        // The editor has its own solvent toggle. Inheriting the application-wide MD solvent here
-        // made Relax unexpectedly initialize water even when "MD Water" was disabled.
+        // Use the editor's solvent setting when minimizing or simulating.
         solvent: editor.md.solvent.clone(),
         max_init_relaxation_iters: Some(50), // todo A/R
         overrides: MdOverrides {
@@ -1175,9 +1204,10 @@ pub fn clear_editor(state: &mut State, scene: &mut Scene, updates: &mut EngineUp
 
     state.volatile.mol_manip.mode = ManipMode::None;
     state.volatile.mol_manip.pivot = None;
-    scene.input_settings.control_scheme = ControlScheme::Arc {
-        center: state.mol_editor.mol.common.centroid().into(),
-    };
+    scene.input_settings.control_scheme = cam::arc_controls(
+        scene.input_settings.control_scheme,
+        state.mol_editor.mol.common.centroid().into(),
+    );
     scene.camera.position = Vec3F32::new(0., 0., INIT_CAM_DIST);
     scene.camera.orientation = cam::front_orientation();
     updates.camera = true;
@@ -1554,8 +1584,7 @@ pub fn sync_md(state: &mut State) {
     if state.mol_editor.md.running {
         ensure_dynamics(state);
     } else {
-        // The MD build will be triggered the next time MD is started or Relax is clicked. Drop the
-        // old state now: its atom count and topology no longer describe the edited molecule.
+        // Drop the old state so the next simulation or minimization uses the edited molecule.
         state.mol_editor.md.md = None;
         state.mol_editor.md.snap = None;
         state.mol_editor.md.rebuild_required = true;

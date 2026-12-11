@@ -13,7 +13,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub(crate) use bio_files::orca::output::{last_number_after, last_section};
 pub use bio_files::orca::run::{is_bare_file_name, referenced_files};
 use bio_files::orca::{
     GeomOptThresh,
@@ -22,6 +21,11 @@ use bio_files::orca::{
     method::{keyword_is_native_xtb, keyword_is_surff, keyword_is_xtb, keyword_uses_basis},
     output,
     run::{helper_program, requested_procs},
+};
+pub(crate) use bio_files::qc_keyword_enum as keyword_enum;
+pub use bio_files::{
+    orca::OrcaTask,
+    qc::{Choice, electron_count, overridden},
 };
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::MolType;
@@ -40,21 +44,17 @@ use crate::external_tools::{
     process_executables_dir, run_tool_logged, shared_adapter::AdapterResult,
 };
 
+mod goat;
+pub(crate) use goat::{
+    ENSEMBLE_INPUT as GOAT_ENSEMBLE_INPUT, GoatKind, GoatMetric, GoatParams, GoatUphill,
+};
+
 /// The base name of every run's files: ORCA names its outputs after the input.
 const BASE: &str = "input";
 const MOLDEN_REQUEST: &str = "# Molchanica export Molden orbitals";
 const DENSITY_CUBE: &str = "electron-density.cube";
 const ESP_CUBE: &str = "input.scfp.esp.cube";
 const ESP_REQUEST: &str = "# Molchanica ESP cube grid: ";
-
-/// An ORCA keyword choice, for the dropdowns.
-#[derive(Clone, Copy, Debug)]
-pub struct Choice {
-    pub value: &'static str,
-    pub label: &'static str,
-    pub group: &'static str,
-    pub help: &'static str,
-}
 
 const fn c(
     value: &'static str,
@@ -191,66 +191,6 @@ fn lacks_wavefunction(method: &str) -> bool {
     is_external_xtb(method) || is_surff(method)
 }
 
-/// Generates enums with a label, keyword, help text, and a list of variants for dropdowns.
-macro_rules! keyword_enum {
-    (
-        $(#[$meta:meta])*
-        $name:ident {
-            $( $(#[$vmeta:meta])* $variant:ident => ($label:expr, $keyword:expr, $help:expr) ),+ $(,)?
-        }
-    ) => {
-        $(#[$meta])*
-        #[derive(
-            Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
-        )]
-        pub enum $name {
-            $( $(#[$vmeta])* $variant ),+
-        }
-
-        impl $name {
-            #[allow(dead_code)]
-            pub const ALL: &[Self] = &[$(Self::$variant),+];
-
-            pub fn label(self) -> &'static str {
-                match self { $(Self::$variant => $label),+ }
-            }
-
-            /// The simple-input keyword. Empty for ORCA's default.
-            #[allow(dead_code)]
-            pub fn keyword(self) -> &'static str {
-                match self { $(Self::$variant => $keyword),+ }
-            }
-
-            pub fn help(self) -> &'static str {
-                match self { $(Self::$variant => $help),+ }
-            }
-        }
-    };
-}
-pub(crate) use keyword_enum;
-
-keyword_enum! {
-    /// The calculation ORCA runs.
-    OrcaTask {
-        #[default]
-        SinglePoint => ("Single-point energy", "", "Energy and properties at this geometry."),
-        Qmmm => ("QM/MM", "QMMM", "Treat selected atoms quantum mechanically in an electrostatically embedded MM environment."),
-        Gradient => ("Energy and gradient", "EnGrad", "Energy and nuclear gradient at this geometry."),
-        Optimize => ("Optimize geometry", "", "Minimize the energy with respect to atom positions."),
-        OptFreq => ("Optimize, then frequencies", "", "Optimize, then compute vibrational frequencies to confirm a minimum, and thermochemistry."),
-        TransitionState => ("Transition state search", "OptTS", "Optimize to a first-order saddle point, starting from an exact Hessian, then compute frequencies. Start from a guess near the TS."),
-        Irc => ("Intrinsic reaction coordinate (IRC)", "IRC", "Follow the downhill path from a transition state. Use its geometry and Hessian."),
-        Scan => ("Relaxed surface scan", "", "Step up to 3 bonds, angles, or dihedrals, optimizing everything else at each point."),
-        Frequencies => ("Vibrational frequencies", "", "Harmonic frequencies, IR intensities, and thermochemistry at this geometry. Use an optimized geometry."),
-        Charges => ("Partial charges", "", "Atomic partial charges. MBIS is slow but accurate; suitable for force-field parameterization."),
-        ExcitedStates => ("Excited states (TD-DFT)", "", "Vertical excitation energies and the UV/Vis absorption spectrum."),
-        Nmr => ("NMR shieldings", "NMR", "NMR chemical shieldings, and spin–spin couplings where requested."),
-        ConformerSearch => ("Conformer search (GOAT)", "GOAT", "Global conformer search. Use a fast method, e.g. GFN2-xTB; it runs many optimizations."),
-        Dynamics => ("Molecular dynamics", "MD", "MD with this method's forces. With quantum methods, much slower than force-field MD, but bonds may form and break. With SURFF, the topology is fixed."),
-        Neb => ("Reaction path (NEB)", "", "Nudged elastic band from the molecule (reactant) to a product with the same atoms, in the same order. Variants find the climbing image or the transition state."),
-    }
-}
-
 keyword_enum! {
     /// The NEB variant.
     NebKind {
@@ -279,16 +219,6 @@ impl NebKind {
 
 /// The NEB product file, as the input names it.
 pub const NEB_PRODUCT: &str = "product.xyz";
-
-impl OrcaTask {
-    /// Whether it optimizes the geometry, so takes the optimization settings.
-    pub fn optimizes(self) -> bool {
-        matches!(
-            self,
-            Self::Optimize | Self::OptFreq | Self::TransitionState | Self::Scan
-        )
-    }
-}
 
 keyword_enum! {
     IrcDirection {
@@ -773,6 +703,7 @@ pub struct OrcaParams {
     pub opt_thresh: GeomOptThresh,
     /// 0 for ORCA's default.
     pub opt_max_iter: u32,
+    pub goat: GoatParams,
     pub freq: FreqKind,
     pub irc_direction: IrcDirection,
     /// 0 for ORCA's default.
@@ -849,6 +780,7 @@ impl Default for OrcaParams {
             aux_basis: AuxBasis::default(),
             opt_thresh: GeomOptThresh::Opt,
             opt_max_iter: 0,
+            goat: GoatParams::default(),
             freq: FreqKind::default(),
             irc_direction: IrcDirection::default(),
             irc_max_iter: 0,
@@ -879,14 +811,6 @@ impl Default for OrcaParams {
             extra_blocks: String::new(),
             geometry: String::new(),
         }
-    }
-}
-
-/// `custom` when not blank; otherwise `chosen`.
-pub fn overridden<'a>(chosen: &'a str, custom: &'a str) -> &'a str {
-    match custom.trim() {
-        "" => chosen,
-        custom => custom,
     }
 }
 
@@ -1089,13 +1013,11 @@ impl OrcaParams {
     }
 
     pub fn plot_error(&self) -> Option<&'static str> {
-        if !self.plots.selected() {
+        if self.task == OrcaTask::ConformerSearch || !self.plots.selected() {
             return None;
         }
 
-        if lacks_wavefunction(self.method())
-            || matches!(self.task, OrcaTask::ConformerSearch | OrcaTask::Dynamics)
-        {
+        if lacks_wavefunction(self.method()) || self.task == OrcaTask::Dynamics {
             return Some(
                 "Choose an electronic-structure calculation that produces a wavefunction.",
             );
@@ -1114,6 +1036,14 @@ impl OrcaParams {
 
     pub fn numeric_frequencies_required(&self) -> bool {
         self.task == OrcaTask::Qmmm || is_xtb(self.method()) || is_surff(self.method())
+    }
+
+    pub fn goat_error(&self, atom_count: usize) -> Option<&'static str> {
+        if self.task != OrcaTask::ConformerSearch {
+            return None;
+        }
+
+        self.goat.error(atom_count)
     }
 
     pub fn irc_error(&self, atom_count: usize) -> Option<&'static str> {
@@ -1194,6 +1124,9 @@ impl OrcaParams {
             }
             OrcaTask::Qmmm => format!("QM/MM · {}", self.calculation().label()),
             OrcaTask::Neb => format!("Reaction path ({})", self.neb_kind.keyword()),
+            OrcaTask::ConformerSearch if self.goat.kind != GoatKind::Default => {
+                self.goat.kind.keyword().to_owned()
+            }
             task => task.label().to_owned(),
         }
     }
@@ -1242,6 +1175,16 @@ impl OrcaParams {
             }
             OrcaTask::Frequencies => vec![frequency.keyword().to_owned()],
             OrcaTask::Charges => vec![self.charge_scheme.keyword().to_owned()],
+            OrcaTask::ConformerSearch => {
+                let mut keywords = vec![self.goat.kind.keyword().to_owned()];
+                if self.opt_thresh != GeomOptThresh::Opt {
+                    keywords.push(self.opt_thresh.keyword());
+                } else if self.goat.normal_opt {
+                    keywords.push("NormalOpt".to_owned());
+                }
+
+                keywords
+            }
             OrcaTask::Neb => {
                 let mut keywords = vec![self.neb_kind.keyword().to_owned()];
                 if self.neb_kind.finds_ts() && self.neb_freq {
@@ -1272,7 +1215,7 @@ impl OrcaParams {
             lines.push(vec![solvation]);
         }
         lines.push(vec![self.extra_keywords.trim().to_owned()]);
-        if self.plots.esp {
+        if self.plots.esp && self.task != OrcaTask::ConformerSearch {
             lines.push(vec!["KeepDens".into()]);
         }
 
@@ -1335,7 +1278,10 @@ impl OrcaParams {
         }
         // ORCA runs xTB in the bundled xtb program, so the GBW holds no basis for orca_2mkl.
         // xtb writes `input.molden.input` itself instead.
-        if self.plots.wavefunction && is_external_xtb(self.method()) {
+        if self.plots.wavefunction
+            && self.task != OrcaTask::ConformerSearch
+            && is_external_xtb(self.method())
+        {
             blocks.push("%xtb\n  XTBINPUTSTRING2 \"--molden\"\nend".into());
         }
 
@@ -1354,6 +1300,12 @@ impl OrcaParams {
         let neb = self.task == OrcaTask::Neb;
         if (self.calculation().optimizes() || neb) && self.opt_max_iter > 0 {
             geom.push(format!("  MaxIter {}", self.opt_max_iter));
+        }
+        if self.task == OrcaTask::ConformerSearch {
+            if let Some(strict) = self.goat.strict_convergence {
+                geom.push(format!("  EnforceStrictConvergence {strict}"));
+            }
+            blocks.extend(self.goat.block());
         }
         if neb && self.opt_thresh != GeomOptThresh::Opt {
             geom.push(format!(
@@ -1435,7 +1387,9 @@ impl OrcaParams {
             blocks.push(md.make_inp());
         }
 
-        if let Some(plots) = self.plots.block() {
+        if self.task != OrcaTask::ConformerSearch
+            && let Some(plots) = self.plots.block()
+        {
             blocks.push(plots);
         }
 
@@ -1455,10 +1409,10 @@ impl OrcaParams {
     /// The input, with geometry rows past `max_atoms` left out.
     pub fn make_input_abridged(&self, title: &str, max_atoms: usize) -> String {
         let mut text = format!("# {title}\n# Written by Molchanica\n");
-        if self.plots.wavefunction {
+        if self.plots.wavefunction && self.task != OrcaTask::ConformerSearch {
             let _ = writeln!(text, "{MOLDEN_REQUEST}");
         }
-        if self.plots.esp {
+        if self.plots.esp && self.task != OrcaTask::ConformerSearch {
             let _ = writeln!(text, "{ESP_REQUEST}{}", self.plots.grid_points);
         }
 
@@ -1645,6 +1599,11 @@ impl OrcaParams {
                 }
                 None => params.task = by_label(task).unwrap_or_default(),
             },
+        }
+        if let Some(kind) = goat::input_kind(input) {
+            params.task = OrcaTask::ConformerSearch;
+            params.goat.kind = kind;
+            params.goat.normal_opt = has("NormalOpt");
         }
 
         // E.g. `CPCM(water)`.
@@ -1926,7 +1885,6 @@ impl OrcaParams {
             OrcaTask::Optimize | OrcaTask::OptFreq | OrcaTask::TransitionState => {
                 Some(format!("{BASE}.xyz"))
             }
-            OrcaTask::ConformerSearch => Some(format!("{BASE}.globalminimum.xyz")),
             // The TS optimization's result.
             OrcaTask::Neb if self.neb_kind.finds_ts() => Some(format!("{BASE}.xyz")),
             OrcaTask::Neb if matches!(self.neb_kind, NebKind::NebCi | NebKind::ZoomNebCi) => {
@@ -1935,56 +1893,6 @@ impl OrcaParams {
             _ => None,
         }
     }
-}
-
-/// The electron count of a neutral molecule of these atoms. `None` if it includes an element we
-/// don't know the atomic number of.
-pub fn electron_count(elements: impl IntoIterator<Item = Element>) -> Option<i64> {
-    use Element::*;
-
-    elements
-        .into_iter()
-        .map(|element| {
-            Some(match element {
-                Hydrogen => 1,
-                Boron => 5,
-                Carbon => 6,
-                Nitrogen => 7,
-                Oxygen => 8,
-                Fluorine => 9,
-                Sodium => 11,
-                Magnesium => 12,
-                Aluminum => 13,
-                Silicon => 14,
-                Phosphorus => 15,
-                Sulfur => 16,
-                Chlorine => 17,
-                Potassium => 19,
-                Calcium => 20,
-                Titanium => 22,
-                Manganese => 25,
-                Iron => 26,
-                Cobalt => 27,
-                Copper => 29,
-                Zinc => 30,
-                Selenium => 34,
-                Bromine => 35,
-                Rubidium => 37,
-                Molybdenum => 42,
-                Silver => 47,
-                Indium => 49,
-                Tin => 50,
-                Tellurium => 52,
-                Iodine => 53,
-                Barium => 56,
-                Tungsten => 74,
-                Gold => 79,
-                Mercury => 80,
-                Lead => 82,
-                Other => return None,
-            })
-        })
-        .sum()
 }
 
 /// The molecule a run was made from, to apply its results to.
@@ -2071,7 +1979,7 @@ pub struct OrcaJob {
 impl OrcaJob {
     /// `target`: the molecule the geometry came from, if it still matches it.
     pub fn from_params(params: &OrcaParams, title: &str, target: Option<MolTarget>) -> Self {
-        let files = params
+        let mut files: Vec<_> = params
             .input_files(title)
             .into_iter()
             .map(|(name, text)| JobFile {
@@ -2079,6 +1987,14 @@ impl OrcaJob {
                 source: JobFileSource::Text(text),
             })
             .collect();
+        if params.task == OrcaTask::ConformerSearch
+            && let Some(path) = &params.goat.read_ensemble
+        {
+            files.push(JobFile {
+                name: GOAT_ENSEMBLE_INPUT.to_owned(),
+                source: JobFileSource::Copy(path.clone()),
+            });
+        }
 
         Self {
             input: params.make_input(title),
@@ -2090,11 +2006,20 @@ impl OrcaJob {
                 "basis": if params.uses_basis() { params.basis() } else { String::new() },
                 "charge": params.charge,
                 "multiplicity": params.multiplicity,
+                "goat_free_topology": (params.task == OrcaTask::ConformerSearch).then(|| {
+                    params.goat.free_hetero_atoms == Some(true)
+                        || params.goat.free_non_h_atoms == Some(true)
+                        || params.goat.free_fragments == Some(true)
+                        || !params.goat.topo_break.trim().is_empty()
+                        || params.goat.freeze_bonds == Some(false)
+                        || params.goat.read_ensemble.is_some()
+                }),
                 "scan": (params.calculation() == OrcaTask::Scan)
                     .then(|| params.scan.iter().map(ScanCoord::name).collect::<Vec<_>>()),
             }),
             geometry_file: params.geometry_file(),
-            esp_grid_points: params.plots.esp.then_some(params.plots.grid_points),
+            esp_grid_points: (params.plots.esp && params.task != OrcaTask::ConformerSearch)
+                .then_some(params.plots.grid_points),
             activity: format!("{} of {title}", params.task.label().to_lowercase()),
             target,
             form: serde_json::to_value(params).ok().map(|params| {
@@ -2208,7 +2133,8 @@ fn set_xtb_executable(command: &mut Command, method: &str) {
 
 /// Whether ORCA is installed, and can run in parallel.
 pub fn parallel_ready() -> bool {
-    find_executable(Tool::Orca).is_ok_and(|orca| mpi_problem(&orca).is_none())
+    crate::external_tools::paths::find_executable_if_ready(Tool::Orca)
+        .is_ok_and(|orca| mpi_problem(&orca).is_none())
 }
 
 /// Whether `path` looks like an ORCA input: an `.inp` file with a keyword line.
@@ -2275,10 +2201,10 @@ pub(super) fn run_in(
         .arg(input.file_name().unwrap())
         .current_dir(&directory);
 
+    let goat_kind = goat::input_kind(&job.input);
+    let progress = progress::Orca::new(goat_kind.map(|kind| (directory.as_path(), kind.keyword())));
     let log = out_path.clone();
-    let watcher = ProgressWatcher::start(control, progress::Orca::default(), move || {
-        Some(log.clone())
-    });
+    let watcher = ProgressWatcher::start(control, progress, move || Some(log.clone()));
     let execution = run_tool_logged(
         &mut command,
         Tool::Orca,
@@ -2307,8 +2233,14 @@ pub(super) fn run_in(
         return Err(with_run_files(reason));
     }
 
-    let mut details = parse_output(&text);
-    read_scan_results(&directory, &text, &mut details);
+    let mut details = if goat_kind.is_some() {
+        json!({})
+    } else {
+        let mut details = parse_output(&text);
+        read_scan_results(&directory, &text, &mut details);
+
+        details
+    };
 
     let molden = directory.join(format!("{BASE}.molden.input"));
     let nonempty = |path: &Path| fs::metadata(path).is_ok_and(|m| m.len() > 0);
@@ -2352,19 +2284,70 @@ pub(super) fn run_in(
         }
     }
 
-    // ORCA writes `input.xyz` on every run; only these tasks move atoms.
-    let moves_atoms = job.geometry_file.is_some();
+    let optimized = job.geometry_file.is_some() || text.contains("GEOMETRY OPTIMIZATION CYCLE");
+    let geometry = if let Some(kind) = goat_kind {
+        let mut minimum = goat::minimum_file(&directory, &text);
+        let base = minimum
+            .as_ref()
+            .and_then(|path| {
+                path.file_name()?
+                    .to_str()?
+                    .strip_suffix(".globalminimum.xyz")
+            })
+            .or_else(|| goat::ensemble_base(&text))
+            .unwrap_or(BASE);
+        goat::read_results(&directory, base, kind, &text, &mut details);
+        if minimum.is_none()
+            && kind != GoatKind::React
+            && let Some(ensemble) = details["goat"]["ensemble"].as_str()
+        {
+            let path = directory.join("goat-lowest-energy.xyz");
+            match goat::best_ensemble_frame(Path::new(ensemble), &path) {
+                Ok(()) => minimum = Some(path),
+                Err(error) => {
+                    details["goat"]["warning"] = json!(format!(
+                        "Couldn't read the lowest-energy conformer: {error}"
+                    ))
+                }
+            }
+        }
+        if let Some(energy) = minimum.as_deref().and_then(xyz_energy) {
+            details["energy_hartree"] = json!(energy);
+        }
+        minimum
+    } else {
+        let name = job.geometry_file.unwrap_or_else(|| format!("{BASE}.xyz"));
+        let path = directory.join(name);
 
-    let geometry = job
-        .geometry_file
-        .map(|name| directory.join(name))
-        .or_else(|| {
-            [format!("{BASE}.globalminimum.xyz"), format!("{BASE}.xyz")]
-                .into_iter()
-                .map(|name| directory.join(name))
-                .find(|path| path.is_file())
-        })
-        .filter(|path| path.is_file());
+        path.is_file().then_some(path)
+    };
+    let has_optimized_geometry = geometry.is_some() && (goat_kind.is_some() || optimized);
+    if has_optimized_geometry {
+        let initial = xyz_energy(&directory.join(format!("{BASE}_trj.xyz"))).or_else(|| {
+            let optimizations = text.split_once("GEOMETRY OPTIMIZATION CYCLE")?.1;
+
+            optimizations.lines().find_map(|line| {
+                let (_, value) = line.split_once("FINAL SINGLE POINT ENERGY")?;
+
+                value.split_whitespace().next()?.parse::<f64>().ok()
+            })
+        });
+        if let Some(energy) = initial {
+            details["initial_energy_hartree"] = json!(energy);
+        }
+        if goat_kind.is_none()
+            && let Some(energy) = geometry.as_deref().and_then(xyz_energy)
+        {
+            details["energy_hartree"] = json!(energy);
+        }
+        details["optimized_geometry"] = json!(true);
+    }
+    let moves_atoms = match goat_kind {
+        // The connectivity can change in these searches.
+        Some(GoatKind::Explore | GoatKind::React) => false,
+        Some(_) => has_optimized_geometry && job.summary["goat_free_topology"] != true,
+        None => optimized,
+    };
     let geometry = match (geometry, details.get("mayer_bond_orders")) {
         (None, Some(_)) => write_output_geometry(&text, &directory)?,
         (geometry, _) => geometry,
@@ -2529,6 +2512,23 @@ pub fn parse_output(text: &str) -> Value {
     }
 
     details
+}
+
+/// Energy in the comment of ORCA's first XYZ frame.
+fn xyz_energy(path: &Path) -> Option<f64> {
+    use std::io::{BufRead, BufReader};
+
+    let comment = BufReader::new(fs::File::open(path).ok()?)
+        .lines()
+        .nth(1)?
+        .ok()?;
+    let mut words = comment.split_whitespace();
+    if let Some(energy) = words.clone().next().and_then(|word| word.parse().ok()) {
+        return Some(energy);
+    }
+    words.find(|word| matches!(*word, "E" | "Energy" | "Energy:"))?;
+
+    words.next()?.parse().ok()
 }
 
 /// Read the corrected scan energies and the geometry at their maximum.

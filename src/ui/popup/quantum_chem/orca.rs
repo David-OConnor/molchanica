@@ -1,12 +1,14 @@
 //! The ORCA backend of the quantum chemistry window: its input form, and its results summary.
 //! Inputs, runs, and output parsing are in [`crate::quantum_chem::orca`].
 
+mod goat;
+
 use std::path::{Path, PathBuf};
 
-use bio_files::orca::basis_sets::BasisSet;
+use bio_files::orca::{GeomOptThresh, basis_sets::BasisSet};
 use egui::{
     Align, Button, CollapsingHeader, Color32, ComboBox, DragValue, FontSelection, Frame, Grid,
-    RichText, ScrollArea, TextEdit, TextStyle, Ui, text::LayoutJob,
+    RichText, ScrollArea, TextEdit, TextStyle, TextWrapMode, Ui, text::LayoutJob,
 };
 use egui_file_dialog::{FileDialogConfig, Filter};
 use lin_alg::f64::Vec3;
@@ -14,8 +16,8 @@ use na_seq::Element;
 use serde_json::Value;
 
 use super::{
-    GeometryFrom, InputPreview, NO_MD_MOLS, QcApply, TWO_COLUMN_MIN_WIDTH, choice_override,
-    input_preview_ui, override_box, qmmm::Regions, zero_is_default,
+    GeometryFrom, InputPreview, NO_MD_MOLS, QcApply, QcRequest, TWO_COLUMN_MIN_WIDTH,
+    choice_override, input_preview_ui, override_box, qmmm::Regions, zero_is_default,
 };
 use crate::{
     quantum_chem::{
@@ -200,6 +202,7 @@ impl OrcaForm {
                 .irc_error(self.elements.len())
                 .or_else(|| self.params.qmmm_error(self.elements.len()))
                 .or(self.neb_error)
+                .or_else(|| self.params.goat_error(self.elements.len()))
                 .or_else(|| self.params.plot_error()),
             InputMode::Text if self.text.trim().is_empty() => Some("Enter an ORCA input."),
             InputMode::Text if self.files.iter().any(|file| file.source.is_none()) => {
@@ -272,6 +275,10 @@ impl OrcaForm {
             if self.params.qmmm_ff == "system.ORCAFF.prms" {
                 self.params.prepared_qmmm_ff = saved.file(&self.params.qmmm_ff).map(Into::into);
             }
+            let ensemble = saved.directory.join(GOAT_ENSEMBLE_INPUT);
+            if ensemble.is_file() && self.params.task == OrcaTask::ConformerSearch {
+                self.params.goat.read_ensemble = Some(ensemble);
+            }
         }
 
         self.files.clear();
@@ -320,6 +327,11 @@ impl OrcaForm {
                     text: contents,
                 },
             );
+        }
+        if self.params.task == OrcaTask::ConformerSearch
+            && let Some(path) = self.params.goat.read_ensemble.clone()
+        {
+            self.set_file(GOAT_ENSEMBLE_INPUT.to_owned(), FileSource::Path(path));
         }
 
         self.text = text;
@@ -606,6 +618,7 @@ const PREVIEW_MAX_ATOMS: usize = 300;
 pub(in crate::ui::popup) struct FormEvent {
     pub pick_file: bool,
     pub pick_hessian: bool,
+    pub pick_goat_ensemble: bool,
     pub pick_qmmm_ff: bool,
     pub build_qmmm_ff: bool,
     pub edit_input: bool,
@@ -685,43 +698,14 @@ pub(in crate::ui::popup) fn form_ui(
                 });
         }
         InputMode::Text => {
-            ui.horizontal(|ui| {
-                ui.label("ORCA input");
-                if ui
-                    .button("Write from parameters")
-                    .on_hover_text(
-                        "Replace this text with an input made from the Set parameters here \
-                        settings.",
-                    )
-                    .clicked()
-                {
-                    event.make_text = true;
-                }
-                super::text_input_btns(&mut form.text, ui);
-                ui.hyperlink_to(
-                    "Input reference",
-                    "https://www.faccts.de/docs/orca/7.0/manual/contents/essentials/input.html",
-                );
-            });
-            event.text_geometry = super::text_geometry_btns(sources, ui);
-            ui.label(
-                RichText::new("Runs as written. Edits here don't carry back to the parameters.")
-                    .small(),
-            );
-
-            form.sync_files();
-
-            // Up to the window's height, less the lines above, the drag bar, and the files.
-            let files_height = 26. + 24. * form.files.len() as f32;
-            let max_height = (height - 76. - files_height).max(100.);
-            let editor = TextEdit::multiline(&mut form.text)
-                .code_editor()
-                .desired_rows(20)
-                .desired_width(f32::INFINITY);
-            let id = ui.make_persistent_id("orca_text");
-            resizable_text_edit(ui, id, editor, max_height, max_height);
-
-            input_files_ui(&mut form.files, sources, &mut event, ui);
+            ScrollArea::vertical()
+                .id_salt("orca_text_form")
+                .max_height(height.max(0.))
+                .min_scrolled_height(0.)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    text_input_ui(form, sources, &mut event, ui);
+                });
         }
         InputMode::Upload => {
             ui.horizontal(|ui| {
@@ -760,6 +744,58 @@ pub(in crate::ui::popup) fn form_ui(
     event
 }
 
+fn text_input_ui(
+    form: &mut OrcaForm,
+    sources: &GeometrySources,
+    event: &mut FormEvent,
+    ui: &mut Ui,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+        ui.label("ORCA input");
+        if ui
+            .button("Write from parameters")
+            .on_hover_text(
+                "Replace this text with an input made from the Set parameters here settings.",
+            )
+            .clicked()
+        {
+            event.make_text = true;
+        }
+        super::text_input_btns(&mut form.text, ui);
+        ui.hyperlink_to(
+            "Input reference",
+            "https://www.faccts.de/docs/orca/7.0/manual/contents/essentials/input.html",
+        );
+    });
+    event.text_geometry = super::text_geometry_btns(sources, ui);
+    ui.label(
+        RichText::new("Runs as written. Edits here don't carry back to the parameters.").small(),
+    );
+
+    form.sync_files();
+
+    // Reserve room for wrapped file rows, the heading, and the resize bar.
+    let height = ui.available_height();
+    let row_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+    let lines_per_file = if ui.available_width() < TWO_COLUMN_MIN_WIDTH {
+        3.
+    } else {
+        2.
+    };
+    let files_height =
+        (row_height * (lines_per_file * form.files.len() as f32 + 2.)).min(height * 0.6);
+    let max_height = (height - files_height).max(64.);
+    let editor = TextEdit::multiline(&mut form.text)
+        .code_editor()
+        .desired_rows(20)
+        .desired_width(f32::INFINITY);
+    let id = ui.make_persistent_id("orca_text");
+    resizable_text_edit(ui, id, editor, max_height, max_height);
+
+    input_files_ui(&mut form.files, sources, event, ui);
+}
+
 /// The files an entered input refers to by name, each from molecules or from disk.
 fn input_files_ui(
     files: &mut Vec<InputFile>,
@@ -784,8 +820,8 @@ fn input_files_ui(
     ui.label("Files the input refers to").on_hover_text(help);
 
     let mut remove = None;
-    Grid::new("orca_input_files").show(ui, |ui| {
-        for (i, file) in files.iter().enumerate() {
+    for (i, file) in files.iter().enumerate() {
+        ui.horizontal_wrapped(|ui| {
             ui.monospace(&file.name);
 
             match &file.source {
@@ -801,33 +837,31 @@ fn input_files_ui(
                 }
             }
 
-            ui.horizontal_wrapped(|ui| {
-                let slot = GeometrySlot::File(file.name.clone());
-                let xyz = Path::new(&file.name)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("xyz"));
+            ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+            let slot = GeometrySlot::File(file.name.clone());
+            let xyz = Path::new(&file.name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xyz"));
+            let force_field = file.name.ends_with(".ORCAFF.prms");
 
-                let force_field = file.name.ends_with(".ORCAFF.prms");
-                if (xyz || force_field)
-                    && let Some(from) = geometry_buttons(sources, ui)
-                {
-                    event.use_atoms = Some((slot.clone(), from));
-                }
-                if ui.button("Choose file…").clicked() {
-                    event.pick_from_disk = Some(slot);
-                }
-                if !file.referenced
-                    && ui
-                        .small_button("✕")
-                        .on_hover_text("The input no longer refers to this file. Remove it.")
-                        .clicked()
-                {
-                    remove = Some(i);
-                }
-            });
-            ui.end_row();
-        }
-    });
+            if (xyz || force_field)
+                && let Some(from) = geometry_buttons(sources, ui)
+            {
+                event.use_atoms = Some((slot.clone(), from));
+            }
+            if ui.button("Choose file…").clicked() {
+                event.pick_from_disk = Some(slot);
+            }
+            if !file.referenced
+                && ui
+                    .small_button("✕")
+                    .on_hover_text("The input no longer refers to this file. Remove it.")
+                    .clicked()
+            {
+                remove = Some(i);
+            }
+        });
+    }
 
     if let Some(i) = remove {
         files.remove(i);
@@ -881,7 +915,7 @@ pub(super) fn molecule_heading(
 
 /// A dropdown over a keyword enum, or over `in` some of its values.
 macro_rules! keyword_combo {
-    ($ui:expr, $label:expr, $id:expr, $value:expr, in $options:expr, $help:expr) => {{
+    ($ui:expr, $label:expr, $id:expr, $value:expr, in $options:expr, $help:expr $(, $docs:expr)?) => {{
         $ui.horizontal(|ui| {
             ui.label($label).on_hover_text($help);
             ComboBox::from_id_salt($id)
@@ -896,20 +930,25 @@ macro_rules! keyword_combo {
                 })
                 .response
                 .on_hover_text($help);
+            $(
+                if let Some(url) = $docs {
+                    ui.hyperlink_to("Task docs", url);
+                }
+            )?
         });
     }};
-    ($ui:expr, $label:expr, $id:expr, $value:expr, $ty:ty, $help:expr) => {
-        keyword_combo!($ui, $label, $id, $value, in <$ty>::ALL, $help)
+    ($ui:expr, $label:expr, $id:expr, $value:expr, $ty:ty, $help:expr $(, $docs:expr)?) => {
+        keyword_combo!($ui, $label, $id, $value, in <$ty>::ALL, $help $(, $docs)?)
     };
 }
 pub(super) use keyword_combo;
 
 use crate::quantum_chem::orca::{
-    AuxBasis, BASIS_CATEGORIES, ChargeScheme, DftGrid, Dispersion, FreqKind, IrcDirection, JobFile,
-    JobFileSource, MAX_SCAN_COORDS, METHODS, MdThermostat, MolTarget, NEB_PRODUCT, NebKind,
-    OPT_THRESHOLDS, OrcaParams, OrcaTask, QmmmMm, Reference, RiApprox, SOLVENTS, ScanCoord,
-    ScanKind, ScfAid, ScfConv, Solvation, electron_count, geometry_atoms, geometry_elements,
-    geometry_positions, referenced_files, reorder_rows, round_to, xyz_file,
+    AuxBasis, BASIS_CATEGORIES, ChargeScheme, DftGrid, Dispersion, FreqKind, GOAT_ENSEMBLE_INPUT,
+    IrcDirection, JobFile, JobFileSource, MAX_SCAN_COORDS, METHODS, MdThermostat, MolTarget,
+    NEB_PRODUCT, NebKind, OPT_THRESHOLDS, OrcaParams, OrcaTask, QmmmMm, Reference, RiApprox,
+    SOLVENTS, ScanCoord, ScanKind, ScfAid, ScfConv, Solvation, electron_count, geometry_atoms,
+    geometry_elements, geometry_positions, referenced_files, reorder_rows, round_to, xyz_file,
 };
 
 const DOCS: &str = "https://www.faccts.de/docs/orca/7.0/manual/";
@@ -1085,7 +1124,8 @@ fn system_sections_ui(
                 "orca_task",
                 &mut params.task,
                 OrcaTask,
-                params.task.help()
+                params.task.help(),
+                Some(params.task.docs_url())
             );
             task_options_ui(params, origins, atoms, product, sources, event, ui);
 
@@ -1445,43 +1485,45 @@ fn setup_sections_ui(params: &mut OrcaParams, ui: &mut Ui) {
         });
     });
 
-    heading(
-        "orca",
-        "Plots",
-        &format!("{DOCS}/utilitiesvisualization/plots.html"),
-        ui,
-        |ui| {
-            let plots = &mut params.plots;
-            ui.checkbox(
-                &mut plots.wavefunction,
-                "Save orbital coefficients (Molden)",
-            );
-            ui.horizontal_wrapped(|ui| {
+    if params.task != OrcaTask::ConformerSearch {
+        heading(
+            "orca",
+            "Plots",
+            &format!("{DOCS}/utilitiesvisualization/plots.html"),
+            ui,
+            |ui| {
+                let plots = &mut params.plots;
+                ui.checkbox(
+                    &mut plots.wavefunction,
+                    "Save orbital coefficients (Molden)",
+                );
+                ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut plots.density, "Electron density");
                 ui.checkbox(&mut plots.esp, "Electrostatic potential")
                     .on_hover_text("Requires ORCA 6.1 or later. Also exports the matching electron density cube.");
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Alpha orbitals");
-                ui.add(
-                    TextEdit::singleline(&mut plots.alpha)
-                        .hint_text("0, 1")
-                        .desired_width(105.),
-                );
-                ui.label("Beta orbitals");
-                ui.add(
-                    TextEdit::singleline(&mut plots.beta)
-                        .hint_text("Unrestricted only")
-                        .desired_width(105.),
-                );
-            });
-            ui.small("Orbital indices start at 0 and match the ORCA output table.");
-            ui.horizontal(|ui| {
-                ui.label("Grid points per axis");
-                ui.add(DragValue::new(&mut plots.grid_points).range(8..=160));
-            });
-        },
-    );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Alpha orbitals");
+                    ui.add(
+                        TextEdit::singleline(&mut plots.alpha)
+                            .hint_text("0, 1")
+                            .desired_width(105.),
+                    );
+                    ui.label("Beta orbitals");
+                    ui.add(
+                        TextEdit::singleline(&mut plots.beta)
+                            .hint_text("Unrestricted only")
+                            .desired_width(105.),
+                    );
+                });
+                ui.small("Orbital indices start at 0 and match the ORCA output table.");
+                ui.horizontal(|ui| {
+                    ui.label("Grid points per axis");
+                    ui.add(DragValue::new(&mut plots.grid_points).range(8..=160));
+                });
+            },
+        );
+    }
 
     heading(
         "orca",
@@ -1514,13 +1556,31 @@ fn setup_sections_ui(params: &mut OrcaParams, ui: &mut Ui) {
 
 /// The geometry convergence and step limit. `help`: the convergence dropdown's.
 fn opt_convergence_ui(params: &mut OrcaParams, help: &str, ui: &mut Ui) {
+    let goat = params.task == OrcaTask::ConformerSearch;
+    let goat_default = goat && params.opt_thresh == GeomOptThresh::Opt && !params.goat.normal_opt;
+    let selected = if goat_default {
+        "ORCA default".to_owned()
+    } else {
+        params.opt_thresh.to_string()
+    };
+
     ui.horizontal(|ui| {
         ui.label("Convergence");
         ComboBox::from_id_salt("orca_opt_thresh")
-            .selected_text(params.opt_thresh.to_string())
+            .selected_text(selected)
             .show_ui(ui, |ui| {
+                if goat && ui.selectable_label(goat_default, "ORCA default").clicked() {
+                    params.opt_thresh = GeomOptThresh::Opt;
+                    params.goat.normal_opt = false;
+                }
                 for thresh in OPT_THRESHOLDS {
-                    ui.selectable_value(&mut params.opt_thresh, thresh, thresh.to_string());
+                    let selected = !goat_default && thresh == params.opt_thresh;
+                    if ui.selectable_label(selected, thresh.to_string()).clicked() {
+                        params.opt_thresh = thresh;
+                        if goat {
+                            params.goat.normal_opt = thresh == GeomOptThresh::Opt;
+                        }
+                    }
                 }
             })
             .response
@@ -1711,11 +1771,12 @@ fn task_options_ui(
 
     ui.indent("orca_task_options", |ui| {
         if params.task.optimizes() {
-            opt_convergence_ui(
-                params,
-                "Optimization convergence criteria. Tight for frequencies.",
-                ui,
-            );
+            let help = if params.task == OrcaTask::ConformerSearch {
+                "Convergence for each geometry optimization in the GOAT search."
+            } else {
+                "Optimization convergence criteria. Tight for frequencies."
+            };
+            opt_convergence_ui(params, help, ui);
         }
         if freq {
             freq_ui(params, ui);
@@ -1777,6 +1838,7 @@ fn task_options_ui(
             OrcaTask::Scan => scan_ui(params, atoms, ui),
             OrcaTask::Irc => irc_ui(params, atoms, &mut event.pick_hessian, ui),
             OrcaTask::Neb => neb_ui(params, product, sources, event, ui),
+            OrcaTask::ConformerSearch => goat::parameters_ui(&mut params.goat, &mut event.pick_goat_ensemble, ui),
             OrcaTask::Charges => {
                 keyword_combo!(
                     ui,
@@ -2191,8 +2253,17 @@ pub(in crate::ui::popup) fn output_name(path: &Path) -> Option<&'static str> {
         "input.inp" => "ORCA input",
         "input.xyz" => "Final geometry (XYZ)",
         "input_trj.xyz" => "Optimization trajectory (XYZ)",
-        "input.globalminimum.xyz" => "Global minimum conformer (XYZ)",
-        "input.finalensemble.xyz" => "Conformer ensemble (XYZ)",
+        "goat-lowest-energy.xyz" => "Lowest-energy conformer (XYZ)",
+        name if name.ends_with(".globalminimum.xyz") => "Global minimum conformer (XYZ)",
+        name if name.ends_with(".finalensemble.new.xyz") => "Refiltered conformer ensemble (XYZ)",
+        name if name.ends_with(".finalensemble.xyz") && !name.contains(".goat.") => {
+            "Conformer ensemble (XYZ)"
+        }
+        name if name.ends_with(".confrot.new.xyz") || name.ends_with(".confrot.xyz") => {
+            "Conformers and rotamers (XYZ)"
+        }
+        name if name.ends_with(".products.unique.xyz") => "Unique reaction products (XYZ)",
+        name if name.ends_with(".products.xyz") => "Reaction products and conformers (XYZ)",
         "input.md.xyz" => "MD trajectory (XYZ)",
         "input_IRC_Full_trj.xyz" => "Full IRC trajectory (XYZ)",
         "input_IRC_F_trj.xyz" => "Forward IRC trajectory (XYZ)",
@@ -2219,6 +2290,20 @@ pub(in crate::ui::popup) fn output_name(path: &Path) -> Option<&'static str> {
         "esp-plot.log" => "Electrostatic potential plot log",
         _ => return None,
     })
+}
+
+pub(in crate::ui::popup) fn is_goat_ensemble(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xyz"))
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.contains(".finalensemble.")
+                    || name.contains(".products.")
+                    || name.ends_with(".confrot.xyz")
+                    || name == GOAT_ENSEMBLE_INPUT
+            })
 }
 
 /// The file selected first: the final geometry, else the output.
@@ -2250,8 +2335,7 @@ pub(in crate::ui::popup) fn summary_ui(
     title: &str,
     lists: &mut PageLists,
     ui: &mut Ui,
-) -> Option<QcApply> {
-    let mut apply = None;
+) -> Option<QcRequest> {
     let target = MolTarget::from_json(&details["molecule"]);
 
     ui.strong(title);
@@ -2287,6 +2371,8 @@ pub(in crate::ui::popup) fn summary_ui(
         }
     });
 
+    let mut request = super::optimization_ui(details, ui);
+    let show_energy = !super::has_optimized_geometry(details);
     Grid::new("orca_summary").show(ui, |ui| {
         let mut row = |label: &str, value: String| {
             ui.label(label);
@@ -2294,7 +2380,7 @@ pub(in crate::ui::popup) fn summary_ui(
             ui.end_row();
         };
 
-        if let Some(energy) = details["energy_hartree"].as_f64() {
+        if show_energy && let Some(energy) = details["energy_hartree"].as_f64() {
             row("Final energy", format!("{energy:.10} E_h"));
         }
         if let Some(h) = details["enthalpy_hartree"].as_f64() {
@@ -2330,22 +2416,8 @@ pub(in crate::ui::popup) fn summary_ui(
         }
     });
 
-    // Results from before `moves_atoms` was recorded keep the button.
-    let moves_atoms = details["moves_atoms"].as_bool() != Some(false);
-
-    if let (Some(path), Some(target)) = (details["final_geometry"].as_str(), &target)
-        && moves_atoms
-        && ui
-            .button(
-                RichText::new(format!("Apply geometry to {}", target.ident)).color(COLOR_ACTION),
-            )
-            .on_hover_text("Move the molecule's atoms to this run's final positions.")
-            .clicked()
-    {
-        apply = Some(QcApply::Geometry {
-            target: target.clone(),
-            path: PathBuf::from(path),
-        });
+    if let Some(path) = goat::summary_ui(details, lists, ui) {
+        request = Some(QcRequest::OpenGoatProducts(path));
     }
 
     if let Some(charges) = details["charges"].as_object() {
@@ -2385,11 +2457,11 @@ pub(in crate::ui::popup) fn summary_ui(
                                 ))
                                 .clicked()
                             {
-                                apply = Some(QcApply::Charges {
+                                request = Some(QcRequest::Apply(QcApply::Charges {
                                     target: target.clone(),
                                     scheme: (*scheme).clone(),
                                     values: values.clone(),
-                                });
+                                }));
                             }
                         }
                     });
@@ -2508,7 +2580,7 @@ pub(in crate::ui::popup) fn summary_ui(
 
     ui.separator();
 
-    apply
+    request
 }
 
 /// A NEB path's images, from ORCA's path summary.

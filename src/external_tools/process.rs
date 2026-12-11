@@ -135,6 +135,10 @@ impl RunControl {
         self.cancel_requested.load(Ordering::Acquire)
     }
 
+    pub(crate) fn cancel_flag(&self) -> &AtomicBool {
+        &self.cancel_requested
+    }
+
     pub fn set_note(&self, note: impl Into<String>) {
         if let Ok(mut current) = self.note.lock() {
             *current = Some(note.into());

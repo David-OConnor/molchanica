@@ -20,7 +20,7 @@ use cudarc::{
 #[cfg(feature = "cuda")]
 use dynamics::ComputationDevice;
 use egui::Color32;
-use graphics::{ControlScheme, EngineUpdates, EntityUpdate, Scene};
+use graphics::{EngineUpdates, EntityUpdate, Scene};
 use lin_alg::{
     f32::Vec3 as Vec3F32,
     f64::{Quaternion, Vec3},
@@ -508,6 +508,7 @@ pub fn load_snap(state: &mut State, scene: &mut Scene, engine_updates: &mut Engi
                 scene.camera.position = snap.position;
                 scene.camera.orientation = snap.orientation;
                 scene.camera.far = snap.far;
+                crate::cam::level_horizon(scene);
 
                 scene.camera.update_proj_mat(); // In case `far` etc changed.
                 engine_updates.camera = true;
@@ -822,7 +823,7 @@ pub fn reset_orbit_center(state: &mut State, scene: &mut Scene) {
         state.volatile.orbit_center = Some((MolType::Lipid, state.lipids.len() - 1));
     }
 
-    if let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme {
+    if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut() {
         *center = orbit_center(state);
     }
 }

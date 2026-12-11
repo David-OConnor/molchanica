@@ -1,6 +1,8 @@
 //! Progress notes for a running calculation, read from its output as the program writes it, e.g.
 //! "Optimization cycle 3 (max 78) · SCF iteration 7".
 
+mod goat;
+
 use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
@@ -21,6 +23,11 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Turns a program's output, a line at a time, into a progress summary.
 pub trait ProgressParser: Send {
     fn line(&mut self, line: &str);
+
+    /// Returns whether auxiliary files or time may have changed the summary.
+    fn poll(&mut self) -> bool {
+        false
+    }
 
     fn summary(&self) -> Option<String>;
 }
@@ -56,8 +63,10 @@ impl ProgressWatcher {
                             .map(Tail::new);
                     }
 
-                    if let Some(tail) = &mut tail
-                        && tail.read(|line| parser.line(line))
+                    let read = tail
+                        .as_mut()
+                        .is_some_and(|tail| tail.read(|line| parser.line(line)));
+                    if (parser.poll() || read)
                         && let Some(summary) = parser.summary()
                         && posted.as_ref() != Some(&summary)
                     {
@@ -245,6 +254,7 @@ fn displacement(text: &str) -> Option<(u32, u32)> {
 #[derive(Default)]
 pub struct Orca {
     stages: Stages,
+    goat: Option<goat::Progress>,
     scf_table: bool,
     neb_table: bool,
     irc_table: bool,
@@ -259,6 +269,13 @@ pub struct Orca {
 }
 
 impl Orca {
+    pub fn new(goat: Option<(&Path, &'static str)>) -> Self {
+        Self {
+            goat: goat.map(|(directory, label)| goat::Progress::new(directory, label)),
+            ..Self::default()
+        }
+    }
+
     /// A row of a table being printed.
     fn table_row(&mut self, tokens: &[&str]) -> bool {
         let numeric = |from: usize| tokens[from..].iter().all(|token| is_number(token));
@@ -309,6 +326,9 @@ impl ProgressParser for Orca {
         }
 
         let tokens: Vec<&str> = text.split_whitespace().collect();
+        if let Some(goat) = &mut self.goat {
+            goat.line(text, &tokens);
+        }
         if self.table_row(&tokens) {
             return;
         }
@@ -396,8 +416,21 @@ impl ProgressParser for Orca {
         }
     }
 
+    fn poll(&mut self) -> bool {
+        if let Some(goat) = &mut self.goat {
+            goat.poll();
+        }
+
+        self.goat.is_some()
+    }
+
     fn summary(&self) -> Option<String> {
-        self.stages.summary()
+        let stages = self.stages.summary();
+
+        match &self.goat {
+            Some(goat) => Some(goat.summary(stages.as_deref())),
+            None => stages,
+        }
     }
 }
 

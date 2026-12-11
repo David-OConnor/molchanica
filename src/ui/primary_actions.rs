@@ -167,7 +167,7 @@ fn commands(state: &State) -> Vec<action_search::Command<Run>> {
         ),
         (
             |state, scene, updates, _| {
-                cam::move_cam_to_sel(state, &mut scene.camera, updates);
+                cam::move_cam_to_sel(state, scene, updates);
             },
             "Camera to selection or active molecule",
             "Enter",

@@ -234,9 +234,16 @@ pub fn launch_md(state: &mut State) {
         let executable = state
             .selected_force_field()
             .surff()
-            .map(|set| set.executable())
+            .map(|set| set.executable.clone())
             .ok_or_else(|| io::Error::other("SURFF parameters are not loaded"))?
-            .map_err(|e| io::Error::other(e.descrip))?;
+            .map_or_else(
+                || {
+                    crate::external_tools::paths::find_executable_if_ready(
+                        crate::external_tools::Tool::Orca,
+                    )
+                },
+                Ok,
+            )?;
         check_mpi(&executable, &p.input.make_inp())?;
 
         let directory = std::path::absolute(bio_files::md_out::create_run_dir("orca")?)?;

@@ -4,7 +4,7 @@ use bio_files::ResidueType;
 use egui::{
     Button, Color32, ComboBox, Grid, PopupCloseBehavior, RichText, ScrollArea, TextEdit, Ui, vec2,
 };
-use graphics::{ControlScheme, EngineUpdates, Scene};
+use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::{
     MolType, Residue,
@@ -517,16 +517,16 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
         state.volatile.active_peptide = Some(peptide_i);
         state.ui.selection = Selection::Residue(res_i);
 
-        if let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme {
+        if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut() {
             state.volatile.orbit_center = state.volatile.active_mol;
             *center = orbit_center(state);
         }
-        move_cam_to_sel(state, &mut scene.camera, updates);
+        move_cam_to_sel(state, scene, updates);
         redraw.set_all();
     }
 
     if let Some(target) = cam_target {
-        cam_look_at(&mut scene.camera, target);
+        cam_look_at(scene, target);
         updates.camera = true;
         state.ui.cam_snapshot = None;
     }
