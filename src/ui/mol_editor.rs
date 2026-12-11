@@ -21,7 +21,7 @@ use crate::{
             HCountOp, add_atom, add_from_template, adjust_h_count, h_count, index_of_sn,
             refresh_hydrogens,
         },
-        exit_edit_mode, sync_md,
+        exit_edit_mode,
         templates::Template,
     },
     mol_manip,
@@ -50,10 +50,10 @@ use crate::{
 // todo: Use what you like from [Maestro's](https://www.youtube.com/watch?v=JpOOI5qyTXU&list=PL3dxdlKx_PccSO0YWKJqUx6lfQRyvyyG0&index=6)
 
 // These are in ps.
-const DT_MIN: f32 = 0.00001;
+const DT_MIN: f32 = 0.00001;d
 const DT_MAX: f32 = 0.0001;
 
-// Atom serial number labels, drawn over each atom when "Atom #" is enabled. Cyan: distinct from the
+// Atom serial number labels, drawn over each atom when "SN" is enabled. Cyan: distinct from the
 // (pink) pharmacophore feature numbering, and from the element, pocket, and H bond colors.
 pub const ATOM_SN_LABEL_COLOR: (u8, u8, u8, u8) = (40, 220, 255, 255);
 
@@ -300,7 +300,7 @@ pub(in crate::ui) fn editor(
 
             misc::toggle_btn(
                 &mut state.mol_editor.show_atom_sns,
-                "Atom #",
+                "SN",
                 "Show or hide atom serial number text overlays.",
                 ui,
                 &mut redraw_,
@@ -366,25 +366,8 @@ pub(in crate::ui) fn editor(
             redraw = true;
         }
 
-        if ui.button("Cleanup geom")
-            .on_hover_text("A fast, analytic approach to fixing unphysical geometry.")
-            .clicked() || actions::take(ui, "cleanup") {
-            set_manip(
-                state,
-                scene,
-                &mut Default::default(),
-                &mut false,
-                ManipMode::None,
-                updates,
-            );
-
-            state.mol_editor.mol.common.cleanup_geometry();
-            sync_md(state);
-            redraw = true;
-        }
-
         if ui
-            .button("Geom opt (Amber)")
+            .button("Geom opt (fast)")
             .on_hover_text("Minimize the molecule’s energy by steepest descent using the Dynamics MD engine and Amber GAFF2 parameters.")
             .clicked()
             || actions::take(ui, "relax")
