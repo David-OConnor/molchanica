@@ -51,8 +51,7 @@ fn quick_qc_btns(ui: &mut Ui) -> Option<QuickRun> {
         ui,
         "Quick geom opt",
         COLOR_ACTION,
-        "Optimize this molecule's geometry with g-xTB (tight-binding, semi-empirical), using axtb. Normal convergence.\n\n\
-        Assumes neutral charge."
+        "Optimize this molecule with g-xTB using axtb, with neutral charge and normal convergence. Shows the energy change when finished."
     )
     .clicked();
 

@@ -27,7 +27,7 @@ egui_plot = "0.38.0"  # For Rama plots
 lin_alg = { version = "1.4.3", features = ["encode"] }
 na_seq = "0.3.16"
 bio_apis = { version = "0.3.1", features = ["encode"] }
-bio_files = { version = "0.5.5", features = ["encode"] }
+bio_files = { version = "0.5.5", features = ["encode", "axtb"] }
 bio_tools = "0.1.6"
 mcubes = "0.1.7"
 dynamics = { version = "0.2.7", features = ["encode"] }
@@ -52,9 +52,6 @@ ureq = "3.6"
 hartree = "0.2.3"
 # Native Hartree–Fock and MP2, for the quantum chemistry window. Pre-release, so pinned.
 rustiq-chem-core = "=0.1.0-beta.2"
-# axtb: GFN2-xTB, for the quantum chemistry window. Alternative to calling the `xTB` executable.
-axtb = "0.2"
-axtb-gxtb = "0.2.0"
 ## Experimental / no crate yet. GPU-enabled alternative to axtb (And xTB)
 # Not ready yet; wait for a release
 #tb = { git = "https://github.com/atomag/tb.rs/" }

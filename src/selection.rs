@@ -8,7 +8,7 @@ use std::{collections::HashSet, fmt, fmt::Display, str::FromStr};
 
 use bincode::{Decode, Encode};
 use bio_files::ResidueType;
-use graphics::{ControlScheme, EngineUpdates, Scene};
+use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::{
     Atom, AtomRole, Bond, Chain, MolType, Residue, common::MoleculeCommon, peptide::MoleculePeptide,
 };
@@ -1106,7 +1106,7 @@ pub(crate) fn handle_selection_attempt(
         state.ui.selection = selection;
     }
 
-    if let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme {
+    if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut() {
         state.volatile.orbit_center = state.volatile.active_mol;
         *center = orbit_center(state);
     }
@@ -1616,7 +1616,7 @@ pub fn cycle_selected(state: &mut State, scene: &mut Scene, reverse: bool) {
     // Don't change the orbit center for the mol editor. Also note that its naive behavior CAO Dec 2025
     // may attempt to center around a molecule open in the primary mode, not even a valid editor-mode atom.
     if state.volatile.operating_mode == OperatingMode::Primary
-        && let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme
+        && let Some(center) = scene.input_settings.control_scheme.orbit_center_mut()
     {
         *center = orbit_center(state);
     }

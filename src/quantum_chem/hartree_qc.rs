@@ -963,6 +963,9 @@ fn compute(job: &HartreeJob, directory: &Path, progress: &mut Progress) -> io::R
         )?;
 
         let positions = if let Some(opt) = &result.optimized_geometry {
+            if let Some(first) = opt.history.first() {
+                details["initial_energy_hartree"] = json!(first.energy);
+            }
             write_steps(progress, &opt.history);
             details["optimization_steps"] = json!(opt.iterations);
             if !opt.converged {

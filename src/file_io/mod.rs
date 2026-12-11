@@ -25,7 +25,7 @@ use bio_files::{
 use chrono::Utc;
 use dynamics::params::amber::ProtFfChargeMapSet;
 use egui_file_dialog::{FileDialog, FileDialogConfig, Filter};
-use graphics::{ControlScheme, EngineUpdates, Scene};
+use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::{
     molecules::{
@@ -1537,7 +1537,7 @@ impl State {
         }
         self.volatile.orbit_center = Some((mol_type, mol_i));
 
-        if let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme {
+        if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut() {
             *center = centroid.into();
         }
 

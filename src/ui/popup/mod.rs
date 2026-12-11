@@ -103,7 +103,7 @@ pub(in crate::ui) fn load_popups(
     updates: &mut EngineUpdates,
 ) {
     state.volatile.md_local.quantum_workflow.show_results(ui);
-    external_tools::process_finished_jobs(state);
+    external_tools::process_finished_jobs(state, ui.ctx());
     move_to::show(state, scene, ui, redraw, updates);
 
     if state.ui.popup.parquet_db

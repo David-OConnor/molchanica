@@ -16,7 +16,7 @@ use dynamics::{
     ComputationDevice, HydrogenConstraint, MdConfig, MdOverrides, MdState, MolDynamics, SimBoxInit,
     Solvent, params::FfParamSet,
 };
-use graphics::{ControlScheme, EngineUpdates, Scene};
+use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::{Quaternion, Vec3};
 use mol_defs::molecules::{
     Bond, MolIdent, MolType, MoleculeGeneric, common::MoleculeCommon, small::MoleculeSmall,
@@ -536,7 +536,7 @@ pub fn join_ligands(
         )),
         other => other,
     };
-    if let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme {
+    if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut() {
         *center = orbit_center(state);
     }
     // The joined structure has its own SMILES and may resolve to a known compound.

@@ -2,7 +2,7 @@ use std::{any::Any, sync::Arc};
 
 use bio_files::md_params::ForceFieldParams;
 use egui::{Color32, ComboBox, Id, Response, RichText, Sense, Slider, Stroke, TextEdit, Ui, vec2};
-use graphics::{ControlScheme, EngineUpdates, Scene};
+use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::{
     MolGenericRef, MolType,
     common::{MolVisibility, MoleculeCommon},
@@ -622,7 +622,7 @@ fn convert_molecule(
     redraw.set(old_type);
     redraw.set(new_id.0);
 
-    if let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme {
+    if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut() {
         *center = orbit_center(state);
     }
 }
@@ -1121,7 +1121,7 @@ pub fn mol_picker(
     }
 
     if actions.recenter_orbit
-        && let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme
+        && let Some(center) = scene.input_settings.control_scheme.orbit_center_mut()
     {
         *center = orbit_center(state);
     }

@@ -9,7 +9,7 @@ use egui::{
     Color32, ComboBox, CornerRadius, Event, FocusDirection, Frame, Key, Margin, Panel, RichText,
     Sense, Slider, Stroke, TextEdit, Ui,
 };
-use graphics::{ControlScheme, EngineUpdates, Scene};
+use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::{MolGenericRef, MolType};
 use panels::{
     md::md_setup,
@@ -469,7 +469,7 @@ fn search_in_mol(state: &mut State, scene: &mut Scene, redraw: &mut RedrawFlags,
             redraw.set_from_sel(&state.ui.selection);
 
             if state.volatile.operating_mode == OperatingMode::Primary
-                && let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme
+                && let Some(center) = scene.input_settings.control_scheme.orbit_center_mut()
             {
                 *center = orbit_center(state);
             }

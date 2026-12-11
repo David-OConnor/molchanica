@@ -31,36 +31,39 @@ pub(crate) fn cam_controls(
 
     ui.add_space(COL_SPACING);
 
-    let free_active = scene.input_settings.control_scheme == ControlScheme::FreeCamera;
-    let arc_active = !free_active;
-
-    let scheme_current = if free_active {
-        ControlSchemeType::Free
-    } else {
-        ControlSchemeType::Arc
+    let scheme_current = match scene.input_settings.control_scheme {
+        ControlScheme::FreeCamera => ControlSchemeType::Free,
+        ControlScheme::ArcLocked { .. } => ControlSchemeType::ArcLocked,
+        _ => ControlSchemeType::Arc,
     };
 
     let scheme_opts = [
         (
             ControlSchemeType::Free,
             "Free",
-            "Set the camera is a first-person mode, where your controls move its position. Similar to video games.",
+            "Set the camera is a first-person mode, where the WSAD + ctrl/space moves its position, and the \
+            mouse and Q/R keys rotate. Similar to 6DOF video games.",
         ),
         (
             ControlSchemeType::Arc,
             "Arc",
             "Set the camera to orbit around a point: Either the center of the molecule, or the selection.",
         ),
+        (
+            ControlSchemeType::ArcLocked,
+            "Arc locked",
+            "A constrained variant on the Arc camera which keeps the Y vector vertical relative to the screen and the \"horizon\" level.",
+        ),
     ];
 
     if let Some(scheme) = misc::selector(ui, scheme_current, &scheme_opts) {
-        scene.input_settings.control_scheme = match scheme {
-            ControlSchemeType::Free => ControlScheme::FreeCamera,
-            ControlSchemeType::Arc => ControlScheme::Arc {
-                center: orbit_center(state),
-            },
-        };
+        scene.input_settings.control_scheme = scheme.to_scheme(orbit_center(state));
+        if scheme == ControlSchemeType::ArcLocked {
+            cam::level_horizon(scene);
+            changed = true;
+        }
         state.to_save.control_scheme = scheme;
+        state.to_save.save_flag = true;
     }
 
     if ui
@@ -75,7 +78,7 @@ pub(crate) fn cam_controls(
         floor::toggle(state, scene, engine_updates);
     }
 
-    if arc_active
+    if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut()
         && ui
             .button(
                 RichText::new("Orbit sel").color(misc::active_color(state.ui.orbit_selected_atom)),
@@ -87,8 +90,7 @@ pub(crate) fn cam_controls(
     {
         state.ui.orbit_selected_atom = !state.ui.orbit_selected_atom;
 
-        let center = orbit_center(state);
-        scene.input_settings.control_scheme = ControlScheme::Arc { center };
+        *center = orbit_center(state);
     }
 
     ui.add_space(COL_SPACING);
@@ -101,7 +103,7 @@ pub(crate) fn cam_controls(
         )
         .clicked()
     {
-        move_cam_to_sel(state, &mut scene.camera, engine_updates);
+        move_cam_to_sel(state, scene, engine_updates);
     }
 
     ui.add_space(COL_SPACING);

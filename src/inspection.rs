@@ -1137,6 +1137,14 @@ fn pick_atom(state: &mut State, scene: &Scene, cursor: (f32, f32)) {
     toggle_pick(state, reference);
 }
 
+// The first two variants match the legacy Option<Vec3> encoding under bincode's standard config.
+#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
+enum OrbitState {
+    Free,
+    Arc(lin_alg::f32::Vec3),
+    ArcLocked(lin_alg::f32::Vec3),
+}
+
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct SceneState {
     pub graphics: GraphicsState,
@@ -1155,7 +1163,7 @@ pub struct SceneState {
     pub fov: f32,
     pub depth: Option<(u16, u16)>,
     pub depth_auto: bool,
-    pub orbit: Option<lin_alg::f32::Vec3>,
+    orbit: OrbitState,
     pub visibility: Visibility,
     pub label_sizes: LabelSizes,
     pub view: MoleculeView,
@@ -1247,8 +1255,9 @@ impl SceneState {
             },
             depth_auto: state.to_save.depth_mode == DepthMode::Auto,
             orbit: match scene.input_settings.control_scheme {
-                ControlScheme::Arc { center } => Some(center),
-                _ => None,
+                ControlScheme::Arc { center } => OrbitState::Arc(center),
+                ControlScheme::ArcLocked { center } => OrbitState::ArcLocked(center),
+                _ => OrbitState::Free,
             },
             visibility: state.ui.visibility.clone(),
             label_sizes: state.ui.label_sizes.clone(),
@@ -1337,10 +1346,12 @@ impl SceneState {
         } else {
             DepthMode::Disabled
         };
-        scene.input_settings.control_scheme = self
-            .orbit
-            .map(|center| ControlScheme::Arc { center })
-            .unwrap_or(ControlScheme::FreeCamera);
+        scene.input_settings.control_scheme = match self.orbit {
+            OrbitState::Free => ControlScheme::FreeCamera,
+            OrbitState::Arc(center) => ControlScheme::Arc { center },
+            OrbitState::ArcLocked(center) => ControlScheme::ArcLocked { center },
+        };
+        crate::cam::level_horizon(scene);
         let objects: Vec<_> = expression::objects(state)
             .iter()
             .map(|(t, i, m)| (*t, *i, expression::object_key(m)))

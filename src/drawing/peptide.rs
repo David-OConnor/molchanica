@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use bio_files::{BondType, ResidueType};
 use egui::FontFamily;
-use graphics::{ControlScheme, EngineUpdates, Entity, EntityUpdate, Scene, TextOverlay};
+use graphics::{EngineUpdates, Entity, EntityUpdate, Scene, TextOverlay};
 use lin_alg::f32::{Quaternion, Vec3};
 use mol_defs::{
     molecules::{Atom, AtomRole, Chain, MolType, peptide::MoleculePeptide},
@@ -505,7 +505,7 @@ pub fn draw_peptide(state: &mut State, scene: &mut Scene, updates: &mut EngineUp
         );
     }
 
-    if let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme {
+    if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut() {
         *center = orbit_center(state);
     }
 

@@ -283,10 +283,9 @@ pub(crate) fn pan_control(
     if response.drag_started_by(primary)
         && let Some(pointer) = ctx.input(|i| i.pointer.press_origin())
     {
-        let center = match *pan_controls(state, scene) {
-            ControlScheme::Arc { center } => center,
-            _ => crate::util::orbit_center(state),
-        };
+        let center = pan_controls(state, scene)
+            .orbit_center()
+            .unwrap_or_else(|| crate::util::orbit_center(state));
         let forward = scene.camera.orientation.rotate_vec(FWD_VEC);
         let depth = (center - scene.camera.position).dot(forward);
         state.ui.pan_drag = Some(PanDrag {
@@ -325,7 +324,7 @@ pub(crate) fn pan_control(
         let local = Vec3::new(-delta.x * scene.camera.screen_x_sign(), delta.y, 0.);
         let offset = scene.camera.orientation.rotate_vec(local) * units_per_point;
         scene.camera.position += offset;
-        if let ControlScheme::Arc { center } = pan_controls(state, scene) {
+        if let Some(center) = pan_controls(state, scene).orbit_center_mut() {
             *center += offset;
         }
         state.ui.cam_snapshot = None;

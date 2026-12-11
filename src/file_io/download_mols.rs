@@ -10,7 +10,7 @@ use bio_apis::{
     rcsb, uniprot,
 };
 use bio_files::{MmCif, Mol2, Sdf, md_params::ForceFieldParams};
-use graphics::{ControlScheme, EngineUpdates, Scene};
+use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::{
     MolGenericRefMut, MolIdent, MolType, MoleculeGeneric, peptide::MoleculePeptide,
     small::MoleculeSmall,
@@ -233,7 +233,7 @@ pub fn open_atom_coords(
 
             let (loaded_ident, centroid) = load_peptide(state, scene, mol, updates, true);
             state.update_history(&cache_path, OpenType::Peptide, Some(loaded_ident.clone()));
-            if let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme {
+            if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut() {
                 *center = centroid.into();
             }
         }

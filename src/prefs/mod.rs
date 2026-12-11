@@ -171,16 +171,15 @@ fn mol_orientation(mol: &MoleculeCommon) -> Option<Quaternion> {
 pub enum ControlSchemeType {
     Free,
     Arc,
+    ArcLocked,
 }
 
 impl ControlSchemeType {
-    /// I.e. without a default Arc center.
-    pub fn to_scheme_default(self) -> ControlScheme {
+    pub fn to_scheme(self, center: lin_alg::f32::Vec3) -> ControlScheme {
         match self {
             Self::Free => ControlScheme::FreeCamera,
-            Self::Arc => ControlScheme::Arc {
-                center: lin_alg::f32::Vec3::new_zero(),
-            },
+            Self::Arc => ControlScheme::Arc { center },
+            Self::ArcLocked => ControlScheme::ArcLocked { center },
         }
     }
 }
@@ -382,6 +381,7 @@ pub struct ToSave {
     /// CPU threads per quantum chemistry backend; cores, for ORCA. Each is set from the cores the
     /// first time the window opens without one.
     pub quantum_threads: HashMap<crate::external_tools::Tool, u32>,
+    pub external_executables: HashMap<crate::external_tools::Tool, PathBuf>,
     /// For remote runs. Empty runs them anonymously.
     pub athanor_api_token: String,
 }
@@ -418,6 +418,7 @@ impl Default for ToSave {
             quantum_compute_target: Default::default(),
             quantum_backend: None,
             quantum_threads: HashMap::new(),
+            external_executables: HashMap::new(),
             athanor_api_token: String::new(),
         }
     }
@@ -770,6 +771,9 @@ impl State {
             Ok(mut p) => {
                 p.save_flag = false;
                 self.to_save = p;
+                crate::external_tools::paths::set_saved_executables(
+                    &self.to_save.external_executables,
+                );
 
                 if let Some(tool) = self.to_save.quantum_backend {
                     self.ui.tool_windows.restore_quantum_backend(tool);
@@ -782,6 +786,9 @@ impl State {
                 eprintln!("Unable to load save file; possibly the first time running: {e:?}.")
             }
         }
+
+        #[cfg(target_os = "linux")]
+        crate::external_tools::paths::start_orca_lookup();
 
         self.update_from_prefs();
     }

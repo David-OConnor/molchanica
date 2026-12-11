@@ -283,7 +283,7 @@ pub fn render(state: State) {
             ],
         },
         input_settings: InputSettings {
-            control_scheme: state.to_save.control_scheme.to_scheme_default(),
+            control_scheme: state.to_save.control_scheme.to_scheme(Vec3::new_zero()),
             move_sens: state.to_save.control_settings.movement_speed as f32,
             rotate_sens: (state.to_save.control_settings.rotation_sens as f32) / 100.,
             run_factor: RUN_FACTOR,

@@ -303,6 +303,9 @@ pub(in crate::ui) fn poll_quantum_chem(
         },
         QuickFinish::Geometry(Ok(apply)) => quantum_chem::apply_result(state, apply, redraw),
         QuickFinish::Geometry(Err(error)) => handle_err(&mut state.ui, error),
+        QuickFinish::EditorGeometry(result) => {
+            quantum_chem::finish_editor_optimization(state, redraw, result);
+        }
     }
 }
 
@@ -1122,6 +1125,7 @@ enum FileAction {
     Input(Tool, String),
     OrcaInput,
     OrcaHessian,
+    OrcaGoatEnsemble,
     OrcaForceField,
     /// The ORCA NEB product, or a file its input refers to.
     OrcaFile(quantum_chem::orca::GeometrySlot),
@@ -1150,23 +1154,26 @@ pub(super) enum JobAction {
     Run,
     QuickDensity,
     /// Optimize, then apply the final geometry to the molecule.
-    QuickOpt,
+    QuickOpt {
+        editor: bool,
+    },
     Install,
     ProjectInput,
 }
 
-/// What a quick run from the molecule panel leaves to do once it finishes.
+/// What a quick run leaves to do once it finishes.
 pub(super) enum QuickFinish {
     /// The Molden file to open.
     Density(Result<PathBuf, String>),
     /// The final geometry to apply.
     Geometry(Result<QcApply, String>),
+    EditorGeometry(Result<(PathBuf, String), String>),
 }
 
 impl JobAction {
     fn label(self) -> &'static str {
         match self {
-            Self::Run | Self::QuickDensity | Self::QuickOpt => "Running",
+            Self::Run | Self::QuickDensity | Self::QuickOpt { .. } => "Running",
             Self::Install => "Installing",
             Self::ProjectInput => "Converting input",
         }
@@ -1496,9 +1503,14 @@ impl ToolWindow {
             (JobResult::Run(run), Some((_, JobAction::QuickDensity))) => Some(
                 QuickFinish::Density(run.as_ref().map_err(Clone::clone).and_then(molden_file)),
             ),
-            (JobResult::Run(run), Some((_, JobAction::QuickOpt))) => Some(QuickFinish::Geometry(
-                run.as_ref().map_err(Clone::clone).and_then(final_geometry),
-            )),
+            (JobResult::Run(run), Some((_, JobAction::QuickOpt { editor }))) => {
+                let run = run.as_ref().map_err(Clone::clone);
+                Some(if editor {
+                    QuickFinish::EditorGeometry(run.and_then(optimized_geometry))
+                } else {
+                    QuickFinish::Geometry(run.and_then(final_geometry))
+                })
+            }
             _ => None,
         };
 
@@ -2105,6 +2117,7 @@ impl ToolWindow {
         let quantum_chem::orca::FormEvent {
             pick_file,
             pick_hessian,
+            pick_goat_ensemble,
             pick_qmmm_ff,
             build_qmmm_ff,
             edit_input,
@@ -2131,6 +2144,11 @@ impl ToolWindow {
         if pick_hessian {
             quantum_chem::orca::filter_hessian_files(self.dialog.config_mut());
             self.file_action = Some(FileAction::OrcaHessian);
+            self.dialog.pick_file();
+        }
+        if pick_goat_ensemble {
+            quantum_chem::orca::filter_extension(self.dialog.config_mut(), "xyz");
+            self.file_action = Some(FileAction::OrcaGoatEnsemble);
             self.dialog.pick_file();
         }
         if let Some(slot) = pick_from_disk {
@@ -2292,7 +2310,11 @@ impl ToolWindow {
                     "{tool} isn't available remotely. Set Compute to Local."
                 ))
             } else if !installed {
-                Some(format!("{tool} isn't installed, or isn't on the PATH."))
+                Some(if tool.can_locate_executable() {
+                    format!("{tool} could not be found. Use Locate executable in Tools.")
+                } else {
+                    format!("{tool} isn't installed, or isn't on the PATH.")
+                })
             } else {
                 not_ready
             };
@@ -2619,6 +2641,7 @@ impl ToolWindow {
                 self.orca.params.qmmm_ff = path.display().to_string()
             }
             Some(FileAction::OrcaHessian) => self.orca.params.irc_hessian = Some(path),
+            Some(FileAction::OrcaGoatEnsemble) => self.orca.params.goat.read_ensemble = Some(path),
             Some(FileAction::OrcaFile(slot)) => {
                 if let Err(error) = self.orca.set_from_disk(slot, path) {
                     self.error = Some(error.to_string());
@@ -2805,10 +2828,10 @@ impl ToolWindow {
             }
         }
         if *tool == Tool::Orca
-            && let Some(apply) =
+            && let Some(request) =
                 quantum_chem::orca::summary_ui(&result.details, "ORCA calculation", lists, ui)
         {
-            self.request = Some(QcRequest::Apply(apply));
+            self.request = Some(request);
         }
         if *tool == Tool::Orca
             && let Some(request) = quantum_chem::bond_orders::orca_ui(&result.details, ui)
@@ -2842,19 +2865,20 @@ impl ToolWindow {
             } else {
                 "xTB calculation"
             };
-            if let Some(apply) = quantum_chem::orca::summary_ui(&result.details, heading, lists, ui)
+            if let Some(request) =
+                quantum_chem::orca::summary_ui(&result.details, heading, lists, ui)
             {
-                self.request = Some(QcRequest::Apply(apply));
+                self.request = Some(request);
             }
             if let Some(request) = quantum_chem::bond_orders::xtb_ui(&result.details, ui) {
                 self.request = Some(request);
             }
         }
         if *tool == Tool::Axtb {
-            if let Some(apply) =
+            if let Some(request) =
                 quantum_chem::orca::summary_ui(&result.details, "axtb calculation", lists, ui)
             {
-                self.request = Some(QcRequest::Apply(apply));
+                self.request = Some(request);
             }
             if let Some(request) = quantum_chem::bond_orders::xtb_ui(&result.details, ui) {
                 self.request = Some(request);
@@ -2862,18 +2886,18 @@ impl ToolWindow {
             quantum_chem::axtb::details_ui(&result.details, lists, ui);
         }
         if *tool == Tool::RustIq {
-            if let Some(apply) =
+            if let Some(request) =
                 quantum_chem::orca::summary_ui(&result.details, "RustiQ calculation", lists, ui)
             {
-                self.request = Some(QcRequest::Apply(apply));
+                self.request = Some(request);
             }
             quantum_chem::rustiq::details_ui(&result.details, lists, ui);
         }
         if *tool == Tool::Hartree {
-            if let Some(apply) =
+            if let Some(request) =
                 quantum_chem::orca::summary_ui(&result.details, "Hartree calculation", lists, ui)
             {
-                self.request = Some(QcRequest::Apply(apply));
+                self.request = Some(request);
             }
             if let Some(request) = quantum_chem::bond_orders::orca_ui(&result.details, ui) {
                 self.request = Some(request);
@@ -2911,13 +2935,17 @@ impl ToolWindow {
             boltz_summary_ui(outputs, ui);
         }
         let mut load = None;
+        let can_load_structure = |path: &Path| {
+            output_category(path) == Some(DataCategory::Structure)
+                && (*tool != Tool::Orca || !quantum_chem::orca::is_goat_ensemble(path))
+        };
 
         // The predicted structures are the main output; list them first so they can be opened
         // without hunting through the full file list.
         let structures: Vec<&PathBuf> = result
             .files
             .iter()
-            .filter(|path| output_category(path) == Some(DataCategory::Structure))
+            .filter(|path| can_load_structure(path))
             .collect();
         if !structures.is_empty() {
             ui.label(RichText::new("Structures").strong());
@@ -2987,7 +3015,7 @@ impl ToolWindow {
                         load = Some(path.clone());
                     }
 
-                    if output_category(path) == Some(DataCategory::Structure)
+                    if can_load_structure(path)
                         && ui
                             .button(RichText::new("Load structure").color(COLOR_ACTION))
                             .clicked()
@@ -3310,20 +3338,34 @@ fn molden_file(result: &AdapterResult) -> Result<PathBuf, String> {
 
 /// The run's final geometry, and the molecule to apply it to: as "Apply geometry to" does.
 fn final_geometry(result: &AdapterResult) -> Result<QcApply, String> {
-    let details = &result.details;
-    let path = details["final_geometry"].as_str();
-    let target = MolTarget::from_json(&details["molecule"]);
+    let (path, energy_change) = optimized_geometry(result)?;
+    let target = MolTarget::from_json(&result.details["molecule"]).ok_or_else(|| {
+        format!(
+            "The run has no target molecule.\nRun files: {}",
+            result.directory.display()
+        )
+    })?;
 
-    match (path, target) {
-        (Some(path), Some(target)) => Ok(QcApply::Geometry {
-            target,
-            path: PathBuf::from(path),
-        }),
-        _ => Err(format!(
+    Ok(QcApply::Geometry {
+        target,
+        path,
+        energy_change: Some(energy_change),
+    })
+}
+
+fn optimized_geometry(result: &AdapterResult) -> Result<(PathBuf, String), String> {
+    let details = &result.details;
+    let path = details["final_geometry"].as_str().ok_or_else(|| {
+        format!(
             "The run has no final geometry to apply.\nRun files: {}",
             result.directory.display()
-        )),
-    }
+        )
+    })?;
+
+    Ok((
+        PathBuf::from(path),
+        quantum_chem::geometry_energy_change(details),
+    ))
 }
 
 fn primary_file(tool: Tool, result: &AdapterResult) -> Option<PathBuf> {

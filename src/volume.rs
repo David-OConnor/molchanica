@@ -17,7 +17,7 @@ use bio_files::{AtomGeneric, bond_inference::create_bonds};
 pub(crate) use cube::is_cube;
 use cube::{Cube, Kind};
 use egui::{Color32, ComboBox, Context, DragValue, Id, RichText, Slider, SliderClamping, Ui};
-use graphics::{ControlScheme, EngineUpdates, Entity, EntityUpdate, Mesh, Scene, UP_VEC, Vertex};
+use graphics::{EngineUpdates, Entity, EntityUpdate, Mesh, Scene, UP_VEC, Vertex};
 use lin_alg::f32::{Quaternion, Vec3};
 use mcubes::{MarchingCubes, MeshSide};
 use na_seq::Element;
@@ -620,7 +620,7 @@ pub(crate) fn select(state: &mut State, scene: &mut Scene, index: usize) {
     state.ui.selection = Selection::None;
     state.ui.seq_selection.clear();
 
-    if let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme {
+    if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut() {
         *center = orbit_center(state);
     }
 }
@@ -632,7 +632,7 @@ fn focus(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates, inde
 
     state.ui.cam_snapshot = None;
     let distance = crate::cam::frame_dist(&scene.camera, radius);
-    cam_look_at_outside(&mut scene.camera, center, center + VIEW_DIR_FRONT, distance);
+    cam_look_at_outside(scene, center, center + VIEW_DIR_FRONT, distance);
 
     crate::cam::set_fog(state, &mut scene.camera);
     set_flashlight(scene);
@@ -778,7 +778,7 @@ pub(crate) fn sidebar(
         if state.volumes.active == Some(i) {
             state.volumes.active = None;
 
-            if let ControlScheme::Arc { center } = &mut scene.input_settings.control_scheme {
+            if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut() {
                 *center = orbit_center(state);
             }
         } else {

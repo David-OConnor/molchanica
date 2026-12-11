@@ -14,6 +14,7 @@ use mol_defs::{
 use na_seq::{Element, Element::Hydrogen};
 
 use crate::{
+    cam::arc_controls,
     mol_editor,
     mol_editor::{MolEditorState, templates::Template},
     mol_manip::ManipMode,
@@ -139,9 +140,7 @@ pub fn add_from_template(
         }
     }
 
-    *controls = ControlScheme::Arc {
-        center: mol.centroid().into(),
-    };
+    *controls = arc_controls(*controls, mol.centroid().into());
 
     *redraw = true;
     *rebuild_md = true;
@@ -342,9 +341,7 @@ pub fn add_atom(
             populate_hydrogens_on_atom(mol, i_par, entities, ui, updates, manip_mode, components);
         }
 
-        *control = ControlScheme::Arc {
-            center: mol.centroid().into(),
-        };
+        *control = arc_controls(*control, mol.centroid().into());
     }
 
     // todo: Ideally just add the single entity, and add it to the

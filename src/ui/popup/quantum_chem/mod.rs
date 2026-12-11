@@ -46,12 +46,15 @@ use super::{
     tool_runner::{JobAction, ToolWindow, ToolWindowKind, tool_window},
 };
 use crate::{
+    edit_history::{self, EditorSnapshot},
     external_tools::{
         self, RunControl, Tool,
         remote::ComputeTarget,
         shared_adapter::AdapterResult,
         tool_form::{FieldOption, FormField},
     },
+    mol_editor::QmOptimization,
+    mol_manip::ManipMode,
     quantum_chem::{
         KCAL_PER_HARTREE,
         axtb_qc::{AxtbJob, AxtbMethod, AxtbParams, AxtbTask},
@@ -64,8 +67,8 @@ use crate::{
         xtb_qc::{XtbJob, XtbProgram},
     },
     selection::Selection,
-    state::State,
-    ui::{COL_SPACING, COLOR_AMBER, misc::resizable_text_edit},
+    state::{OperatingMode, State},
+    ui::{COL_SPACING, COLOR_ACTION, COLOR_AMBER, misc::resizable_text_edit},
     util::{RedrawFlags, handle_err, handle_success},
 };
 
@@ -119,6 +122,8 @@ pub(super) enum QcRequest {
     /// Put these molecules' atoms in the Hartree geometry.
     HartreeGeometry(GeometryFrom),
     HartreeRun,
+    OpenOptimizedGeometry(PathBuf),
+    OpenGoatProducts(PathBuf),
     Apply(QcApply),
     ApplyBondOrders {
         destination: bond_orders::Destination,
@@ -133,6 +138,7 @@ pub(super) enum QcApply {
     Geometry {
         target: MolTarget,
         path: PathBuf,
+        energy_change: Option<String>,
     },
     Charges {
         target: MolTarget,
@@ -485,31 +491,58 @@ fn geometry(state: &State, from: GeometryFrom) -> Result<Geometry, &'static str>
     })
 }
 
-/// A g-xTB run on the active molecule with the built-in axtb, from the molecule panel.
+/// A quick g-xTB run with the built-in axtb.
 #[derive(Clone, Copy)]
 pub(in crate::ui) enum QuickRun {
     /// Single point, then open the electron density.
     Density,
     /// Optimize, then apply the final geometry to the molecule.
     GeomOpt,
+    EditorGeomOpt,
 }
 
-/// Runs g-xTB with the built-in axtb on the active molecule.
+fn editor_geometry(state: &State) -> Result<Geometry, &'static str> {
+    let mol = &state.mol_editor.mol.common;
+    if mol.atoms.is_empty() || mol.atoms.len() != mol.atom_posits.len() {
+        return Err("The editor has no valid geometry to optimize.");
+    }
+
+    Ok(Geometry {
+        atoms: mol
+            .atoms
+            .iter()
+            .zip(&mol.atom_posits)
+            .map(|(atom, &position)| (atom.element, position))
+            .collect(),
+        name: mol.name.clone().unwrap_or_else(|| "Editor molecule".into()),
+        target: None,
+        charge_sum: None,
+    })
+}
+
 pub(in crate::ui) fn start_quick(state: &mut State, ui: &Ui, run: QuickRun) {
     let tool = Tool::Axtb;
-
-    if state.ui.tool_windows.quantum_chem().busy() {
-        handle_err(
-            &mut state.ui,
-            "A quantum chemistry job is already running.".into(),
-        );
+    let editor = matches!(run, QuickRun::EditorGeomOpt);
+    if editor && !state.mol_editor.can_optimize_qm() {
         return;
     }
 
-    let geometry = match geometry(state, GeometryFrom::Active) {
+    let geometry = if state.ui.tool_windows.quantum_chem().busy() {
+        Err("A quantum chemistry job is already running.")
+    } else if editor {
+        editor_geometry(state)
+    } else {
+        geometry(state, GeometryFrom::Active)
+    };
+
+    let geometry = match geometry {
         Ok(geometry) => geometry,
         Err(error) => {
             handle_err(&mut state.ui, error.into());
+            if editor {
+                state.mol_editor.qm_optimization = QmOptimization::Finished(Err(error.into()));
+            }
+
             return;
         }
     };
@@ -528,9 +561,9 @@ pub(in crate::ui) fn start_quick(state: &mut State, ui: &Ui, run: QuickRun) {
             JobAction::QuickDensity,
             AxtbTask::SinglePoint,
         ),
-        QuickRun::GeomOpt => (
+        QuickRun::GeomOpt | QuickRun::EditorGeomOpt => (
             format!("Geometry optimization of {}", geometry.name),
-            JobAction::QuickOpt,
+            JobAction::QuickOpt { editor },
             AxtbTask::Optimize,
         ),
     };
@@ -546,6 +579,11 @@ pub(in crate::ui) fn start_quick(state: &mut State, ui: &Ui, run: QuickRun) {
         action,
         move |control| run_quick(geometry, task, threads, control),
     );
+
+    if editor {
+        state.mol_editor.qm_optimization =
+            QmOptimization::Running(EditorSnapshot::signature(state));
+    }
 }
 
 /// g-xTB with axtb, at default settings.
@@ -567,6 +605,49 @@ fn run_quick(
     let job = AxtbJob::new(&params, &geometry.name, geometry.target)?;
 
     crate::quantum_chem::axtb_qc::run(job, control)
+}
+
+pub(super) fn finish_editor_optimization(
+    state: &mut State,
+    redraw: &mut RedrawFlags,
+    result: Result<(PathBuf, String), String>,
+) {
+    let QmOptimization::Running(input) = std::mem::take(&mut state.mol_editor.qm_optimization)
+    else {
+        return;
+    };
+
+    let result = result.and_then(|(path, energy_change)| {
+        if state.volatile.operating_mode != OperatingMode::MolEditor
+            || state.mol_editor.md.running
+            || state.volatile.mol_manip.mode != ManipMode::None
+            || EditorSnapshot::signature(state) != input
+        {
+            return Err(
+                "The editor molecule changed during optimization. Run Geom opt (QM) again.".into(),
+            );
+        }
+
+        let positions = read_xyz_positions(&path)
+            .map_err(|error| format!("Couldn't read the optimized geometry: {error}"))?;
+        if positions.len() != state.mol_editor.mol.common.atoms.len()
+            || positions.iter().any(|p| !p.magnitude_squared().is_finite())
+        {
+            return Err(
+                "The optimized geometry has invalid coordinates or the wrong atom count.".into(),
+            );
+        }
+
+        let before = EditorSnapshot::capture(state);
+        let revision = state.volatile.history.revision;
+        state.mol_editor.apply_qm_geometry(positions);
+        edit_history::record_editor(state, before, revision);
+        redraw.ligand = true;
+
+        Ok(energy_change)
+    });
+
+    state.mol_editor.qm_optimization = QmOptimization::Finished(result);
 }
 
 fn handle_request(
@@ -898,8 +979,62 @@ fn handle_request(
             }
             Err(error) => handle_err(&mut state.ui, error.to_string()),
         },
+        QcRequest::OpenOptimizedGeometry(path) => {
+            let molecule = Xyz::load(&path).and_then(|xyz| {
+                if xyz.atoms.is_empty() {
+                    return Err(io::Error::other("The optimized geometry has no atoms."));
+                }
+
+                MoleculeSmall::from_xyz(xyz, &path)
+            });
+            match molecule {
+                Ok(mol) => state.load_qc_geometry_to_state(mol, scene, updates, &path),
+                Err(error) => handle_err(
+                    &mut state.ui,
+                    format!("Couldn't open the optimized geometry: {error}"),
+                ),
+            }
+        }
+        QcRequest::OpenGoatProducts(path) => match goat_products(&path) {
+            Ok(products) => {
+                let count = products.len();
+                for (mol, path) in products {
+                    state.load_qc_geometry_to_state(mol, scene, updates, &path);
+                }
+                handle_success(&mut state.ui, format!("Opened {count} GOAT-REACT products"));
+            }
+            Err(error) => handle_err(
+                &mut state.ui,
+                format!("Couldn't open the GOAT-REACT products: {error}"),
+            ),
+        },
         QcRequest::Apply(apply) => apply_result(state, apply, redraw),
     }
+}
+
+fn goat_products(path: &Path) -> io::Result<Vec<(MoleculeSmall, PathBuf)>> {
+    let frames = bio_files::xyz::load_xyz_trajectory(path)?;
+    if frames.len() <= 1 {
+        return Err(io::Error::other(
+            "The ensemble contains no products beyond the reference structure.",
+        ));
+    }
+
+    let folder = path.with_extension("structures");
+    fs::create_dir_all(&folder)?;
+
+    frames
+        .into_iter()
+        .skip(1)
+        .enumerate()
+        .map(|(index, frame)| {
+            let path = folder.join(format!("GOAT-REACT product {}.xyz", index + 1));
+            frame.save(&path)?;
+            let mol = MoleculeSmall::from_xyz(frame, &path)?;
+
+            Ok((mol, path))
+        })
+        .collect()
 }
 
 /// The files an ORCA input refers to by name that are in `folder`, to copy to the run folder.
@@ -956,7 +1091,7 @@ pub(super) fn apply_result(state: &mut State, apply: QcApply, redraw: &mut Redra
     let count = mol.common().atoms.len();
     let charges = matches!(apply, QcApply::Charges { .. });
     let msg = match apply {
-        QcApply::Geometry { .. } => {
+        QcApply::Geometry { energy_change, .. } => {
             let posits = posits.unwrap_or_default();
             if posits.len() != count {
                 let msg = format!(
@@ -967,9 +1102,21 @@ pub(super) fn apply_result(state: &mut State, apply: QcApply, redraw: &mut Redra
                 handle_err(&mut state.ui, msg);
                 return;
             }
+            if !target.atom_ids.is_empty() && !atom_ids(mol.common()).eq(target.atom_ids) {
+                handle_err(
+                    &mut state.ui,
+                    format!("The atom list in {} changed since this run.", target.ident),
+                );
+                return;
+            }
 
             mol.common_mut().atom_posits = posits;
-            format!("Applied the final geometry to {}", target.ident)
+            let mut message = format!("Applied the final geometry to {}", target.ident);
+            if let Some(energy_change) = energy_change {
+                message.push_str(&format!(" · {energy_change}"));
+            }
+
+            message
         }
         QcApply::Charges { scheme, values, .. } => {
             if values.len() != count {
@@ -999,6 +1146,79 @@ pub(super) fn apply_result(state: &mut State, apply: QcApply, redraw: &mut Redra
 
     redraw.set(target.mol_type);
     handle_success(&mut state.ui, msg);
+}
+
+pub(super) fn geometry_energy_change(details: &Value) -> String {
+    let initial = details["initial_energy_hartree"].as_f64();
+    let final_energy = details["energy_hartree"].as_f64();
+    let display = |energy: Option<f64>| {
+        energy.map_or_else(
+            || "unavailable".to_owned(),
+            |value| format!("{value:.10} E_h"),
+        )
+    };
+    let mut text = format!(
+        "Original {} · Optimized {}",
+        display(initial),
+        display(final_energy)
+    );
+    if let (Some(initial), Some(final_energy)) = (initial, final_energy) {
+        let change = (final_energy - initial) * KCAL_PER_HARTREE;
+        text.push_str(&format!(" · ΔE {change:+.3} kcal/mol"));
+    }
+
+    text
+}
+
+fn has_optimized_geometry(details: &Value) -> bool {
+    details["final_geometry"].is_string()
+        && (details["moves_atoms"].as_bool() != Some(false)
+            || details["optimized_geometry"].as_bool() == Some(true))
+}
+
+fn optimization_ui(details: &Value, ui: &mut Ui) -> Option<QcRequest> {
+    if !has_optimized_geometry(details) {
+        return None;
+    }
+    let path = PathBuf::from(details["final_geometry"].as_str()?);
+    let moves_atoms = details["moves_atoms"].as_bool() != Some(false);
+    let target = MolTarget::from_json(&details["molecule"]);
+    let mut request = None;
+
+    ui.colored_label(Color32::WHITE, geometry_energy_change(details));
+    ui.horizontal_wrapped(|ui| {
+        let label = match details["goat_kind"].as_str() {
+            Some(_) if path.ends_with("goat-lowest-energy.xyz") => {
+                "Open lowest-energy conformer as new molecule"
+            }
+            Some(_) => "Open global minimum as new molecule",
+            None => "Open optimized geometry as new molecule",
+        };
+        if ui
+            .button(RichText::new(label).color(COLOR_ACTION))
+            .clicked()
+        {
+            request = Some(QcRequest::OpenOptimizedGeometry(path.clone()));
+        }
+        if moves_atoms
+            && let Some(target) = target
+            && ui
+                .button(
+                    RichText::new(format!("Apply geometry to {}", target.ident))
+                        .color(COLOR_ACTION),
+                )
+                .on_hover_text("Move the molecule's atoms to this run's final positions.")
+                .clicked()
+        {
+            request = Some(QcRequest::Apply(QcApply::Geometry {
+                target,
+                path,
+                energy_change: None,
+            }));
+        }
+    });
+
+    request
 }
 
 /// From a population analysis scheme's name in ORCA results.

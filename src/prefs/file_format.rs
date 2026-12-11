@@ -102,6 +102,7 @@ enum PacketType {
     RecentMdRuns = 14,
     RemoteCompute = 15,
     QuantumThreads = 16,
+    ExternalExecutables = 17,
 }
 
 impl PacketType {
@@ -124,6 +125,7 @@ impl PacketType {
             14 => Self::RecentMdRuns,
             15 => Self::RemoteCompute,
             16 => Self::QuantumThreads,
+            17 => Self::ExternalExecutables,
             _ => return None,
         })
     }
@@ -497,11 +499,13 @@ impl ControlSchemeType {
         vec![match self {
             Self::Free => 0,
             Self::Arc => 1,
+            Self::ArcLocked => 2,
         }]
     }
     pub(crate) fn from_bytes(data: &[u8]) -> io::Result<Self> {
         Ok(match data[0] {
             1 => Self::Arc,
+            2 => Self::ArcLocked,
             _ => Self::Free,
         })
     }
@@ -1668,6 +1672,18 @@ impl ToSave {
             packets.push((PacketType::QuantumThreads, out));
         }
 
+        if !self.external_executables.is_empty() {
+            let paths = (
+                self.external_executables.get(&Tool::Orca),
+                self.external_executables.get(&Tool::Gromacs),
+            );
+            packets.push((
+                PacketType::ExternalExecutables,
+                bincode::encode_to_vec(paths, bincode::config::standard())
+                    .map_err(io::Error::other)?,
+            ));
+        }
+
         let mut out = McaHeader {
             num_packets: packets.len() as u8,
         }
@@ -1715,6 +1731,21 @@ impl ToSave {
             };
 
             match packet_type {
+                PacketType::ExternalExecutables => {
+                    if let Ok(((orca, gromacs), _)) =
+                        bincode::decode_from_slice::<(Option<PathBuf>, Option<PathBuf>), _>(
+                            payload,
+                            bincode::config::standard().with_limit::<65536>(),
+                        )
+                    {
+                        to_save.external_executables.extend(
+                            [Tool::Orca, Tool::Gromacs]
+                                .into_iter()
+                                .zip([orca, gromacs])
+                                .filter_map(|(tool, path)| Some((tool, path?))),
+                        );
+                    }
+                }
                 PacketType::QuantumThreads => {
                     for entry in payload.chunks_exact(5) {
                         if let Some(tool) = Option::<Tool>::from_u8(entry[0]) {

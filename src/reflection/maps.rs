@@ -5,7 +5,7 @@ use std::{
 
 use bincode::{Decode, Encode};
 use bio_files::DensityMap;
-use graphics::{ControlScheme, EngineUpdates, Entity, EntityUpdate, Mesh, Scene, UP_VEC, Vertex};
+use graphics::{EngineUpdates, Entity, EntityUpdate, Mesh, Scene, UP_VEC, Vertex};
 use lin_alg::{
     f32::{Quaternion, Vec3},
     f64::Vec3 as Vec3F64,
@@ -313,8 +313,8 @@ pub(crate) fn frame_map(
 ) {
     let (center, radius) = state.density_maps.items[index].bounds();
     let distance = cam::frame_dist(&scene.camera, radius);
-    cam::cam_look_at_outside(&mut scene.camera, center, center + VIEW_DIR_FRONT, distance);
-    if let ControlScheme::Arc { center: orbit } = &mut scene.input_settings.control_scheme {
+    cam::cam_look_at_outside(scene, center, center + VIEW_DIR_FRONT, distance);
+    if let Some(orbit) = scene.input_settings.control_scheme.orbit_center_mut() {
         *orbit = center;
     }
     cam::set_fog(state, &mut scene.camera);

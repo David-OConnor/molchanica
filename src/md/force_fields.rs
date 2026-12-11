@@ -425,7 +425,7 @@ impl ForceFields {
         self.sync_orca();
     }
 
-    /// Point SURFF at the ORCA from the Tools panel, or on PATH. A typed path stays.
+    /// Point SURFF at the shared ORCA executable unless a path was typed here.
     fn sync_orca(&mut self) {
         let Some(set) = self.params.as_mut().and_then(|p| p.surff_mut()) else {
             return;
@@ -434,8 +434,19 @@ impl ForceFields {
             return;
         }
 
-        self.resolved_orca = find_executable(Tool::Orca).ok();
+        self.resolved_orca =
+            crate::external_tools::paths::find_executable_if_ready(Tool::Orca).ok();
         set.executable = self.resolved_orca.clone();
+    }
+
+    pub(crate) fn refresh_orca(&mut self) {
+        if self.family == ForceFieldFamily::OrcaSurff {
+            let previous = self.resolved_orca.clone();
+            self.sync_orca();
+            if self.resolved_orca != previous {
+                self.invalidate();
+            }
+        }
     }
 
     /// Point the xTB families at the xTB (or g-xTB) from the Tools panel, or on PATH. A typed path
@@ -739,6 +750,16 @@ impl ForceFields {
                     Some(result.clone())
                 } else if self.gfnff_jobs.contains_key(&topology) || self.gfnff_jobs.len() >= 2 {
                     None
+                } else if self.family == ForceFieldFamily::OrcaSurff
+                    && self
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.surff())
+                        .is_some_and(|set| set.executable.is_none())
+                {
+                    Some(Err(
+                        "Locate the ORCA executable in Tools to use SURFF.".into()
+                    ))
                 } else {
                     let params = self.params.as_ref().unwrap();
                     let cancel = Arc::new(AtomicBool::new(false));

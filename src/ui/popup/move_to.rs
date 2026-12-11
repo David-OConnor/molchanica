@@ -1,5 +1,5 @@
 use egui::{Button, ScrollArea, Ui};
-use graphics::{ControlScheme, EngineUpdates, Scene};
+use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::{MolGenericRef, MolType, Residue, common::MoleculeCommon};
 use na_seq::Element;
 
@@ -240,7 +240,7 @@ pub(super) fn show(
     redraw.set(source.0);
     state.to_save.save_flag = true;
     state.volatile.orbit_center = Some(source);
-    if let ControlScheme::Arc { center: pivot } = &mut scene.input_settings.control_scheme {
+    if let Some(pivot) = scene.input_settings.control_scheme.orbit_center_mut() {
         *pivot = center;
     }
     cam::frame_mol(state, scene, source, updates);

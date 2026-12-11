@@ -286,7 +286,8 @@ fn system_sections_ui(
             (id, "task"),
             &mut params.task,
             XtbTask,
-            params.task.help()
+            params.task.help(),
+            params.task.docs_url(params.program)
         );
 
         if params.optimizes() {
