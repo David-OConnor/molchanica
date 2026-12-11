@@ -66,17 +66,7 @@ pub(crate) fn cam_controls(
         state.to_save.save_flag = true;
     }
 
-    if ui
-        .button(RichText::new("Floor").color(misc::active_color(state.to_save.ui_prefs.floor_visible)))
-        .on_hover_text(
-            "Toggle display of a flat surface \"below\" the molecules. This provides an absolute visual \
-            reference, which may be helpful when positioning molecules relative to each other, and moving the \
-            camera."
-        )
-        .clicked()
-    {
-        floor::toggle(state, scene, engine_updates);
-    }
+    floor_button(state, scene, engine_updates, ui);
 
     if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut()
         && ui
@@ -217,6 +207,25 @@ pub(crate) fn cam_controls(
         engine_updates.lighting = true; // flashlight.
 
         state.ui.cam_snapshot = None;
+    }
+}
+
+pub(crate) fn floor_button(
+    state: &mut State,
+    scene: &mut Scene,
+    engine_updates: &mut EngineUpdates,
+    ui: &mut Ui,
+) {
+    if ui
+        .button(RichText::new("Floor").color(misc::active_color(state.to_save.ui_prefs.floor_visible)))
+        .on_hover_text(
+            "Toggle display of a flat surface \"below\" the molecules. This provides an absolute visual \
+            reference, which may be helpful when positioning molecules relative to each other, and moving the \
+            camera."
+        )
+        .clicked()
+    {
+        floor::toggle(state, scene, engine_updates);
     }
 }
 

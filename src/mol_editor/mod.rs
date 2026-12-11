@@ -516,8 +516,7 @@ impl MolEditorState {
         self.db_check = None;
 
         self.move_to_origin();
-        scene.input_settings.control_scheme =
-            cam::arc_controls(scene.input_settings.control_scheme, Vec3F32::new_zero());
+        scene.input_settings.control_scheme = cam::editor_controls(Vec3F32::new_zero());
 
         redraw(&mut scene.entities, self, state_ui, manip_mode, updates);
 
@@ -722,6 +721,13 @@ impl MolEditorState {
     }
 }
 
+/// Fit a visible floor to the molecules of the current mode.
+fn refit_floor(state: &mut State) {
+    if state.ui.floor.is_some() {
+        state.ui.floor = Some(crate::drawing::floor::Floor::fit(state));
+    }
+}
+
 // todo: Into a GUI util?
 pub fn enter_edit_mode(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates) {
     state.volatile.operating_mode = OperatingMode::MolEditor;
@@ -784,10 +790,9 @@ pub fn enter_edit_mode(state: &mut State, scene: &mut Scene, updates: &mut Engin
 
     // Reset positions to be around the origin.
     state.mol_editor.move_to_origin();
-    scene.input_settings.control_scheme = cam::arc_controls(
-        control_scheme,
-        state.mol_editor.mol.common.centroid().into(),
-    );
+    refit_floor(state);
+    scene.input_settings.control_scheme =
+        cam::editor_controls(state.mol_editor.mol.common.centroid().into());
 
     // Select the first atom.
     state.ui.selection = if state.mol_editor.mol.common.atoms.is_empty() {
@@ -850,6 +855,7 @@ pub fn exit_edit_mode(state: &mut State, scene: &mut Scene, updates: &mut Engine
     state.mol_editor.pocket_i_in_state = None;
 
     state.volatile.mol_manip.mode = ManipMode::None;
+    refit_floor(state);
 
     let mut flags = RedrawFlags::default();
     flags.set_all();
@@ -1204,10 +1210,8 @@ pub fn clear_editor(state: &mut State, scene: &mut Scene, updates: &mut EngineUp
 
     state.volatile.mol_manip.mode = ManipMode::None;
     state.volatile.mol_manip.pivot = None;
-    scene.input_settings.control_scheme = cam::arc_controls(
-        scene.input_settings.control_scheme,
-        state.mol_editor.mol.common.centroid().into(),
-    );
+    scene.input_settings.control_scheme =
+        cam::editor_controls(state.mol_editor.mol.common.centroid().into());
     scene.camera.position = Vec3F32::new(0., 0., INIT_CAM_DIST);
     scene.camera.orientation = cam::front_orientation();
     updates.camera = true;

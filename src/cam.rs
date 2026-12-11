@@ -59,11 +59,9 @@ pub(crate) fn level_horizon(scene: &mut Scene) {
     }
 }
 
-pub(crate) fn arc_controls(previous: ControlScheme, center: Vec3) -> ControlScheme {
-    match previous {
-        ControlScheme::ArcLocked { .. } => ControlScheme::ArcLocked { center },
-        _ => ControlScheme::Arc { center },
-    }
+/// The molecule editor always uses the locked arc camera.
+pub(crate) fn editor_controls(center: Vec3) -> ControlScheme {
+    ControlScheme::ArcLocked { center }
 }
 
 /// Apply the selected depth mode to the near clip plane and distant-object fade.
