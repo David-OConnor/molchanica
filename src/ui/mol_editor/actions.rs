@@ -76,7 +76,6 @@ pub(super) fn palette(state: &State, ui: &mut Ui) {
                 "",
                 state.mol_editor.can_optimize_qm(),
             ),
-            ("cleanup", "Clean up geometry", "", true),
             ("simulate", "Start / pause IMD", "", true),
         ];
         for (action, label, shortcut) in [
