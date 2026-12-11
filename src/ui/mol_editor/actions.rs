@@ -208,7 +208,7 @@ pub(super) fn utilities(
             } else {
                 &mut state.volatile.control_scheme_prev
             };
-            *controls = cam::arc_controls(*controls, center.into());
+            *controls = cam::editor_controls(center.into());
             cam::set_fog(state, &mut scene.camera);
             state.ui.cam_snapshot = None;
             updates.camera = true;
