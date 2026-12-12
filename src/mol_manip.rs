@@ -1363,6 +1363,12 @@ pub(crate) fn end_transform(
     state.volatile.mol_manip.numeric.clear();
     state.ui.left_click_down = false;
     scene.input_settings.control_scheme = state.volatile.control_scheme_prev;
+    if matches!(mode.mol(), Some((MolType::Peptide, _)))
+        && mode.mol() == state.volatile.orbit_center
+        && let Some(pivot) = scene.input_settings.control_scheme.orbit_center_mut()
+    {
+        *pivot = crate::util::orbit_center(state);
+    }
     finish_pocket(state, scene, mode, redraw, updates);
     state.mol_editor.md.clear_pull();
     if state.volatile.operating_mode == OperatingMode::MolEditor && !imd_pull {

@@ -19,7 +19,7 @@ use crate::{
     label, mol_manip,
     reflection::frame_map,
     selection::Selection,
-    state::{MolPickerState, MolSort, State},
+    state::{MolPickerState, MolSort, PickerKind, State},
     ui::{
         COL_SPACING, COLOR_ACTIVE, COLOR_ACTIVE_RADIO, COLOR_INACTIVE, COLOR_REMOVE,
         highlighted_box,
@@ -31,12 +31,13 @@ use crate::{
 };
 
 /// Molecule types shown in the picker, in their default order.
-const MOL_TYPES: [MolType; 5] = [
-    MolType::Peptide,
-    MolType::Ligand,
-    MolType::Lipid,
-    MolType::NucleicAcid,
-    MolType::Pocket,
+const PICKER_KINDS: [PickerKind; 6] = [
+    PickerKind::Molecule(MolType::Peptide),
+    PickerKind::Molecule(MolType::Ligand),
+    PickerKind::Topology,
+    PickerKind::Molecule(MolType::Lipid),
+    PickerKind::Molecule(MolType::NucleicAcid),
+    PickerKind::Molecule(MolType::Pocket),
 ];
 
 const SORTS: [(MolSort, &str); 11] = [
@@ -107,7 +108,7 @@ fn type_indicator(
 }
 
 /// The drag-and-drop payload of a molecule row being rearranged.
-struct DraggedMol(MolType, usize);
+pub(super) struct DraggedMol(pub PickerKind, pub usize);
 
 /// For a molecule or sequence row's select button: the name, truncated if long, and its hover
 /// text. When truncated, the hover text starts with the full name.
@@ -125,6 +126,7 @@ fn picker_name(name: &str, help: &str) -> (String, String) {
 /// Actions requested by picker rows. Applied after all rows are drawn; avoids borrow errors.
 #[derive(Default)]
 struct PickerActions {
+    capture: Option<(usize, Option<usize>)>,
     recenter_orbit: bool,
     close: Option<(MolType, usize)>,
     convert: Option<(MolType, usize, ConversionTarget)>,
@@ -280,7 +282,7 @@ fn close_button(ui: &mut Ui, hover_text: &str) -> bool {
 }
 
 /// Fills the row's remaining width. Truncates long names.
-fn name_button(ui: &mut Ui, name: &str, help: &str, active: bool) -> Response {
+pub(super) fn name_button(ui: &mut Ui, name: &str, help: &str, active: bool) -> Response {
     let color = if active {
         COLOR_ACTIVE_RADIO
     } else {
@@ -292,9 +294,77 @@ fn name_button(ui: &mut Ui, name: &str, help: &str, active: bool) -> Response {
 
     ui.add_sized(
         vec2(ui.available_width(), row_h),
-        egui::Button::new(RichText::new(name_disp).color(color)),
+        egui::Button::new(RichText::new(name_disp).color(color)).truncate(),
     )
     .on_hover_text(help_text)
+}
+
+pub(super) fn capture_menu(
+    ui: &mut Ui,
+    ligand: usize,
+    sets: &[mol_defs::molecules::small::MoleculeSmallTopology],
+) -> Option<(usize, Option<usize>)> {
+    let mut target = None;
+    ui.menu_button("Capture conformation", |ui| {
+        if ui.button("New conformer set").clicked() {
+            target = Some((ligand, None));
+            ui.close();
+        }
+        for (i, set) in sets.iter().enumerate() {
+            let name = set.name.as_deref().unwrap_or("Unnamed set");
+            if ui.button(format!("Add to {name}")).clicked() {
+                target = Some((ligand, Some(i)));
+                ui.close();
+            }
+        }
+    })
+    .response
+    .on_hover_text("Store the current pose, hydrogens, and bonds.");
+
+    target
+}
+
+/// Right-to-left scene controls. Returns whether to frame the molecule.
+pub(super) fn scene_buttons(
+    ui: &mut Ui,
+    visibility: &mut MolVisibility,
+    md: Option<&mut Option<usize>>,
+) -> bool {
+    if let Some(md) = md {
+        if let Some(copies) = md {
+            sidebar::md_copies_field(copies, ui);
+        }
+
+        let color = if md.is_some() {
+            COLOR_ACTIVE
+        } else {
+            COLOR_INACTIVE
+        };
+        if ui
+            .button(RichText::new("MD").color(color))
+            .on_hover_text("Include this molecule in molecular dynamics or quantum chemistry.")
+            .clicked()
+        {
+            *md = if md.is_some() { None } else { Some(1) };
+        }
+    }
+
+    let (color, label) = match visibility {
+        MolVisibility::Visible => (COLOR_ACTIVE, "Visible"),
+        MolVisibility::Dimmed => (COLOR_DIMMED, "Dimmed"),
+        MolVisibility::Hidden => (COLOR_INACTIVE, "Hidden"),
+    };
+    if ui
+        .button(RichText::new("👁").color(color))
+        .on_hover_text(format!("{label}. Cycle visibility."))
+        .clicked()
+    {
+        *visibility = visibility.next();
+    }
+
+    ui.button("Cam")
+        .on_hover_text("Frame this molecule.")
+        .clicked()
 }
 
 /// This displays a single molecule, for selection as the active molecule, and
@@ -331,7 +401,7 @@ fn mol_picker_one(
             drag_handle(
                 ui,
                 Id::unique(("mol_picker_drag", mol_type as u8, i_mol)),
-                DraggedMol(mol_type, i_mol),
+                DraggedMol(PickerKind::Molecule(mol_type), i_mol),
                 "Drag up or down to rearrange molecules.",
             );
 
@@ -373,55 +443,16 @@ fn mol_picker_one(
                     actions.close = Some((mol_type, i_mol));
                 }
 
-                if mol_type != MolType::Pocket {
-                    if let Some(copies) = &mut mol.selected_for_md {
-                        sidebar::md_copies_field(copies, ui);
-                    }
-
-                    let color_md = if mol.selected_for_md.is_some() {
-                        COLOR_ACTIVE
-                    } else {
-                        COLOR_INACTIVE
-                    };
-
-                    if ui
-                        .button(RichText::new("MD").color(color_md))
-                        .on_hover_text(
-                            "Select or deselect this molecule for molecular dynamics simulation, or quantum chemistry.",
-                        )
-                        .clicked()
-                    {
-                        mol.selected_for_md = match mol.selected_for_md {
-                            Some(_) => None,
-                            None => Some(1),
-                        };
-                    }
-                }
-
-                let (color_vis, vis_text) = match mol.visibility {
-                    MolVisibility::Visible => (COLOR_ACTIVE, "Visible"),
-                    MolVisibility::Dimmed => (COLOR_DIMMED, "Dimmed"),
-                    MolVisibility::Hidden => (COLOR_INACTIVE, "Hidden"),
-                };
-
-                if ui
-                    .button(RichText::new("👁").color(color_vis))
-                    .on_hover_text(format!(
-                        "{vis_text}. Click to cycle between visible, dimmed, and hidden."
-                    ))
-                    .clicked()
-                {
-                    mol.visibility = mol.visibility.next();
-
-                    redraw.set(mol_type); // todo Overkill; only need to redraw (or even just clear) one.
-                }
-
-                if ui
-                    .button(RichText::new("Cam"))
-                    .on_hover_text("Move camera near near this molecule, looking at it.")
-                    .clicked()
-                {
+                let previous = mol.visibility;
+                if scene_buttons(
+                    ui,
+                    &mut mol.visibility,
+                    (mol_type != MolType::Pocket).then_some(&mut mol.selected_for_md),
+                ) {
                     actions.cam_to = Some((mol_type, i_mol));
+                }
+                if previous != mol.visibility {
+                    redraw.set(mol_type);
                 }
 
                 {
@@ -451,6 +482,13 @@ fn mol_picker_one(
                 }
             });
         });
+
+        if active
+            && mol_type == MolType::Ligand
+            && let Some(capture) = capture_menu(ui, i_mol, &state.small_mol_topologies)
+        {
+            actions.capture = Some(capture);
+        }
 
         if state.ui.ui_vis.mol_picker_details {
             if let Some(char) = mol_char {
@@ -588,12 +626,16 @@ fn convert_molecule(
         }
     };
     for id in &mut state.ui.mol_picker.order {
-        *id = reindex(*id);
+        if let (PickerKind::Molecule(kind), i) = *id {
+            let (kind, i) = reindex((kind, i));
+            *id = (PickerKind::Molecule(kind), i);
+        }
     }
     state.volatile.active_mol = state.volatile.active_mol.map(reindex);
     state.volatile.orbit_center = state.volatile.orbit_center.map(reindex);
 
     if old_type == MolType::Ligand {
+        state.ui.mol_picker.remove_ligand_link(old_i);
         for mol in &mut state.ligands {
             mol.common.copy_for_md = mol
                 .common
@@ -696,7 +738,7 @@ fn project_row(
 }
 
 /// Search, molecule type filters, and sorting, above the molecule rows.
-fn mol_picker_toolbar(p: &mut MolPickerState, present: &[MolType], ui: &mut Ui) {
+fn mol_picker_toolbar(p: &mut MolPickerState, present: &[PickerKind], ui: &mut Ui) {
     // Left-to-right, so the sort stays on the search row when there's room, and wraps otherwise.
     // (A nested right-to-left layout here claims the full row width.)
     ui.horizontal_wrapped(|ui| {
@@ -774,15 +816,15 @@ fn mol_picker_toolbar(p: &mut MolPickerState, present: &[MolType], ui: &mut Ui) 
 
 /// Updates the manual order for molecules opened or closed since the last frame. New molecules
 /// go after the last one of their type (or an earlier type), as they would in the default order.
-fn sync_order(order: &mut Vec<(MolType, usize)>, counts: &[(MolType, usize)]) {
-    let count = |t: MolType| counts.iter().find(|c| c.0 == t).map_or(0, |c| c.1);
+fn sync_order(order: &mut Vec<(PickerKind, usize)>, counts: &[(PickerKind, usize)]) {
+    let count = |t: PickerKind| counts.iter().find(|c| c.0 == t).map_or(0, |c| c.1);
     order.retain(|&(t, i)| i < count(t));
 
     if order.len() == counts.iter().map(|c| c.1).sum::<usize>() {
         return;
     }
 
-    let rank = |t: MolType| MOL_TYPES.iter().position(|&t2| t2 == t);
+    let rank = |t: PickerKind| PICKER_KINDS.iter().position(|&t2| t2 == t);
 
     for &(mol_type, count) in counts {
         for i in 0..count {
@@ -802,7 +844,21 @@ fn sync_order(order: &mut Vec<(MolType, usize)>, counts: &[(MolType, usize)]) {
 
 /// Whether the molecule's name, filename, or any of its identifiers contain the query.
 /// `query` must be lowercase.
-fn matches_search(state: &State, (mol_type, i): (MolType, usize), query: &str) -> bool {
+fn matches_search(state: &State, (kind, i): (PickerKind, usize), query: &str) -> bool {
+    let PickerKind::Molecule(mol_type) = kind else {
+        let set = &state.small_mol_topologies[i];
+        return set
+            .name
+            .as_deref()
+            .unwrap_or("Unnamed set")
+            .to_lowercase()
+            .contains(query)
+            || set
+                .conformers()
+                .iter()
+                .any(|c| c.name.to_lowercase().contains(query));
+    };
+
     let Some(mol) = state.get_mol(mol_type, i) else {
         return false;
     };
@@ -825,7 +881,18 @@ fn matches_search(state: &State, (mol_type, i): (MolType, usize), query: &str) -
 
 /// A molecule's value for numerical sorts. `None` if it has none, e.g. for characterization-based
 /// sorts on molecules other than small ones.
-fn sort_val(state: &State, (mol_type, i): (MolType, usize), sort: MolSort) -> Option<f32> {
+fn sort_val(state: &State, (kind, i): (PickerKind, usize), sort: MolSort) -> Option<f32> {
+    if sort == MolSort::Type {
+        return PICKER_KINDS
+            .iter()
+            .position(|&k| k == kind)
+            .map(|n| n as f32);
+    }
+    let PickerKind::Molecule(mol_type) = kind else {
+        return (sort == MolSort::AtomCount)
+            .then(|| state.small_mol_topologies[i].heavy_atoms().len() as f32);
+    };
+
     let mol = state.get_mol(mol_type, i)?;
     let c = mol.common();
 
@@ -835,7 +902,6 @@ fn sort_val(state: &State, (mol_type, i): (MolType, usize), sort: MolSort) -> Op
     };
 
     Some(match sort {
-        MolSort::Type => MOL_TYPES.iter().position(|&t| t == mol_type)? as f32,
         MolSort::AtomCount => c.atoms.len() as f32,
         MolSort::Weight => c.atomic_weight(),
         MolSort::LogP => char?.log_p,
@@ -844,13 +910,18 @@ fn sort_val(state: &State, (mol_type, i): (MolType, usize), sort: MolSort) -> Op
         MolSort::RotatableBonds => char?.rotatable_bonds.len() as f32,
         MolSort::HBondDonors => char?.h_bond_donor.len() as f32,
         MolSort::HBondAcceptors => char?.h_bond_acceptor.len() as f32,
-        MolSort::Manual | MolSort::Name => return None,
+        MolSort::Manual | MolSort::Name | MolSort::Type => return None,
     })
 }
 
 /// Moves a dragged molecule row before or after another. Rearranging sorted rows starts the
 /// manual order from the sorted one.
-fn move_mol(state: &mut State, dragged: (MolType, usize), target: (MolType, usize), after: bool) {
+fn move_mol(
+    state: &mut State,
+    dragged: (PickerKind, usize),
+    target: (PickerKind, usize),
+    after: bool,
+) {
     if dragged == target {
         return;
     }
@@ -869,14 +940,24 @@ fn move_mol(state: &mut State, dragged: (MolType, usize), target: (MolType, usiz
 }
 
 /// Sorts molecules, starting from their manual order; ties keep it.
-fn sort_mols(state: &State, ids: &mut [(MolType, usize)], sort: MolSort, descending: bool) {
+fn sort_mols(state: &State, ids: &mut [(PickerKind, usize)], sort: MolSort, descending: bool) {
     match sort {
         MolSort::Manual => (),
         MolSort::Name => {
-            ids.sort_by_cached_key(|&(t, i)| match state.get_mol(t, i) {
-                Some(MolGenericRef::Small(m)) => m.common.name(Some(&m.idents)).to_lowercase(),
-                Some(m) => m.common().name(None).to_lowercase(),
-                None => String::new(),
+            ids.sort_by_cached_key(|&(kind, i)| {
+                let PickerKind::Molecule(t) = kind else {
+                    return state.small_mol_topologies[i]
+                        .name
+                        .as_deref()
+                        .unwrap_or("Unnamed set")
+                        .to_lowercase();
+                };
+
+                match state.get_mol(t, i) {
+                    Some(MolGenericRef::Small(m)) => m.common.name(Some(&m.idents)).to_lowercase(),
+                    Some(m) => m.common().name(None).to_lowercase(),
+                    None => String::new(),
+                }
             });
 
             if descending {
@@ -1004,15 +1085,42 @@ pub fn mol_picker(
 
     let mut actions = PickerActions::default();
 
+    if state.volatile.active_mol.is_some() || state.volatile.active_seq.is_some() {
+        state.ui.mol_picker.topologies.active = None;
+    }
+
     let counts = [
-        (MolType::Peptide, state.peptides.len()),
-        (MolType::Ligand, state.ligands.len()),
-        (MolType::Lipid, state.lipids.len()),
-        (MolType::NucleicAcid, state.nucleic_acids.len()),
-        (MolType::Pocket, state.pockets.len()),
+        (PickerKind::Molecule(MolType::Peptide), state.peptides.len()),
+        (PickerKind::Molecule(MolType::Ligand), state.ligands.len()),
+        (PickerKind::Topology, state.small_mol_topologies.len()),
+        (PickerKind::Molecule(MolType::Lipid), state.lipids.len()),
+        (
+            PickerKind::Molecule(MolType::NucleicAcid),
+            state.nucleic_acids.len(),
+        ),
+        (PickerKind::Molecule(MolType::Pocket), state.pockets.len()),
     ];
-    let total: usize = counts.iter().map(|c| c.1).sum();
-    let present: Vec<_> = counts.iter().filter(|c| c.1 > 0).map(|c| c.0).collect();
+    let linked: std::collections::HashSet<_> = state
+        .ui
+        .mol_picker
+        .topologies
+        .ligands
+        .values()
+        .copied()
+        .collect();
+    let total = counts.iter().map(|c| c.1).sum::<usize>() - linked.len();
+    let present: Vec<_> = counts
+        .iter()
+        .filter(|(kind, count)| {
+            *count
+                > if *kind == PickerKind::Molecule(MolType::Ligand) {
+                    linked.len()
+                } else {
+                    0
+                }
+        })
+        .map(|c| c.0)
+        .collect();
 
     let p = &mut state.ui.mol_picker;
     sync_order(&mut p.order, &counts);
@@ -1032,6 +1140,7 @@ pub fn mol_picker(
         .order
         .iter()
         .copied()
+        .filter(|(t, i)| *t != PickerKind::Molecule(MolType::Ligand) || !linked.contains(i))
         .filter(|(t, _)| !p.hidden_types.contains(t))
         .filter(|&id| query.is_empty() || matches_search(state, id, &query))
         .collect();
@@ -1049,15 +1158,36 @@ pub fn mol_picker(
     // A row dropped onto another: (dragged, target, whether to place it after the target).
     let mut dropped = None;
 
-    for &(mol_type, i) in &ids {
-        let row = mol_picker_one(state, ui, redraw, mol_type, i, &mut actions);
+    let mut topology_action = None;
+    for &(kind, i) in &ids {
+        let row = ui
+            .push_id((kind.to_string(), i), |ui| match kind {
+                PickerKind::Molecule(mol_type) => {
+                    mol_picker_one(state, ui, redraw, mol_type, i, &mut actions)
+                }
+                PickerKind::Topology => Some(super::conformer_sets::row(
+                    state,
+                    i,
+                    ui,
+                    &query,
+                    &mut topology_action,
+                )),
+            })
+            .inner;
 
         // Mark where a dragged row will go, and move it there on release.
         if let Some(row) = row
             && let Some((dragged, after)) = row_drop::<DraggedMol>(ui, &row)
         {
-            dropped = Some(((dragged.0, dragged.1), (mol_type, i), after));
+            dropped = Some(((dragged.0, dragged.1), (kind, i), after));
         }
+    }
+
+    if let Some((ligand, set)) = actions.capture {
+        super::conformer_sets::capture(state, ligand, set);
+    }
+    if let Some(action) = topology_action {
+        super::conformer_sets::apply(state, scene, updates, redraw, action);
     }
 
     if let Some((dragged, target, after)) = dropped {

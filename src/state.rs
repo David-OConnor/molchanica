@@ -24,6 +24,7 @@ use dynamics::{
 use egui::{FontId, Galley, Pos2};
 use graphics::{Camera, ControlScheme, GraphicsSettings, InputsCommanded, event::Modifiers};
 use lin_alg::f32::{Quaternion, Vec3};
+use mol_defs::molecules::small::MoleculeSmallTopology;
 use mol_defs::{
     molecules::{
         MolGenericRef, MolGenericRefMut, MolType,
@@ -73,6 +74,9 @@ pub struct State {
     pub ui: StateUi,
     pub volatile: StateVolatile,
     pub peptides: Vec<MoleculePeptide>,
+    /// Similar to `ligands`, but instead, these allow for multiple conformations, which
+    /// can be converted to and from `MoleculeSmall` items in `ligands`.
+    pub small_mol_topologies: Vec<MoleculeSmallTopology>,
     pub ligands: Vec<MoleculeSmall>,
     pub nucleic_acids: Vec<MoleculeNucleicAcid>,
     pub lipids: Vec<MoleculeLipid>,
@@ -140,6 +144,7 @@ impl Default for State {
             publication: Default::default(),
             volatile: StateVolatile::new(),
             peptides: Default::default(),
+            small_mol_topologies: Vec::new(),
             ligands: Default::default(),
             nucleic_acids: Default::default(),
             lipids: Default::default(),
@@ -773,25 +778,90 @@ pub struct StateUi {
     pub na_residue_grouping: ResidueGrouping,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PickerKind {
+    Molecule(MolType),
+    Topology,
+}
+
+impl Display for PickerKind {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Molecule(kind) => Display::fmt(kind, f),
+            Self::Topology => f.write_str("Topology"),
+        }
+    }
+}
+
 /// Search, filters, sorting, and manual order of the sidebar's molecule picker.
 #[derive(Default)]
 pub struct MolPickerState {
     pub search: String,
     /// Molecule types not shown.
-    pub hidden_types: Vec<MolType>,
+    pub hidden_types: Vec<PickerKind>,
     pub sort: MolSort,
     pub sort_descending: bool,
     /// Display order, used by `MolSort::Manual`. Rearranged by dragging rows.
-    pub order: Vec<(MolType, usize)>,
+    pub order: Vec<(PickerKind, usize)>,
+    pub topologies: TopologyPicker,
+}
+
+#[derive(Default, Encode, Decode)]
+pub struct TopologyPicker {
+    pub active: Option<usize>,
+    pub collapsed: HashSet<usize>,
+    /// (Topology, conformer) to its editable scene ligand.
+    pub ligands: HashMap<(usize, usize), usize>,
 }
 
 impl MolPickerState {
     /// Keeps `order` in sync when a molecule is closed: later molecules of its type shift down.
     pub fn on_close(&mut self, mol_type: MolType, i: usize) {
-        self.order.retain(|&id| id != (mol_type, i));
+        if mol_type == MolType::Ligand {
+            self.remove_ligand_link(i);
+        }
+
+        self.remove_row(PickerKind::Molecule(mol_type), i);
+    }
+
+    pub fn remove_ligand_link(&mut self, i: usize) {
+        self.topologies.ligands.retain(|_, ligand| {
+            if *ligand == i {
+                return false;
+            }
+
+            *ligand -= usize::from(*ligand > i);
+            true
+        });
+    }
+
+    pub fn unlink_conformers(&mut self, set: usize, pose: Option<usize>) {
+        self.topologies.ligands = std::mem::take(&mut self.topologies.ligands)
+            .into_iter()
+            .filter_map(|((i, j), k)| match pose {
+                Some(p) if i == set => (j != p).then(|| ((i, j - usize::from(j > p)), k)),
+                None => (i != set).then(|| ((i - usize::from(i > set), j), k)),
+                _ => Some(((i, j), k)),
+            })
+            .collect();
+
+        if pose.is_none() {
+            let shift = |i| (i != set).then(|| i - usize::from(i > set));
+            self.topologies.active = self.topologies.active.and_then(shift);
+            self.topologies.collapsed = self
+                .topologies
+                .collapsed
+                .drain()
+                .filter_map(shift)
+                .collect();
+        }
+    }
+
+    pub fn remove_row(&mut self, kind: PickerKind, i: usize) {
+        self.order.retain(|&id| id != (kind, i));
 
         for (t, j) in &mut self.order {
-            if *t == mol_type && *j > i {
+            if *t == kind && *j > i {
                 *j -= 1;
             }
         }

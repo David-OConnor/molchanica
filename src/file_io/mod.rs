@@ -17,7 +17,7 @@ use std::{
 #[cfg(feature = "adme")]
 use adme::{DatasetTdc, TherapeuticProperties, infer::Infer, infer_therapeutic_props};
 use bio_files::{
-    DensityMap, MmCif, Mol2, Pdbqt, SdfFormat, Xyz,
+    DensityMap, MmCif, Mol2, Mol2ConformerSet, Pdbqt, SdfFormat, Xyz,
     gromacs::gro::{AtomGro, Gro},
     md_params::ForceFieldParams,
     sdf::Sdf,
@@ -79,7 +79,8 @@ enum MolLoad {
     Open,
     InPlace,
     Restore,
-    MdFrame,
+    ExactGeometry,
+    Conformer,
     QcGeometry,
 }
 
@@ -585,7 +586,7 @@ pub(in crate::file_io) fn load_peptide(
     state.volatile.flags.ss_mesh_created = false;
     state.volatile.flags.sas_mesh_created = false;
 
-    let centroid = mol.common.centroid();
+    let centroid = cam::molecule_center(&MolGenericRef::Peptide(&mol)).into();
     let ident = mol.common.ident.clone();
     let peptide_i = state.peptides.len();
     state.peptides.push(mol);
@@ -654,6 +655,10 @@ impl State {
         }
 
         match ext.as_str() {
+            "mol2c" => {
+                let set = Mol2ConformerSet::load(path)?.try_into()?;
+                self.small_mol_topologies.push(set);
+            }
             "mcproj" => crate::project::load(self, scene, engine_updates, path)?,
             // The cif branch here also handles 2fo-fc mmCIF files.
             // Note: `mol` is ChEBI's SDF; same or similar in most or all cases?
@@ -726,6 +731,30 @@ impl State {
 
         self.ui.popup.quantum_chem = true;
         handle_success(&mut self.ui, message);
+
+        Ok(())
+    }
+
+    /// Import a pose at its file coordinates and protonation state.
+    pub(crate) fn import_conformer(&mut self, set: usize, path: &Path) -> io::Result<()> {
+        let ext = path.extension().unwrap_or_default().to_ascii_lowercase();
+        let mut mol: MoleculeSmall = match ext.to_str() {
+            Some("sdf" | "mol") => Sdf::load(path)?.try_into()?,
+            Some("mol2") => Mol2::load(path)?.try_into()?,
+            Some("xyz") => MoleculeSmall::from_xyz(Xyz::load(path)?, path)?,
+            _ => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "Expected SDF, Mol2, or XYZ",
+                ));
+            }
+        };
+        mol.common.update_path(path);
+
+        self.small_mol_topologies
+            .get_mut(set)
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "Conformer set is closed"))?
+            .add_conformer(&mol)?;
 
         Ok(())
     }
@@ -1336,10 +1365,19 @@ impl State {
         scene: &mut Scene,
         updates: &mut EngineUpdates,
     ) {
-        let mut molecule = MoleculeSmall {
+        let molecule = MoleculeSmall {
             common: mol,
             ..Default::default()
         };
+        self.load_exact_ligand(molecule, scene, updates);
+    }
+
+    pub(crate) fn load_exact_ligand(
+        &mut self,
+        mut molecule: MoleculeSmall,
+        scene: &mut Scene,
+        updates: &mut EngineUpdates,
+    ) {
         molecule.update_characterization();
 
         self.load_mol_to_state_inner(
@@ -1347,8 +1385,38 @@ impl State {
             scene,
             updates,
             None,
-            MolLoad::MdFrame,
+            MolLoad::ExactGeometry,
         );
+    }
+
+    /// Use one scene ligand for this conformer's camera, visibility, and MD controls.
+    pub(crate) fn conformer_ligand(
+        &mut self,
+        set: usize,
+        pose: usize,
+        visibility: mol_defs::molecules::common::MolVisibility,
+        scene: &mut Scene,
+        updates: &mut EngineUpdates,
+    ) -> io::Result<usize> {
+        if let Some(&i) = self.ui.mol_picker.topologies.ligands.get(&(set, pose)) {
+            return Ok(i);
+        }
+
+        let mut mol = self.small_mol_topologies[set].to_molecule(pose)?;
+        mol.common.visibility = visibility;
+        mol.update_characterization();
+
+        let i = self.ligands.len();
+        self.load_mol_to_state_inner(
+            MoleculeGeneric::Small(mol),
+            scene,
+            updates,
+            None,
+            MolLoad::Conformer,
+        );
+        self.ui.mol_picker.topologies.ligands.insert((set, pose), i);
+
+        Ok(i)
     }
 
     /// Add a molecule parsed by the startup worker without repeatedly rebuilding all render
@@ -1402,7 +1470,7 @@ impl State {
                 if mode == MolLoad::QcGeometry {
                     mol.common.is_2d = mol.common.posits_are_2d();
                     place_mol_in_view(&mut mol.common, self, &scene.camera);
-                } else if mode != MolLoad::MdFrame {
+                } else if !matches!(mode, MolLoad::ExactGeometry | MolLoad::Conformer) {
                     // Before adding hydrogens: they're placed in 3D, even around flat atoms.
                     mol.common.is_2d = mol.common.posits_are_2d();
                     complete_small_molecule_hydrogens(&mut mol.common);
@@ -1529,6 +1597,10 @@ impl State {
 
         if draw_now {
             updates.entities.push_class(entity_class);
+        }
+
+        if mode == MolLoad::Conformer {
+            return;
         }
 
         self.volatile.active_mol = Some((mol_type, mol_i));
@@ -1756,6 +1828,9 @@ pub struct FileDialogs {
     pub save: FileDialog,
     pub project_load: FileDialog,
     pub project_save: FileDialog,
+    pub conformer_import: Option<(usize, FileDialog)>,
+    pub conformer_save: FileDialog,
+    pub conformer_save_source: Option<Mol2ConformerSet>,
     /// This is for selecting a folder containing molecule files. This is for workflows that don't involve
     /// a database. Note: Currently unused and being deprecated in favor of databases (e.g. Parquet)
     pub screening: FileDialog,
@@ -1792,8 +1867,8 @@ impl Default for FileDialogs {
         let parquet_descrip = "Parquet mol DB".to_owned();
 
         let mut exts_all = vec![
-            "mcproj", "cif", "mol", "mol2", "sdf", "xyz", "pdbqt", "gro", "map", "mtz", "frcmod",
-            "dat", "prmtop", "pmp", "parquet", "trr", "xtc", "dcd", "mdp",
+            "mcproj", "cif", "mol", "mol2", "mol2c", "sdf", "xyz", "pdbqt", "gro", "map", "mtz",
+            "frcmod", "dat", "prmtop", "pmp", "parquet", "trr", "xtc", "dcd", "mdp",
         ];
         exts_all.extend(sequence::seq_exts_open());
         exts_all.extend(["cube", "cub"]);
@@ -1813,7 +1888,7 @@ impl Default for FileDialogs {
             )
             .add_file_filter_extensions(
                 "Molecule (small)",
-                vec!["mol", "mol2", "sdf", "xyz", "pdbqt", "prmtop"],
+                vec!["mol", "mol2", "mol2c", "sdf", "xyz", "pdbqt", "prmtop"],
             )
             .add_file_filter_extensions("GROMACS molecule input", vec!["gro"])
             .add_file_filter_extensions("Protein (CIF)", vec!["cif"])
@@ -1909,6 +1984,12 @@ impl Default for FileDialogs {
         Self {
             load,
             save,
+            conformer_import: None,
+            conformer_save: FileDialog::new()
+                .title("Save conformer set")
+                .add_save_extension("Mol2 conformer set", "mol2c")
+                .default_save_extension("Mol2 conformer set"),
+            conformer_save_source: None,
             project_load: FileDialog::with_config(
                 FileDialogConfig::default()
                     .add_file_filter_extensions("Molchanica project", vec!["mcproj"]),

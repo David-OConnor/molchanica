@@ -14,7 +14,7 @@ use lin_alg::f64::Vec3;
 use mol_defs::molecules::MolType;
 
 use crate::{
-    cam::{self, MolCameraTarget, move_cam_to_mol},
+    cam,
     selection::expression,
     state::State,
     superposition::{
@@ -454,15 +454,7 @@ fn frame_reference(
         }
         Kind::Small => {
             state.volatile.active_mol = Some((MolType::Ligand, r));
-            move_cam_to_mol(
-                MolCameraTarget::new(&state.ligands[r].common, (MolType::Ligand, r)),
-                &mut state.ui.cam_snapshot,
-                scene,
-                &mut state.volatile.orbit_center,
-                Vec3::new_zero(),
-                updates,
-            );
-            cam::set_fog(state, &mut scene.camera);
+            cam::move_cam_to_active_mol(state, scene, Vec3::new_zero(), updates);
         }
     }
 }

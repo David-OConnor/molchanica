@@ -227,7 +227,6 @@ pub(super) fn show(
     let before = Pose::capture(state, mode);
     let mut mobile = state.active_mol_mut().unwrap();
     mobile.common_mut().atom_posits = placement.positions;
-    let center = mobile.common().centroid().into();
 
     if let (Some(before), Some(after)) = (before, Pose::capture(state, mode)) {
         state.volatile.history.push(Operation::Pose {
@@ -239,10 +238,6 @@ pub(super) fn show(
 
     redraw.set(source.0);
     state.to_save.save_flag = true;
-    state.volatile.orbit_center = Some(source);
-    if let Some(pivot) = scene.input_settings.control_scheme.orbit_center_mut() {
-        *pivot = center;
-    }
     cam::frame_mol(state, scene, source, updates);
     cam::set_fog(state, &mut scene.camera);
 

@@ -1528,12 +1528,17 @@ impl ToolWindow {
                     "All raw results are retained on disk."
                 };
 
+                self.results_heading =
+                    Some(if result.details["cancelled"].as_bool() == Some(true) {
+                        "Run cancelled"
+                    } else {
+                        "Run complete"
+                    });
                 self.results.push((self.tool, result, Some(elapsed)));
                 self.selected_result = self.results.len() - 1;
                 self.preview = first.as_ref().map(|path| preview_text(path));
                 self.selected_file = first;
                 self.message = Some(message.into());
-                self.results_heading = Some("Run complete");
             }
             JobResult::Run(Err(error)) | JobResult::Install(Err(error)) => self.error = Some(error),
             JobResult::Install(Ok(())) => self.message = Some("Installation completed.".into()),

@@ -313,6 +313,14 @@ fn ident_row(ident_type: impl Display, ident: String, long: bool, ui: &mut Ui) {
     });
 }
 
+pub(super) fn element_text_color(element: Element) -> Color32 {
+    if element == Element::Nitrogen {
+        return Color32::from_rgb(110, 110, 255);
+    }
+
+    color_egui_from_f32(element.color())
+}
+
 /// A SMILES identifier row, color-coded per character for readability.
 fn draw_smiles(v: &str, ui: &mut Ui) {
     // Wrap long identifiers instead of expanding the containing panel.
@@ -327,14 +335,7 @@ fn draw_smiles(v: &str, ui: &mut Ui) {
             let mut encoded = [0; 4];
             let ch_text = ch.encode_utf8(&mut encoded);
             let mut color = match Element::from_letter(ch_text) {
-                Ok(element) => {
-                    // Lighter color; N is otherwise too dark.
-                    if element == Element::Nitrogen {
-                        Color32::from_rgb(110, 110, 255)
-                    } else {
-                        color_egui_from_f32(element.color())
-                    }
-                }
+                Ok(element) => element_text_color(element),
                 _ => Color32::GRAY,
             };
 
@@ -383,6 +384,35 @@ pub fn update_file_dialogs(
     state.volatile.dialogs.save_gro.update(ctx);
     state.volatile.dialogs.save_seq.update(ctx);
     crate::ui::wavefunction::update_save_dialog(state, ctx);
+    if let Some((_, dialog)) = &mut state.volatile.dialogs.conformer_import {
+        dialog.update(ctx);
+        if !matches!(dialog.state(), egui_file_dialog::DialogState::Open)
+            && let Some((i, mut dialog)) = state.volatile.dialogs.conformer_import.take()
+            && let Some(path) = dialog.take_picked()
+        {
+            state.import_conformer(i, &path)?;
+            handle_success(
+                &mut state.ui,
+                format!("Imported conformer from {}", path.display()),
+            );
+        }
+    }
+
+    let dialogs = &mut state.volatile.dialogs;
+    dialogs.conformer_save.update(ctx);
+    if !matches!(
+        dialogs.conformer_save.state(),
+        egui_file_dialog::DialogState::Open
+    ) && let Some(set) = dialogs.conformer_save_source.take()
+        && let Some(path) = dialogs.conformer_save.take_picked()
+    {
+        crate::file_io::managed_mols::write_atomically(&path, |temp| set.save(temp))?;
+        handle_success(
+            &mut state.ui,
+            format!("Saved conformer set to {}", path.display()),
+        );
+    }
+
     state.volatile.dialogs.ff_params.update(ctx);
     state.volatile.dialogs.project_load.update(ctx);
     state.volatile.dialogs.project_save.update(ctx);
@@ -780,9 +810,8 @@ pub(crate) fn finish_session_restore(
         }
     }
 
-    reset_orbit_center(state, scene);
-
     if !project_restored {
+        reset_orbit_center(state, scene);
         reset_camera(state, scene, updates, VIEW_DIR_FRONT);
     }
 

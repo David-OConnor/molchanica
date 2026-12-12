@@ -22,7 +22,7 @@ use mol_defs::{
         nucleic_acid::{MoleculeNucleicAcid, NucleicAcidType},
         peptide::MoleculePeptide,
         pocket::Pocket,
-        small::MoleculeSmall,
+        small::{MoleculeSmall, MoleculeSmallTopology},
     },
     screening::pharmacophore::{
         FeatureRelation, Motion, Pharmacophore, PharmacophoreFeatType, PharmacophoreFeature,
@@ -40,7 +40,7 @@ use crate::{
     prefs::OpenType,
     reflection::{DensityDisplay, DensityGrid, DensityMapView},
     selection::expression,
-    state::{CamSnapshot, OperatingMode, State},
+    state::{CamSnapshot, OperatingMode, PickerKind, State, TopologyPicker},
     util::{RedrawFlags, close_mol},
 };
 
@@ -55,6 +55,9 @@ const NAMED_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x06";
 const META_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x07";
 /// Adds active-site residues.
 const ACTIVE_SITE_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x08";
+const CONFORMER_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x09";
+const TOPOLOGY_PICKER_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x0a";
+const TOPOLOGY_KIND: u8 = 6;
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// The open project: last opened or saved.
@@ -1434,7 +1437,15 @@ pub fn save(state: &mut State, scene: &Scene, path: &Path) -> io::Result<()> {
             .mol_picker
             .order
             .iter()
-            .map(|&(k, i)| (kind_byte(k), i))
+            .map(|&(k, i)| {
+                (
+                    match k {
+                        PickerKind::Topology => TOPOLOGY_KIND,
+                        PickerKind::Molecule(kind) => kind_byte(kind),
+                    },
+                    i,
+                )
+            })
             .collect(),
     };
 
@@ -1445,6 +1456,21 @@ pub fn save(state: &mut State, scene: &Scene, path: &Path) -> io::Result<()> {
     bytes.extend(bincode::encode_to_vec(&meta, cfg).map_err(invalid)?);
     bytes.extend(bincode::encode_to_vec(&active_sites, cfg).map_err(invalid)?);
 
+    let mut sets = Vec::new();
+    for topology in &state.small_mol_topologies {
+        let mut data = Vec::new();
+        topology.to_mol2_set()?.write_to(&mut data)?;
+        sets.push(String::from_utf8(data).map_err(invalid)?);
+    }
+    let magic = if sets.is_empty() {
+        ACTIVE_SITE_MAGIC
+    } else {
+        bytes.extend(bincode::encode_to_vec(sets, cfg).map_err(invalid)?);
+        bytes
+            .extend(bincode::encode_to_vec(&state.ui.mol_picker.topologies, cfg).map_err(invalid)?);
+        TOPOLOGY_PICKER_MAGIC
+    };
+
     if bytes.len() as u64 > MAX_BYTES {
         return Err(invalid("Project exceeds 1 GiB"));
     }
@@ -1454,7 +1480,7 @@ pub fn save(state: &mut State, scene: &Scene, path: &Path) -> io::Result<()> {
             .write(true)
             .create_new(true)
             .open(&temporary)?;
-        file.write_all(ACTIVE_SITE_MAGIC)?;
+        file.write_all(magic)?;
         let mut encoder = GzEncoder::new(file, Compression::default());
         encoder.write_all(&bytes)?;
         encoder.finish()?.sync_all()?;
@@ -1509,6 +1535,8 @@ pub fn load(
 
 /// A project read and validated, but not applied. Built off the UI thread at startup.
 pub(crate) struct Loaded {
+    conformer_sets: Vec<MoleculeSmallTopology>,
+    topology_picker: TopologyPicker,
     mols: RestoredMols,
     volumes: crate::volume::Volumes,
     wavefunctions: Vec<crate::wavefunction::Item>,
@@ -1538,6 +1566,8 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
         NAMED_MAGIC,
         META_MAGIC,
         ACTIVE_SITE_MAGIC,
+        CONFORMER_MAGIC,
+        TOPOLOGY_PICKER_MAGIC,
     ]
     .contains(&magic.as_slice())
     {
@@ -1555,7 +1585,9 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
         bincode::config::standard().with_limit::<1073741824>(),
     )
     .map_err(invalid)?;
-    let has_active_site = magic == ACTIVE_SITE_MAGIC;
+    let has_picker = magic == TOPOLOGY_PICKER_MAGIC;
+    let has_conformers = magic == CONFORMER_MAGIC || has_picker;
+    let has_active_site = magic == ACTIVE_SITE_MAGIC || has_conformers;
     let has_meta = magic == META_MAGIC || has_active_site;
     let named = magic == NAMED_MAGIC || has_meta;
     let has_orbitals = magic == ORBITAL_MAGIC || named;
@@ -1644,7 +1676,33 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
     } else {
         (vec![Vec::new(); project.molecules.len()], 0)
     };
-    if offset + active_site_bytes != bytes.len() {
+    let offset = offset + active_site_bytes;
+    let mut conformer_sets = Vec::new();
+    let set_bytes = if has_conformers {
+        let (files, consumed): (Vec<String>, _) = bincode::decode_from_slice(
+            &bytes[offset..],
+            bincode::config::standard().with_limit::<1073741824>(),
+        )
+        .map_err(invalid)?;
+        for file in files {
+            conformer_sets.push(bio_files::Mol2ConformerSet::new(&file)?.try_into()?);
+        }
+
+        consumed
+    } else {
+        0
+    };
+    let offset = offset + set_bytes;
+    let (topology_picker, picker_bytes): (TopologyPicker, _) = if has_picker {
+        bincode::decode_from_slice(
+            &bytes[offset..],
+            bincode::config::standard().with_limit::<1073741824>(),
+        )
+        .map_err(invalid)?
+    } else {
+        Default::default()
+    };
+    if offset + picker_bytes != bytes.len() {
         return Err(invalid("Trailing project data"));
     }
     if active_sites.len() != project.molecules.len() {
@@ -1665,6 +1723,28 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
     for (molecule, active_site) in project.molecules.into_iter().zip(&active_sites) {
         molecule.restore(&mut restored, active_site)?;
     }
+    let mut linked = HashSet::new();
+    for (&(set, pose), &ligand) in &topology_picker.ligands {
+        if !conformer_sets
+            .get(set)
+            .is_some_and(|t: &MoleculeSmallTopology| pose < t.conformers().len())
+            || ligand >= restored.ligands.len()
+            || !linked.insert(ligand)
+        {
+            return Err(invalid("Invalid conformer scene ligand"));
+        }
+    }
+    if topology_picker
+        .active
+        .is_some_and(|i| i >= conformer_sets.len())
+        || topology_picker
+            .collapsed
+            .iter()
+            .any(|&i| i >= conformer_sets.len())
+    {
+        return Err(invalid("Invalid sidebar topology index"));
+    }
+
     // Saved trajectories refer to the original atom counts.
     if project.frames.is_empty() {
         for peptide in &mut restored.peptides {
@@ -1720,6 +1800,8 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
 
     Ok(Loaded {
         mols: restored,
+        conformer_sets,
+        topology_picker,
         volumes,
         wavefunctions,
         density_maps,
@@ -1847,6 +1929,8 @@ pub(crate) fn apply(
 ) {
     let Loaded {
         mols: restored,
+        conformer_sets,
+        topology_picker,
         volumes,
         wavefunctions,
         density_maps,
@@ -1863,6 +1947,9 @@ pub(crate) fn apply(
 
     state.peptides = restored.peptides;
     state.ligands = restored.ligands;
+    state.volatile.dialogs.conformer_import = None;
+    state.small_mol_topologies = conformer_sets;
+    state.ui.mol_picker.topologies = topology_picker;
     state.nucleic_acids = restored.nucleic_acids;
     state.lipids = restored.lipids;
     state.pockets = restored.pockets;
@@ -1933,8 +2020,17 @@ pub(crate) fn apply(
 
     let mut order = Vec::new();
     for (k, i) in meta.mol_order {
-        let Ok(k) = kind_from(k) else { continue };
-        if state.get_mol(k, i).is_some() && !order.contains(&(k, i)) {
+        let k = if k == TOPOLOGY_KIND && i < state.small_mol_topologies.len() {
+            PickerKind::Topology
+        } else if let Ok(kind) = kind_from(k)
+            && state.get_mol(kind, i).is_some()
+        {
+            PickerKind::Molecule(kind)
+        } else {
+            continue;
+        };
+
+        if !order.contains(&(k, i)) {
             order.push((k, i));
         }
     }
@@ -1950,7 +2046,7 @@ pub(crate) fn apply(
     scene.camera.position = camera.position;
     scene.camera.orientation = camera.orientation;
     scene.camera.far = camera.far;
-    appearance.apply(state, scene, updates);
+    appearance.apply_view(state, scene, updates);
     state.ui.inspection.colors = state.to_save.inspection.colors.clone();
     state.ui.inspection.charge_palette = state.to_save.inspection.charge_palette;
     state.ui.inspection.solid_colors = state.to_save.inspection.solid_colors.clone();
@@ -1975,6 +2071,15 @@ pub fn close(
     if state.volatile.operating_mode != OperatingMode::Primary {
         return Err(invalid("Finish molecule editing before closing a project"));
     }
+
+    state.volatile.dialogs.conformer_import = None;
+    state.small_mol_topologies.clear();
+    state.ui.mol_picker.topologies = Default::default();
+    state
+        .ui
+        .mol_picker
+        .order
+        .retain(|(kind, _)| *kind != PickerKind::Topology);
 
     // Last first, so earlier indices stay valid.
     let mols: Vec<_> = expression::objects(state)
