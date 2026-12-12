@@ -84,6 +84,13 @@ enum MolLoad {
     QcGeometry,
 }
 
+pub(crate) fn is_xyz_geometry(mol: &MoleculeCommon) -> bool {
+    mol.path
+        .as_deref()
+        .and_then(Path::extension)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xyz"))
+}
+
 fn complete_small_molecule_hydrogens(mol: &mut MoleculeCommon) {
     if mol
         .bonds
@@ -1467,7 +1474,12 @@ impl State {
                 load_peptide(self, scene, m, updates, draw_now)
             }
             MoleculeGeneric::Small(mut mol) => {
-                if mode == MolLoad::QcGeometry {
+                if matches!(mode, MolLoad::Open | MolLoad::Restore) && is_xyz_geometry(&mol.common)
+                {
+                    // XYZ bonds are inferred. Keep the file's atoms and coordinates for QC restarts.
+                    mol.common.is_2d = mol.common.posits_are_2d();
+                    mol.update_characterization();
+                } else if mode == MolLoad::QcGeometry {
                     mol.common.is_2d = mol.common.posits_are_2d();
                     place_mol_in_view(&mut mol.common, self, &scene.camera);
                 } else if !matches!(mode, MolLoad::ExactGeometry | MolLoad::Conformer) {

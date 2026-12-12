@@ -675,6 +675,7 @@ fn handle_request(
             let params = &state.ui.tool_windows.quantum_chem().orca.params;
             let prepare_mm = orca_geometry
                 && geometry.is_ok()
+                && !regions.standalone_xyz
                 && params.task == crate::quantum_chem::orca::OrcaTask::Qmmm
                 && !params.qm_surff()
                 && (params.qmmm_ff.trim().is_empty() || params.qmmm_ff == "system.ORCAFF.prms");
