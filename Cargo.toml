@@ -50,8 +50,12 @@ ureq = "3.6"
 # Rust-native quantum chemistry libraries here
 # Native HF, DFT, MP2, and coupled cluster, for the quantum chemistry window.
 hartree = "0.2.3"
-# Native Hartree–Fock and MP2, for the quantum chemistry window. Pre-release, so pinned.
-rustiq-chem-core = "=0.1.0-beta.2"
+
+# Native Hartree–Fock and MP2, for the quantum chemistry window.
+# Temporarily testing cooperative cancellation from RustiQ's develop branch.
+#rustiq-chem-core = "=0.1.0-beta.2"
+rustiq-chem-core = { git = "https://github.com/mveril/RustiQ", branch = "develop" }
+
 ## Experimental / no crate yet. GPU-enabled alternative to axtb (And xTB)
 # Not ready yet; wait for a release
 #tb = { git = "https://github.com/atomag/tb.rs/" }

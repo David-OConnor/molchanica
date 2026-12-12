@@ -26,6 +26,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use rustiq_core::cancellation::{CancellationToken, CancellationTokenSource};
+
 use super::registry::Tool;
 
 /// A scratch directory for one tool run, removed when dropped.
@@ -121,22 +123,33 @@ impl Drop for ToolWorkspace {
 /// for tools that write their output there as they go.
 #[derive(Clone, Debug, Default)]
 pub struct RunControl {
-    cancel_requested: Arc<AtomicBool>,
+    cancellation: Arc<RunCancellation>,
     note: Arc<Mutex<Option<String>>>,
     directory: Arc<Mutex<Option<PathBuf>>>,
 }
 
+#[derive(Debug, Default)]
+struct RunCancellation {
+    requested: AtomicBool,
+    rustiq: CancellationTokenSource,
+}
+
 impl RunControl {
     pub fn cancel(&self) {
-        self.cancel_requested.store(true, Ordering::Release);
+        self.cancellation.requested.store(true, Ordering::Release);
+        self.cancellation.rustiq.cancel();
     }
 
     pub fn is_abort_requested(&self) -> bool {
-        self.cancel_requested.load(Ordering::Acquire)
+        self.cancel_flag().load(Ordering::Acquire)
     }
 
     pub(crate) fn cancel_flag(&self) -> &AtomicBool {
-        &self.cancel_requested
+        &self.cancellation.requested
+    }
+
+    pub(crate) fn rustiq_token(&self) -> CancellationToken<'_> {
+        self.cancellation.rustiq.token()
     }
 
     pub fn set_note(&self, note: impl Into<String>) {

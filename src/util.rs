@@ -261,13 +261,9 @@ pub fn orbit_center(state: &State) -> Vec3F32 {
                     return sum / points.len() as f32;
                 }
             }
-            Selection::AtomPeptide(i) => {
-                if let Some(mol) = state
-                    .peptide_for_tools_i()
-                    .and_then(|i| state.peptides.get(i))
-                    && let Some(p) = mol.common.atom_posits.get(*i)
-                {
-                    return (*p).into();
+            Selection::AtomPeptide(_) | Selection::Residue(_) | Selection::Residues(_) => {
+                if let Some(p) = state.selected_target() {
+                    return p.into();
                 }
             }
             Selection::AtomLig((i_mol, i_atom)) => {
@@ -321,46 +317,6 @@ pub fn orbit_center(state: &State) -> Vec3F32 {
                         return ZERO;
                     }
                 };
-            }
-            Selection::Residue(i) => {
-                if let Some(mol) = state
-                    .peptide_for_tools_i()
-                    .and_then(|i| state.peptides.get(i))
-                {
-                    match mol.residues.get(*i) {
-                        Some(res) => {
-                            match mol.common.atom_posits.get(match res.atoms.first() {
-                                Some(a) => *a, // todo: What?
-                                None => return ZERO,
-                            }) {
-                                Some(p) => return (*p).into(),
-                                None => return ZERO,
-                            }
-                        }
-                        None => return ZERO,
-                    }
-                }
-            }
-            Selection::Residues(idxs) => {
-                if let Some(mol) = state
-                    .peptide_for_tools_i()
-                    .and_then(|i| state.peptides.get(i))
-                    && !idxs.is_empty()
-                {
-                    // DRY with single Residue branch.
-                    match mol.residues.get(idxs[0]) {
-                        Some(res) => {
-                            match mol.common.atom_posits.get(match res.atoms.first() {
-                                Some(a) => *a, // todo: What?
-                                None => return ZERO,
-                            }) {
-                                Some(p) => return (*p).into(),
-                                None => return ZERO,
-                            }
-                        }
-                        None => return ZERO,
-                    }
-                }
             }
             Selection::AtomsPeptide(is) => {
                 if let Some(mol) = state
@@ -454,7 +410,7 @@ pub fn orbit_center(state: &State) -> Vec3F32 {
     };
 
     match state.get_mol(*mol_type, *i) {
-        Some(m) => m.common().centroid().into(),
+        Some(m) => crate::cam::molecule_center(&m),
         None => ZERO,
     }
 }

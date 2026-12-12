@@ -50,7 +50,7 @@ use crate::{
 // todo: Use what you like from [Maestro's](https://www.youtube.com/watch?v=JpOOI5qyTXU&list=PL3dxdlKx_PccSO0YWKJqUx6lfQRyvyyG0&index=6)
 
 // These are in ps.
-const DT_MIN: f32 = 0.00001;d
+const DT_MIN: f32 = 0.00001;
 const DT_MAX: f32 = 0.0001;
 
 // Atom serial number labels, drawn over each atom when "SN" is enabled. Cyan: distinct from the

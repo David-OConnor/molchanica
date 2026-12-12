@@ -1293,6 +1293,40 @@ impl SceneState {
     }
 
     pub fn apply(&self, state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates) {
+        state.volatile.active_mol = self.active.as_ref().and_then(|key| {
+            expression::objects(state)
+                .iter()
+                .find(|(_, _, m)| expression::object_key(m) == *key)
+                .map(|(kind, index, _)| (*kind, *index))
+        });
+
+        let objects: Vec<_> = expression::objects(state)
+            .iter()
+            .map(|(t, i, m)| (*t, *i, expression::object_key(m)))
+            .collect();
+        for (kind, index, key) in objects {
+            if let Some((_, visible, chains)) = self.objects.iter().find(|(k, _, _)| *k == key)
+                && let Some(mut mol) = state.get_mol_mut(kind, index)
+            {
+                mol.common_mut().visibility = crate::project::vis_from_byte(*visible);
+                if let mol_defs::molecules::MolGenericRefMut::Peptide(p) = mol {
+                    for (chain, visible) in p.chains.iter_mut().zip(chains) {
+                        chain.visible = *visible;
+                    }
+                }
+            }
+        }
+
+        self.apply_view(state, scene, updates);
+    }
+
+    /// Projects already restore molecule visibility and selection by index.
+    pub(crate) fn apply_view(
+        &self,
+        state: &mut State,
+        scene: &mut Scene,
+        updates: &mut EngineUpdates,
+    ) {
         state.to_save.graphics = self.graphics.restore(&state.to_save.graphics);
         state.graphics_settings = state.to_save.graphics.to_engine();
         updates.graphics_settings = Some(state.graphics_settings.clone());
@@ -1312,12 +1346,7 @@ impl SceneState {
             _ => mol_defs::sfc_mesh::MeshColoring::Solid,
         };
         state.ui.orbit_selected_atom = self.orbit_selected;
-        state.volatile.active_mol = self.active.as_ref().and_then(|key| {
-            expression::objects(state)
-                .iter()
-                .find(|(_, _, m)| expression::object_key(m) == *key)
-                .map(|(kind, index, _)| (*kind, *index))
-        });
+        state.volatile.orbit_center = state.volatile.active_mol;
         if let Some((MolType::Peptide, i)) = state.volatile.active_mol {
             state.volatile.active_peptide = Some(i);
         }
@@ -1352,22 +1381,6 @@ impl SceneState {
             OrbitState::ArcLocked(center) => ControlScheme::ArcLocked { center },
         };
         crate::cam::level_horizon(scene);
-        let objects: Vec<_> = expression::objects(state)
-            .iter()
-            .map(|(t, i, m)| (*t, *i, expression::object_key(m)))
-            .collect();
-        for (kind, index, key) in objects {
-            if let Some((_, visible, chains)) = self.objects.iter().find(|(k, _, _)| *k == key)
-                && let Some(mut mol) = state.get_mol_mut(kind, index)
-            {
-                mol.common_mut().visibility = crate::project::vis_from_byte(*visible);
-                if let mol_defs::molecules::MolGenericRefMut::Peptide(p) = mol {
-                    for (chain, visible) in p.chains.iter_mut().zip(chains) {
-                        chain.visible = *visible;
-                    }
-                }
-            }
-        }
         state.ui.selection = expression::evaluate(state, &self.selection)
             .map(Selection::Atoms)
             .unwrap_or(Selection::None);

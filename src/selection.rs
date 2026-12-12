@@ -1858,10 +1858,10 @@ impl State {
             | Selection::AtomsPeptide(_)
             | Selection::Residue(_)
             | Selection::Residues(_) => {
-                return self
-                    .peptide_for_tools()?
-                    .get_sel_atom(&self.ui.selection)
-                    .map(|atom| atom.posit);
+                let peptide = self.peptide_for_tools()?;
+                let i = peptide.sel_atom_index(&self.ui.selection)?;
+
+                return peptide.common.atom_posits.get(i).copied();
             }
             Selection::AtomLig(indices) => (MolType::Ligand, *indices),
             Selection::AtomNucleicAcid(indices) => (MolType::NucleicAcid, *indices),
@@ -1881,20 +1881,31 @@ impl State {
 /// Resolving a selection to a specific atom. `MoleculePeptide` is defined in `mol_defs`, which has
 /// no notion of what the user has selected, so this hangs off an extension trait here.
 pub trait SelAtom {
-    fn get_sel_atom(&self, sel: &Selection) -> Option<&Atom>;
+    fn sel_atom_index(&self, sel: &Selection) -> Option<usize>;
 }
 
 impl SelAtom for MoleculePeptide {
     /// If a residue, get the alpha C. If multiple, get an arbitrary one.
     /// todo: Make this work for non-peptides.
-    fn get_sel_atom(&self, sel: &Selection) -> Option<&Atom> {
-        match sel {
-            Selection::AtomPeptide(i) => self.common.atoms.get(*i),
-            Selection::Residue(i) => self.get_res_sel_atom(*i),
-            Selection::AtomsPeptide(is) => self.common.atoms.get(*is.first()?),
-            Selection::Residues(is) => self.get_res_sel_atom(*is.first()?),
-            Selection::None => None,
-            _ => None, // Bonds
-        }
+    fn sel_atom_index(&self, sel: &Selection) -> Option<usize> {
+        let res_i = match sel {
+            Selection::AtomPeptide(i) => return Some(*i),
+            Selection::AtomsPeptide(is) => return is.first().copied(),
+            Selection::Residue(i) => *i,
+            Selection::Residues(is) => *is.first()?,
+            _ => return None,
+        };
+        let atoms = &self.residues.get(res_i)?.atoms;
+
+        atoms
+            .iter()
+            .copied()
+            .find(|&i| {
+                self.common
+                    .atoms
+                    .get(i)
+                    .is_some_and(|a| a.role == Some(AtomRole::C_Alpha))
+            })
+            .or_else(|| atoms.first().copied())
     }
 }

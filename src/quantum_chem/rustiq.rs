@@ -20,8 +20,9 @@ use na_seq::Element;
 use rustiq_core::{
     basis::{BasisFile, BasisId},
     calculation::{
-        AnyHfSolution, CalculationBuilder, CalculationEvent, CalculationExecution, HfOutcome,
-        MoCoefficients, OrbitalEnergies, PreparedCalculation, Restricted, ScfSetupStep,
+        AnyHfSolution, CalculationBuilder, CalculationError, CalculationEvent,
+        CalculationExecution, ExecutionContext, HfOutcome, MoCoefficients, OrbitalEnergies,
+        PreparedCalculation, Restricted, ScfSetupStep,
     },
     config::{
         DensityGuessConfig, DiisSize, DistributionConfig, GuessPerturbationConfig, HfConfig,
@@ -46,7 +47,7 @@ use crate::{
     },
 };
 
-/// The manual for the RustiQ version we use.
+/// The released RustiQ manual.
 pub const DOCS: &str = "https://mveril.github.io/RustiQ/v0.1.0-beta.2";
 /// The Basis Set Exchange, which basis sets are downloaded from.
 pub const BSE: &str = "https://www.basissetexchange.org";
@@ -121,7 +122,7 @@ pub const BASIS_SETS: &[Choice] = &[
     basis("aug-cc-pvtz", "aug-cc-pVTZ", "Dunning", "Large. Slow."),
     basis("def2-svp", "def2-SVP", "Karlsruhe", "Double-zeta, polarized."),
     basis("def2-svpd", "def2-SVPD", "Karlsruhe", "def2-SVP with diffuse functions."),
-    basis("def2-tzvp", "def2-TZVP", "Karlsruhe", "Triple-zeta, polarized. RustiQ cannot use its spherical f shells on C, N, or O."),
+    basis("def2-tzvp", "def2-TZVP", "Karlsruhe", "Triple-zeta, polarized."),
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -1034,9 +1035,6 @@ impl RustiqJob {
     }
 }
 
-/// Unwinds a run the user aborted, from RustiQ's progress callback.
-struct Cancelled;
-
 /// RustiQ's output as it goes: in `rustiq.out`, and the status note.
 struct Progress<'a> {
     log: File,
@@ -1052,10 +1050,6 @@ impl Progress<'_> {
     }
 
     fn event(&mut self, event: CalculationEvent) {
-        if self.control.is_abort_requested() {
-            panic::resume_unwind(Box::new(Cancelled));
-        }
-
         match event {
             CalculationEvent::BasisStarted => self.control.set_note("Building the basis"),
             CalculationEvent::BasisReady { basis, elapsed } => self.line(format!(
@@ -1161,11 +1155,12 @@ pub fn run(job: RustiqJob, control: &RunControl) -> io::Result<AdapterResult> {
     let mut details = match compute(&job, settings, &directory, &mut progress) {
         Ok(details) => details,
         Err(error) => {
-            progress.line(format!("\nError: {error}"));
             if error.kind() == io::ErrorKind::Interrupted {
+                progress.line(format!("\n{error}"));
                 return Err(error);
             }
 
+            progress.line(format!("\nError: {error}"));
             return Err(io::Error::other(format!(
                 "{error}\nRun files: {}",
                 directory.display()
@@ -1209,6 +1204,12 @@ fn compute(
     directory: &Path,
     progress: &mut Progress,
 ) -> io::Result<Value> {
+    progress
+        .control
+        .rustiq_token()
+        .check()
+        .map_err(|error| calculation_error(error.into()))?;
+
     let geometry = Geometry::from_source(GEOMETRY, &job.xyz)
         .map_err(|error| io::Error::other(format!("Invalid geometry: {error}")))?;
     let basis = load_basis(&job.runfile.basis.name, &geometry, progress)?;
@@ -1225,9 +1226,6 @@ fn compute(
 
     match outcome {
         Ok(result) => result,
-        Err(payload) if payload.is::<Cancelled>() => {
-            Err(io::Error::new(io::ErrorKind::Interrupted, "Run cancelled"))
-        }
         Err(payload) => {
             let message = payload
                 .downcast_ref::<&str>()
@@ -1239,6 +1237,14 @@ fn compute(
                 "RustiQ stopped unexpectedly. {message}"
             )))
         }
+    }
+}
+
+fn calculation_error(error: CalculationError) -> io::Error {
+    if error.is_cancelled() {
+        io::Error::new(io::ErrorKind::Interrupted, "Run cancelled")
+    } else {
+        io::Error::other(error.to_string())
     }
 }
 
@@ -1259,24 +1265,40 @@ fn calculate(
     } = settings;
     let error = |error: &dyn std::fmt::Display| io::Error::other(error.to_string());
 
+    let token = progress.control.rustiq_token();
+    let prepare_context = ExecutionContext::builder()
+        .with_token(token)
+        .with_event(|event| progress.event(event))
+        .build();
     let prepared = CalculationBuilder::new(geometry, basis)
         .with_molecule_config(molecule)
         .with_hf(hf)
         .with_integrals(integrals)
         .with_mp2(mp2)
         .with_basis_label(job.runfile.basis.name.clone())
-        .prepare_with_events(|event| progress.event(event))
-        .map_err(|e| error(&e))?;
+        .prepare_with_context(prepare_context)
+        .map_err(calculation_error)?;
 
-    let (hf, mp2) = match prepared.execute_with_events(|event| progress.event(event)) {
-        Ok(result) => (result.hf, result.mp2),
-        // E.g. MP2 failed after HF finished; report the HF results.
+    let execute_context = ExecutionContext::builder()
+        .with_token(token)
+        .with_event(|event| progress.event(event))
+        .build();
+    let (hf, mp2, cancelled) = match prepared.execute_with_context(execute_context) {
+        Ok(result) => (result.hf, result.mp2, false),
         Err(execution) => {
-            let cause = execution.cause().to_string();
-            let hf = execution.into_hf().ok_or_else(|| error(&cause))?;
-            warnings.push(cause);
+            let (cause, hf) = execution.into_parts();
+            let Some(hf) = hf else {
+                return Err(calculation_error(cause));
+            };
 
-            (hf, None)
+            let cancelled = cause.is_cancelled();
+            warnings.push(if cancelled {
+                "MP2 cancelled. Completed Hartree–Fock results were kept.".into()
+            } else {
+                cause.to_string()
+            });
+
+            (hf, None, cancelled)
         }
     };
 
@@ -1316,6 +1338,9 @@ fn calculate(
         "basis_functions": prepared.get_basis().nbasis(),
         "discarded_directions": scf.orthogonalization.discarded_directions,
     });
+    if cancelled {
+        details["cancelled"] = json!(true);
+    }
     if let Some(correlation) = correlation {
         details["mp2_correlation_hartree"] = json!(correlation);
         progress.line(format!("MP2 total energy: {energy:.12} E_h"));

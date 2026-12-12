@@ -234,12 +234,20 @@ pub struct MolCameraTarget {
 }
 
 impl MolCameraTarget {
-    pub fn new(mol: &MoleculeCommon, molecule: (MolType, usize)) -> Self {
+    pub fn new(mol: &MolGenericRef, molecule: (MolType, usize), camera: &Camera) -> Self {
+        if matches!(mol, MolGenericRef::Peptide(_))
+            && let Some(mut target) = Self::from_atom_positions(framing_positions(mol), camera)
+        {
+            target.molecule = Some(molecule);
+
+            return target;
+        }
+
         Self {
             molecule: Some(molecule),
-            center: mol.centroid().into(),
+            center: molecule_center(mol),
             // A rough framing heuristic; a future version could incorporate the FOV.
-            distance: (mol.atoms.len() as f32).cbrt() * 7.5,
+            distance: (mol.common().atoms.len() as f32).cbrt() * 7.5,
         }
     }
 
@@ -251,11 +259,7 @@ impl MolCameraTarget {
 
         positions.clone().next()?;
 
-        let center = mean_position(positions.clone());
-        let radius = positions
-            .map(|p| (p - center).magnitude_squared())
-            .fold(0., f32::max)
-            .sqrt();
+        let (center, radius) = bounding_sphere(positions);
 
         Some(Self {
             molecule: None,
@@ -300,7 +304,7 @@ pub fn move_cam_to_active_mol(
     let Some(mol) = state.active_mol() else {
         return;
     };
-    let target = MolCameraTarget::new(mol.common(), molecule);
+    let target = MolCameraTarget::new(&mol, molecule, &scene.camera);
 
     move_cam_to_mol(
         target,
@@ -324,7 +328,7 @@ pub fn move_cam_to_mol_front(
         return;
     };
 
-    let target = MolCameraTarget::new(mol.common(), molecule);
+    let target = MolCameraTarget::new(&mol, molecule, &scene.camera);
     move_cam_to_target_front(state, scene, target, engine_updates);
 }
 
@@ -412,19 +416,58 @@ pub fn cam_look_at_outside(scene: &mut Scene, target: Vec3, alignment: Vec3, dis
 }
 
 fn mean_position(positions: impl Iterator<Item = Vec3>) -> Vec3 {
-    let mut sum = Vec3::new_zero();
-    let mut count = 0;
+    let mut sum = lin_alg::f64::Vec3::new_zero();
+    let mut count = 0usize;
 
     for position in positions {
-        sum += position;
+        sum += lin_alg::f64::Vec3::from(position);
         count += 1;
     }
 
-    if count == 0 { sum } else { sum / count as f32 }
+    (sum / count.max(1) as f64).into()
+}
+
+/// World positions for framing, excluding hidden protein chains and residues.
+fn framing_positions<'a>(mol: &'a MolGenericRef<'_>) -> impl Iterator<Item = Vec3> + Clone + 'a {
+    let common = mol.common();
+    let visible = move |i: usize| match mol {
+        MolGenericRef::Peptide(p) => {
+            let chain = common.atoms.get(i).and_then(|a| a.chain);
+
+            chain
+                .and_then(|c| p.chains.get(c))
+                .is_none_or(|c| c.visible)
+                && !p.atom_hidden(i)
+        }
+        _ => true,
+    };
+    // Keep a fully hidden molecule frameable.
+    let all_hidden = !(0..common.atom_posits.len()).any(visible);
+
+    common
+        .atom_posits
+        .iter()
+        .enumerate()
+        .filter(move |(i, _)| all_hidden || visible(*i))
+        .map(|(_, p)| (*p).into())
+}
+
+pub(crate) fn molecule_center(mol: &MolGenericRef) -> Vec3 {
+    mean_position(framing_positions(mol))
+}
+
+fn bounding_sphere(positions: impl Iterator<Item = Vec3> + Clone) -> (Vec3, f32) {
+    let center = mean_position(positions.clone());
+    let radius = positions
+        .map(|p| (p - center).magnitude_squared())
+        .fold(0., f32::max)
+        .sqrt();
+
+    (center, radius)
 }
 
 /// Determine the center and size used by view presets. Peptides are framed by their bounding radius.
-fn reset_frame(state: &State) -> (Vec3, f32) {
+fn reset_frame(state: &State) -> (Vec3, f32, Option<(MolType, usize)>) {
     let md = &state.volatile.md_local;
     if !md.draw_md_mols
         && state.volatile.active_mol.is_none()
@@ -433,20 +476,19 @@ fn reset_frame(state: &State) -> (Vec3, f32) {
             .active_bounds()
             .or_else(|| state.density_maps.active_bounds())
     {
-        return bounds;
+        return (bounds.0, bounds.1, None);
     }
 
     let default_size = if md.draw_md_mols { 60. } else { 8. };
-    let mol = state
-        .active_mol()
-        .or_else(|| state.peptide_for_tools().map(MolGenericRef::Peptide));
+    let target = state
+        .volatile
+        .active_mol
+        .or_else(|| state.peptide_for_tools_i().map(|i| (MolType::Peptide, i)));
+    let mol = target.and_then(|(kind, i)| state.get_mol(kind, i));
 
     let (mut center, size) = if let Some(mol) = mol {
         match mol {
-            MolGenericRef::Peptide(p) => (
-                p.common.centroid().into(),
-                p.common.bounding_radius() as f32,
-            ),
+            MolGenericRef::Peptide(_) => bounding_sphere(framing_positions(&mol)),
             other => (other.common().centroid().into(), default_size),
         }
     } else {
@@ -475,7 +517,7 @@ fn reset_frame(state: &State) -> (Vec3, f32) {
             });
     }
 
-    (center, size)
+    (center, size, if md.draw_md_mols { None } else { target })
 }
 
 /// Reset the view using the active molecule, a peptide, or a sample of open molecules.
@@ -486,7 +528,18 @@ pub fn reset_camera(
     updates: &mut EngineUpdates,
     look_vec: Vec3,
 ) {
-    let (center, size) = reset_frame(state);
+    let (center, size, target) = reset_frame(state);
+    if target.is_some() {
+        state.volatile.orbit_center = target;
+        if let Some(pivot) = scene.input_settings.control_scheme.orbit_center_mut() {
+            *pivot = if state.ui.orbit_selected_atom && state.ui.selection != Selection::None {
+                crate::util::orbit_center(state)
+            } else {
+                center
+            };
+        }
+    }
+
     place_camera(&mut scene.camera, center, look_vec, size + CAM_INIT_OFFSET);
     level_horizon(scene);
 
@@ -506,7 +559,7 @@ pub fn reset_camera(
 /// is an active molecule, move the camera to that.
 pub fn move_cam_to_sel(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates) {
     let target = if state.ui.selection == Selection::None {
-        state.active_mol().map(|mol| mol.common().centroid())
+        state.active_mol().map(|mol| molecule_center(&mol).into())
     } else {
         state.selected_target()
     };
@@ -608,14 +661,15 @@ pub fn frame_mol(
     let Some(mol) = state.get_mol(molecule.0, molecule.1) else {
         return;
     };
-    let mol = mol.common();
-
-    if mol.atom_posits.is_empty() {
+    if mol.common().atom_posits.is_empty() {
         return;
     }
 
-    let center: Vec3 = mol.centroid().into();
-    let radius = mol.bounding_radius() as f32;
+    let (center, radius) = bounding_sphere(framing_positions(&mol));
+    state.volatile.orbit_center = Some(molecule);
+    if let Some(pivot) = scene.input_settings.control_scheme.orbit_center_mut() {
+        *pivot = center;
+    }
 
     let cam = &mut scene.camera;
     let dist = frame_dist(cam, radius);

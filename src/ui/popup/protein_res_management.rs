@@ -362,8 +362,8 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
                         .clicked()
                     {
                         cam_target = mol
-                            .get_sel_atom(&Selection::Residue(res_i))
-                            .map(|atom| atom.posit);
+                            .sel_atom_index(&Selection::Residue(res_i))
+                            .and_then(|i| mol.common.atom_posits.get(i).copied());
                     }
 
                     // What clicking sets, as with Hide/Unhide.

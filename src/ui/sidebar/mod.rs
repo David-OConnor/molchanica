@@ -43,6 +43,7 @@ use crate::{
 };
 
 mod char_adme;
+mod conformer_sets;
 mod mol_editor_sidebar;
 pub(crate) mod mol_picker;
 

@@ -808,7 +808,9 @@ fn display_peptide_actions(
             .clicked()
         {
             let peptide = &state.peptides[peptide_i];
-            let atom_sel = peptide.get_sel_atom(&state.ui.selection);
+            let atom_sel = peptide
+                .sel_atom_index(&state.ui.selection)
+                .and_then(|i| peptide.common.atoms.get(i));
 
             if let Some(a) = atom_sel {
                 // See note on why we clone above.
