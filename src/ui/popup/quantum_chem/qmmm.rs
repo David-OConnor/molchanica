@@ -141,6 +141,8 @@ pub(super) fn prepare(state: &State, from: GeometryFrom) -> Result<Arc<str>, Str
 /// Atom ranges for the QM/MM region pickers, in the geometry's order. E.g. `0:23 31`.
 #[derive(Default)]
 pub(super) struct Regions {
+    /// A standalone XYZ may be an entire system with its own force field.
+    pub standalone_xyz: bool,
     /// Molecules, residues and side chains: name, ranges.
     pub picks: Vec<(String, String)>,
     /// Each protein's active site, and each other molecule.
@@ -159,9 +161,17 @@ pub(super) struct Shortcut {
 }
 
 pub(super) fn regions(state: &State, from: GeometryFrom) -> Regions {
-    let mut regions = Regions::default();
+    let mols = geometry_mols(state, from);
+    let mut regions = Regions {
+        standalone_xyz: matches!(
+            mols.as_slice(),
+            [(_, _, mol)] if crate::file_io::is_xyz_geometry(mol)
+        ),
+        ..Default::default()
+    };
+
     let mut offset = 0;
-    for entry in geometry_mols(state, from) {
+    for entry in mols {
         let ids: Vec<_> = visible_indices(state, entry).collect();
         if !ids.is_empty() {
             append_regions(state, entry, &ids, offset, &mut regions);

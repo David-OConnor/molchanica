@@ -736,6 +736,7 @@ pub(in crate::ui::popup) fn form_ui(
         && !form.params.qm_surff()
         && form.params.qmmm_ff.trim().is_empty()
         && form.geometry_from.is_some()
+        && !form.qmmm_regions.standalone_xyz
         && !had_force_field_model
     {
         event.build_qmmm_ff = true;
