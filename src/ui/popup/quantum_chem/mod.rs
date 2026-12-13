@@ -31,7 +31,7 @@ use egui_file_dialog::{FileDialogConfig, Filter};
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::{
-    MolGenericRefMut, MolType, MoleculeGeneric,
+    MolGenericRef, MolGenericRefMut, MolType, MoleculeGeneric,
     common::{MoleculeCommon, PartialChargeType},
     small::MoleculeSmall,
 };
@@ -55,13 +55,14 @@ use crate::{
     },
     mol_editor::QmOptimization,
     mol_manip::ManipMode,
+    project::qc,
     quantum_chem::{
         KCAL_PER_HARTREE,
         axtb_qc::{AxtbJob, AxtbMethod, AxtbParams, AxtbTask},
         hartree_qc::HartreeJob,
         orca::{
-            Choice, JobFile, JobFileSource, MolTarget, OrcaJob, overridden, read_xyz_positions,
-            referenced_files, xyz_rows,
+            Choice, JobFile, JobFileSource, MolTarget, OrcaJob, overridden, qmmm as orca_qmmm,
+            read_xyz_positions, referenced_files, xyz_rows,
         },
         rustiq::RustiqJob,
         xtb_qc::{XtbJob, XtbProgram},
@@ -123,6 +124,11 @@ pub(super) enum QcRequest {
     HartreeGeometry(GeometryFrom),
     HartreeRun,
     OpenOptimizedGeometry(PathBuf),
+    PickQmmmProject(PathBuf),
+    OpenQmmm {
+        path: PathBuf,
+        templates: orca_qmmm::Templates,
+    },
     OpenGoatProducts(PathBuf),
     Apply(QcApply),
     ApplyBondOrders {
@@ -300,26 +306,6 @@ fn upload_form(path: &Path) -> Value {
     serde_json::json!({ "input_mode": "upload", "input_file": path })
 }
 
-/// Each atom's element and current position.
-fn atom_positions<'a>(
-    state: &'a State,
-    entry: MolRef<'a>,
-) -> impl Iterator<Item = (Element, Vec3)> + 'a {
-    let common = entry.2;
-    let absolute = common.atom_posits.len() == common.atoms.len();
-
-    visible_indices(state, entry).map(move |i| {
-        let atom = &common.atoms[i];
-        let posit = if absolute {
-            common.atom_posits[i]
-        } else {
-            atom.posit
-        };
-
-        (atom.element, posit)
-    })
-}
-
 /// A molecule, and where to find it.
 type MolRef<'a> = (MolType, usize, &'a MoleculeCommon);
 
@@ -395,11 +381,7 @@ fn visible_indices<'a>(
 ) -> impl Iterator<Item = usize> + 'a {
     let peptide = (kind == MolType::Peptide).then(|| &state.peptides[index]);
 
-    (0..mol.atoms.len()).filter(move |&i| {
-        peptide
-            .and_then(|p| mol.atoms[i].chain.and_then(|c| p.chains.get(c)))
-            .is_none_or(|chain| chain.visible)
-    })
+    orca_qmmm::visible_indices(mol, peptide)
 }
 
 fn summary(state: &State, mols: &[MolRef]) -> orca::MolSummary {
@@ -422,6 +404,7 @@ fn summary(state: &State, mols: &[MolRef]) -> orca::MolSummary {
 /// Atoms to put in a form's geometry, and where they came from.
 struct Geometry {
     atoms: Vec<(Element, Vec3)>,
+    inputs: qc::Inputs,
     /// The input's title.
     name: String,
     /// Where to apply results. Only for a single molecule.
@@ -464,10 +447,29 @@ fn geometry(state: &State, from: GeometryFrom) -> Result<Geometry, &'static str>
         });
     }
 
-    let atoms: Vec<_> = mols
-        .iter()
-        .flat_map(|&m| atom_positions(state, m))
-        .collect();
+    let mut atoms = Vec::new();
+    let mut inputs = Vec::new();
+    for &entry @ (kind, index, common) in &mols {
+        let ids: Vec<_> = visible_indices(state, entry).collect();
+        if ids.is_empty() {
+            continue;
+        }
+
+        let mol = state
+            .get_mol(kind, index)
+            .ok_or("Missing input molecule.")?;
+        let params = state.mol_specific_params.get(&common.ident).cloned();
+        let source = qc::Source::capture(mol, ids, params);
+        let common = source.molecule.common();
+        atoms.extend(
+            source
+                .indices
+                .iter()
+                .map(|&i| (common.atoms[i].element, common.atom_posits[i])),
+        );
+        inputs.push(source);
+    }
+
     if atoms.is_empty() {
         return Err("The selection has no visible atoms.");
     }
@@ -485,6 +487,7 @@ fn geometry(state: &State, from: GeometryFrom) -> Result<Geometry, &'static str>
 
     Ok(Geometry {
         atoms,
+        inputs: inputs.into(),
         name: ensemble_name(state, &mols),
         target,
         charge_sum: charge_sum(state, &mols),
@@ -508,6 +511,12 @@ fn editor_geometry(state: &State) -> Result<Geometry, &'static str> {
     }
 
     Ok(Geometry {
+        inputs: vec![qc::Source::capture(
+            MolGenericRef::Small(&state.mol_editor.mol),
+            (0..mol.atoms.len()).collect(),
+            None,
+        )]
+        .into(),
         atoms: mol
             .atoms
             .iter()
@@ -602,7 +611,8 @@ fn run_quick(
     };
     params.set_method(AxtbMethod::Gxtb);
 
-    let job = AxtbJob::new(&params, &geometry.name, geometry.target)?;
+    let mut job = AxtbJob::new(&params, &geometry.name, geometry.target)?;
+    job.inputs = geometry.inputs;
 
     crate::quantum_chem::axtb_qc::run(job, control)
 }
@@ -690,42 +700,21 @@ fn handle_request(
                 }
             };
 
-            let rows = xyz_rows(&geometry.atoms);
+            let source = orca::GeometrySource::new(
+                xyz_rows(&geometry.atoms),
+                geometry.name,
+                geometry.target,
+                geometry.charge_sum,
+                geometry.inputs,
+            );
             match request {
-                QcRequest::FormGeometry(_) => {
-                    window.set_form_geometry(rows, &geometry.name, geometry.target)
-                }
-                QcRequest::XtbGeometry(program, _) => window.xtb_form(program).set_geometry(
-                    rows,
-                    geometry.name,
-                    geometry.target,
-                    geometry.charge_sum,
-                ),
-                QcRequest::AxtbGeometry(_) => window.axtb.set_geometry(
-                    rows,
-                    geometry.name,
-                    geometry.target,
-                    geometry.charge_sum,
-                ),
-                QcRequest::RustiqGeometry(_) => window.rustiq.set_geometry(
-                    rows,
-                    geometry.name,
-                    geometry.target,
-                    geometry.charge_sum,
-                ),
-                QcRequest::HartreeGeometry(_) => window.hartree.set_geometry(
-                    rows,
-                    geometry.name,
-                    geometry.target,
-                    geometry.charge_sum,
-                ),
+                QcRequest::FormGeometry(_) => window.set_form_geometry(source),
+                QcRequest::XtbGeometry(program, _) => window.xtb_form(program).set_geometry(source),
+                QcRequest::AxtbGeometry(_) => window.axtb.set_geometry(source),
+                QcRequest::RustiqGeometry(_) => window.rustiq.set_geometry(source),
+                QcRequest::HartreeGeometry(_) => window.hartree.set_geometry(source),
                 _ => {
-                    window.orca.set_geometry(
-                        rows,
-                        geometry.name,
-                        geometry.target,
-                        geometry.charge_sum,
-                    );
+                    window.orca.set_geometry(source);
                     window.orca.qmmm_regions = regions;
                     window.orca.geometry_from = Some(from);
                     match mm {
@@ -766,11 +755,7 @@ fn handle_request(
                 let label = ensemble_name(state, &geometry_mols(state, from));
                 let window = state.ui.tool_windows.quantum_chem();
                 match force_field {
-                    Ok(force_field) => {
-                        window
-                            .orca
-                            .set_amber_file(name.clone(), &force_field, label)
-                    }
+                    Ok(force_field) => window.orca.set_amber_file(name, &force_field, label),
                     Err(error) => window.set_error(error),
                 }
                 return;
@@ -779,11 +764,12 @@ fn handle_request(
             let window = state.ui.tool_windows.quantum_chem();
 
             match geometry {
-                Ok(geometry) => {
-                    window
-                        .orca
-                        .set_atoms(slot, xyz_rows(&geometry.atoms), geometry.name)
-                }
+                Ok(geometry) => window.orca.set_atoms(
+                    slot,
+                    xyz_rows(&geometry.atoms),
+                    geometry.name,
+                    geometry.inputs,
+                ),
                 Err(error) => window.set_error(error.to_owned()),
             }
         }
@@ -792,14 +778,17 @@ fn handle_request(
             let window = state.ui.tool_windows.quantum_chem();
 
             match geometry {
-                Ok(geometry) => window.set_text_geometry(xyz_rows(&geometry.atoms), geometry.name),
+                Ok(geometry) => window.set_text_geometry(
+                    xyz_rows(&geometry.atoms),
+                    geometry.name,
+                    geometry.inputs,
+                ),
                 Err(error) => window.set_error(error.to_owned()),
             }
         }
         QcRequest::OrcaText => {
             let window = state.ui.tool_windows.quantum_chem();
-            let text = window.orca.params.make_input(window.orca.title());
-            window.orca.set_text_from_params(text);
+            window.orca.set_text_from_params();
         }
         QcRequest::OrcaRun => {
             let computations = &state.volatile.ongoing_computations;
@@ -812,19 +801,8 @@ fn handle_request(
                 _ => None,
             };
             let job = match form.mode {
-                orca::InputMode::Parameters => Ok(OrcaJob::from_params(
-                    &form.params,
-                    form.title(),
-                    form.target(),
-                )),
-                orca::InputMode::Text => {
-                    form.sync_files();
-                    Ok(OrcaJob::from_text(
-                        form.text.clone(),
-                        "text",
-                        form.job_files(),
-                    ))
-                }
+                orca::InputMode::Parameters => Ok(form.parameters_job()),
+                orca::InputMode::Text => Ok(form.text_job()),
                 orca::InputMode::Upload => {
                     let path = Path::new(form.input_file.trim());
                     fs::read_to_string(path)
@@ -859,14 +837,17 @@ fn handle_request(
 
             let name = form.source_name().map(str::to_owned);
             match XtbJob::new(&form.params, form.title(), form.target()) {
-                Ok(job) => window.start_local_qc(
-                    ui,
-                    computations,
-                    job.activity.clone(),
-                    name,
-                    JobAction::Run,
-                    move |control| crate::quantum_chem::xtb_qc::run(job, control),
-                ),
+                Ok(mut job) => {
+                    job.inputs = form.inputs();
+                    window.start_local_qc(
+                        ui,
+                        computations,
+                        job.activity.clone(),
+                        name,
+                        JobAction::Run,
+                        move |control| crate::quantum_chem::xtb_qc::run(job, control),
+                    )
+                }
                 Err(error) => window.set_error(error.to_string()),
             }
         }
@@ -878,14 +859,17 @@ fn handle_request(
 
             let name = form.source_name().map(str::to_owned);
             match AxtbJob::new(&form.params, form.title(), form.target()) {
-                Ok(job) => window.start_local_qc(
-                    ui,
-                    computations,
-                    job.activity.clone(),
-                    name,
-                    JobAction::Run,
-                    move |control| crate::quantum_chem::axtb_qc::run(job, control),
-                ),
+                Ok(mut job) => {
+                    job.inputs = form.inputs();
+                    window.start_local_qc(
+                        ui,
+                        computations,
+                        job.activity.clone(),
+                        name,
+                        JobAction::Run,
+                        move |control| crate::quantum_chem::axtb_qc::run(job, control),
+                    )
+                }
                 Err(error) => window.set_error(error.to_string()),
             }
         }
@@ -901,10 +885,22 @@ fn handle_request(
             };
             let job = match form.mode {
                 orca::InputMode::Parameters => {
-                    RustiqJob::from_params(&form.params, form.title(), form.target())
+                    RustiqJob::from_params(&form.params, form.title(), form.target()).map(
+                        |mut job| {
+                            job.inputs = form.inputs();
+
+                            job
+                        },
+                    )
                 }
                 orca::InputMode::Text => {
-                    RustiqJob::from_text(form.text.clone(), None, &form.params, "text")
+                    RustiqJob::from_text(form.text.clone(), None, &form.params, "text").map(
+                        |mut job| {
+                            job.set_inputs(form.text_inputs.clone());
+
+                            job
+                        },
+                    )
                 }
                 orca::InputMode::Upload => {
                     let path = Path::new(form.input_file.trim());
@@ -945,14 +941,17 @@ fn handle_request(
 
             let name = form.source_name().map(str::to_owned);
             match HartreeJob::new(&form.params, form.title(), form.target()) {
-                Ok(job) => window.start_local_qc(
-                    ui,
-                    computations,
-                    job.activity.clone(),
-                    name,
-                    JobAction::Run,
-                    move |control| crate::quantum_chem::hartree_qc::run(job, control),
-                ),
+                Ok(mut job) => {
+                    job.inputs = form.inputs();
+                    window.start_local_qc(
+                        ui,
+                        computations,
+                        job.activity.clone(),
+                        name,
+                        JobAction::Run,
+                        move |control| crate::quantum_chem::hartree_qc::run(job, control),
+                    )
+                }
                 Err(error) => window.set_error(error.to_string()),
             }
         }
@@ -979,6 +978,32 @@ fn handle_request(
                 handle_success(&mut state.ui, message);
             }
             Err(error) => handle_err(&mut state.ui, error.to_string()),
+        },
+        QcRequest::PickQmmmProject(path) => {
+            state.ui.tool_windows.quantum_chem().pick_qmmm_project(path)
+        }
+        QcRequest::OpenQmmm { path, templates } => match orca_qmmm::load(state, &path, templates) {
+            Ok(molecules) => {
+                let count = molecules.len();
+                for source in molecules {
+                    if let Some(params) = source.parameters {
+                        let ident = source.molecule.common().ident.clone();
+                        state.mol_specific_params.entry(ident).or_insert(params);
+                    }
+
+                    state.load_qc_molecule(source.molecule, scene, updates);
+                }
+
+                let noun = if count == 1 { "molecule" } else { "molecules" };
+                state.ui.tool_windows.quantum_chem().set_message(format!(
+                    "Opened {count} new {noun} with the final ORCA geometry."
+                ));
+            }
+            Err(error) => state
+                .ui
+                .tool_windows
+                .quantum_chem()
+                .set_error(format!("Couldn't restore the QM/MM molecules. {error}")),
         },
         QcRequest::OpenOptimizedGeometry(path) => {
             let molecule = Xyz::load(&path).and_then(|xyz| {
@@ -1181,18 +1206,54 @@ fn optimization_ui(details: &Value, ui: &mut Ui) -> Option<QcRequest> {
     if !has_optimized_geometry(details) {
         return None;
     }
+
     let path = PathBuf::from(details["final_geometry"].as_str()?);
     let moves_atoms = details["moves_atoms"].as_bool() != Some(false);
     let target = MolTarget::from_json(&details["molecule"]);
+    let count = details["input_molecules"].as_u64().map(|n| n as usize);
+    let qmmm = moves_atoms
+        && details["tool_slug"] == "orca"
+        && (count.is_some()
+            || details["summary"]["task"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("QM/MM") || s.starts_with("QM/SURFF")));
     let mut request = None;
 
     ui.colored_label(Color32::WHITE, geometry_energy_change(details));
     ui.horizontal_wrapped(|ui| {
+        if qmmm {
+            let hover = if count.is_some() {
+                "Add copies of the saved molecules with their original bonds, residues and chains."
+            } else {
+                "Use the saved structures or match open molecules by position and visible chains."
+            };
+            if ui
+                .button(RichText::new("Load molecules with optimized geometry").color(COLOR_ACTION))
+                .on_hover_text(hover)
+                .clicked()
+            {
+                request = Some(QcRequest::OpenQmmm {
+                    path: path.clone(),
+                    templates: count.map_or(orca_qmmm::Templates::Open, orca_qmmm::Templates::Saved),
+                });
+            }
+
+            if count.is_none()
+                && ui
+                    .button("From project…")
+                    .on_hover_text("Copy matching molecules from the original project with optimized coordinates.")
+                    .clicked()
+            {
+                request = Some(QcRequest::PickQmmmProject(path.clone()));
+            }
+        }
+
         let label = match details["goat_kind"].as_str() {
             Some(_) if path.ends_with("goat-lowest-energy.xyz") => {
                 "Open lowest-energy conformer as new molecule"
             }
             Some(_) => "Open global minimum as new molecule",
+            None if qmmm => "Open as one XYZ molecule",
             None => "Open optimized geometry as new molecule",
         };
         if ui
@@ -1479,8 +1540,8 @@ pub(super) fn reset_btn(ui: &mut Ui) -> bool {
         .clicked()
 }
 
-/// Copy input and Clear input, for an entered input.
-pub(super) fn text_input_btns(text: &mut String, ui: &mut Ui) {
+/// Returns whether the input was cleared.
+pub(super) fn text_input_btns(text: &mut String, ui: &mut Ui) -> bool {
     let empty = text.trim().is_empty();
 
     if ui
@@ -1490,9 +1551,13 @@ pub(super) fn text_input_btns(text: &mut String, ui: &mut Ui) {
     {
         ui.ctx().copy_text(text.clone());
     }
-    if ui.add_enabled(!empty, Button::new("Clear input")).clicked() {
+
+    let cleared = ui.add_enabled(!empty, Button::new("Clear input")).clicked();
+    if cleared {
         text.clear();
     }
+
+    cleared
 }
 
 /// Buttons to replace an entered input's molecule with loaded molecules'. Returns which was clicked.

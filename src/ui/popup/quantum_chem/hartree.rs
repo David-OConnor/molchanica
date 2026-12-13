@@ -97,19 +97,13 @@ impl HartreeForm {
             params,
             ..Default::default()
         };
-        self.set_geometry(rows, title, saved.target(), None);
+        self.set_geometry(GeometrySource::saved(rows, title, saved));
     }
 
     /// Replace the geometry with molecules' atoms.
-    pub fn set_geometry(
-        &mut self,
-        rows: String,
-        name: String,
-        target: Option<MolTarget>,
-        charge_sum: Option<f32>,
-    ) {
-        self.geometry_source = Some(GeometrySource::new(rows.clone(), name, target, charge_sum));
-        self.params.geometry = rows;
+    pub(super) fn set_geometry(&mut self, source: GeometrySource) {
+        self.params.geometry = source.rows.clone();
+        self.geometry_source = Some(source);
         // The title may change with the geometry unchanged.
         self.preview_source = None;
     }
@@ -119,6 +113,13 @@ impl HartreeForm {
         self.geometry_source
             .as_ref()
             .filter(|source| source.elements == self.elements)
+    }
+
+    pub(super) fn inputs(&self) -> crate::project::qc::Inputs {
+        self.source()
+            .filter(|s| s.unedited(&self.params.geometry))
+            .map(|s| s.inputs.clone())
+            .unwrap_or_default()
     }
 
     /// The molecule to apply results to.

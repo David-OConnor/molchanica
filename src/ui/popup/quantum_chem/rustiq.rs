@@ -56,6 +56,7 @@ pub(in crate::ui::popup) struct RustiqForm {
     /// The parameters [`Self::text`] was last written from; rewritten on switching to the text
     /// mode if they have changed since.
     text_source: Option<RustiqParams>,
+    pub(super) text_inputs: crate::project::qc::Inputs,
     /// The files the parameters make, shown above them.
     pub preview: InputPreview,
     /// The parameters the preview was made from.
@@ -87,22 +88,22 @@ impl RustiqForm {
     }
 
     /// Replace the geometry with molecules' atoms.
-    pub fn set_geometry(
-        &mut self,
-        rows: String,
-        name: String,
-        target: Option<MolTarget>,
-        charge_sum: Option<f32>,
-    ) {
-        self.geometry_source = Some(GeometrySource::new(rows.clone(), name, target, charge_sum));
-        self.params.geometry = rows;
+    pub(super) fn set_geometry(&mut self, source: GeometrySource) {
+        self.params.geometry = source.rows.clone();
+        self.geometry_source = Some(source);
         // The title may change with the geometry unchanged.
         self.preview_source = None;
     }
 
     /// Replace the entered runfile's molecule with `* xyz` rows.
-    pub fn set_text_geometry(&mut self, rows: &str, name: &str) -> Result<(), String> {
+    pub fn set_text_geometry(
+        &mut self,
+        rows: &str,
+        name: &str,
+        inputs: crate::project::qc::Inputs,
+    ) -> Result<(), String> {
         self.text = input_geometry::rustiq(&self.text, rows, name)?;
+        self.text_inputs = inputs;
 
         Ok(())
     }
@@ -112,6 +113,13 @@ impl RustiqForm {
         self.geometry_source
             .as_ref()
             .filter(|source| source.elements == self.elements)
+    }
+
+    pub(super) fn inputs(&self) -> crate::project::qc::Inputs {
+        self.source()
+            .filter(|s| s.unedited(&self.params.geometry))
+            .map(|s| s.inputs.clone())
+            .unwrap_or_default()
     }
 
     /// The molecule to apply results to.
@@ -151,6 +159,7 @@ impl RustiqForm {
             text: std::mem::take(&mut self.text),
             input_file: std::mem::take(&mut self.input_file),
             text_source: self.text_source.take(),
+            text_inputs: std::mem::take(&mut self.text_inputs),
             ..Default::default()
         };
         self.params.threads = threads;
@@ -181,12 +190,17 @@ impl RustiqForm {
             params,
             ..Default::default()
         };
-        self.set_geometry(rows, title, saved.target(), None);
+        self.set_geometry(GeometrySource::saved(rows, title, saved));
 
         match saved.file("input.toml") {
             Some(text) => {
                 self.text = text;
                 self.text_source = Some(self.params.clone());
+                self.text_inputs = self
+                    .geometry_source
+                    .as_ref()
+                    .map(|s| s.inputs.clone())
+                    .unwrap_or_default();
             }
             None => self.write_text(),
         }
@@ -208,6 +222,7 @@ impl RustiqForm {
     fn write_text(&mut self) {
         self.refresh();
         self.text = self.params.text(self.title());
+        self.text_inputs = self.inputs();
         self.text_source = Some(self.params.clone());
     }
 }

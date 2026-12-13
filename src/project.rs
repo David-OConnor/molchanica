@@ -1,6 +1,8 @@
 //! A set of molecules opened, and state associated them. These represent a multiple-molecule
 //! session which can be saved and restored. Retains all molecule conformations, settings, etc.
 
+pub(crate) mod qc;
+
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -16,7 +18,8 @@ use graphics::{EngineUpdates, EntityUpdate, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::{
     molecules::{
-        Atom, AtomRole, Bond, Chain, MolGenericRef, MolIdent, MolType, PeptideIdent, Residue,
+        Atom, AtomRole, Bond, Chain, MolGenericRef, MolIdent, MolType, MoleculeGeneric,
+        PeptideIdent, Residue,
         common::{MolVisibility, MoleculeCommon},
         lipid::MoleculeLipid,
         nucleic_acid::{MoleculeNucleicAcid, NucleicAcidType},
@@ -658,6 +661,25 @@ impl Molecule {
 
     /// `active_site` holds the indices of residues to mark as part of the active site.
     fn restore(self, mols: &mut RestoredMols, active_site: &[usize]) -> io::Result<()> {
+        match self.into_molecule(active_site, &mut mols.legacy_density_maps)? {
+            MoleculeGeneric::Peptide(p) => mols.peptides.push(p),
+            MoleculeGeneric::Small(m) => mols.ligands.push(m),
+            MoleculeGeneric::NucleicAcid(m) => mols.nucleic_acids.push(m),
+            MoleculeGeneric::Lipid(m) => mols.lipids.push(m),
+            MoleculeGeneric::Pocket(mut p) => {
+                p.mesh_i_rel = mols.pockets.len();
+                mols.pockets.push(p);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn into_molecule(
+        self,
+        active_site: &[usize],
+        legacy_density_maps: &mut Vec<DensityMapView>,
+    ) -> io::Result<MoleculeGeneric> {
         let kind = kind_from(self.kind)?;
         let common = self.common.restore()?;
         let mut residues = self
@@ -753,9 +775,10 @@ impl Molecule {
                 if let Some(density) = self.density
                     && let Some(view) = density.restore(&p)?
                 {
-                    mols.legacy_density_maps.push(view);
+                    legacy_density_maps.push(view);
                 }
-                mols.peptides.push(p);
+
+                Ok(MoleculeGeneric::Peptide(p))
             }
             MolType::Ligand => {
                 let pharmacophore = self
@@ -774,41 +797,35 @@ impl Molecule {
                 // Not saved; derived, as on a standalone open.
                 mol.update_characterization();
 
-                mols.ligands.push(mol);
+                Ok(MoleculeGeneric::Small(mol))
             }
             MolType::NucleicAcid => {
                 let (na_type, seq, features) = self
                     .nucleic
                     .ok_or_else(|| invalid("Missing nucleic acid data"))?;
-                mols.nucleic_acids.push(MoleculeNucleicAcid {
+                Ok(MoleculeGeneric::NucleicAcid(MoleculeNucleicAcid {
                     common,
                     residues,
                     na_type,
                     seq,
                     features,
-                });
+                }))
             }
             MolType::Lipid => {
                 let (lmsd_id, hmdb_id, kegg_id, common_name) =
                     self.lipid.ok_or_else(|| invalid("Missing lipid data"))?;
-                mols.lipids.push(MoleculeLipid {
+                Ok(MoleculeGeneric::Lipid(MoleculeLipid {
                     common,
                     residues,
                     lmsd_id,
                     hmdb_id,
                     kegg_id,
                     common_name,
-                });
+                }))
             }
-            MolType::Pocket => {
-                let mut p = Pocket::from(common);
-                p.mesh_i_rel = mols.pockets.len();
-                mols.pockets.push(p);
-            }
-            MolType::Water => return Err(invalid("Standalone water object")),
+            MolType::Pocket => Ok(MoleculeGeneric::Pocket(Pocket::from(common))),
+            MolType::Water => Err(invalid("Standalone water object")),
         }
-
-        Ok(())
     }
 }
 
@@ -1362,6 +1379,19 @@ struct SavedProject {
     active: Option<(u8, usize)>,
 }
 
+fn active_site(mol: &MolGenericRef<'_>) -> Vec<usize> {
+    let MolGenericRef::Peptide(p) = mol else {
+        return Vec::new();
+    };
+
+    p.residues
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.active_site)
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// Saves, and sets this as the open project.
 pub fn save(state: &mut State, scene: &Scene, path: &Path) -> io::Result<()> {
     if state.volatile.operating_mode != OperatingMode::Primary {
@@ -1376,19 +1406,7 @@ pub fn save(state: &mut State, scene: &Scene, path: &Path) -> io::Result<()> {
     }
     let objects = expression::objects(state);
     // Per molecule saved: indices of its active-site residues.
-    let active_sites: Vec<Vec<usize>> = objects
-        .iter()
-        .map(|(_, _, m)| match m {
-            MolGenericRef::Peptide(p) => p
-                .residues
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.active_site)
-                .map(|(i, _)| i)
-                .collect(),
-            _ => Vec::new(),
-        })
-        .collect();
+    let active_sites: Vec<Vec<usize>> = objects.iter().map(|(_, _, m)| active_site(m)).collect();
 
     let project = SavedProject {
         sequences: state.sequences.iter().map(SavedSequence::capture).collect(),
@@ -1542,7 +1560,7 @@ pub(crate) struct Loaded {
     wavefunctions: Vec<crate::wavefunction::Item>,
     density_maps: crate::reflection::DensityMaps,
     sequences: Vec<Sequence>,
-    parameters: HashMap<String, bio_files::md_params::ForceFieldParams>,
+    pub(crate) parameters: HashMap<String, bio_files::md_params::ForceFieldParams>,
     frames: Vec<std::sync::Arc<Snapshot>>,
     mol_sets: Vec<ViewerMolSet>,
     camera: CamSnapshot,
@@ -1550,6 +1568,20 @@ pub(crate) struct Loaded {
     scenes: Vec<CamSnapshot>,
     active: Option<(u8, usize)>,
     meta: SavedMeta,
+}
+
+impl Loaded {
+    pub(crate) fn molecules(&self) -> impl Iterator<Item = MolGenericRef<'_>> {
+        let m = &self.mols;
+
+        m.peptides
+            .iter()
+            .map(MolGenericRef::Peptide)
+            .chain(m.ligands.iter().map(MolGenericRef::Small))
+            .chain(m.nucleic_acids.iter().map(MolGenericRef::NucleicAcid))
+            .chain(m.lipids.iter().map(MolGenericRef::Lipid))
+            .chain(m.pockets.iter().map(MolGenericRef::Pocket))
+    }
 }
 
 /// Reads and validates a project, without touching state.

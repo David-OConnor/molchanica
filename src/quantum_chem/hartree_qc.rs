@@ -768,6 +768,7 @@ pub struct HartreeJob {
     params: HartreeParams,
     xyz: String,
     target: Option<MolTarget>,
+    pub(crate) inputs: crate::project::qc::Inputs,
     /// For the computation status display.
     pub activity: String,
     /// Saved in the run folder, to restore the form.
@@ -789,6 +790,7 @@ impl HartreeJob {
             params: params.clone(),
             xyz: xtb_qc::xyz(&params.geometry, title, usize::MAX),
             target,
+            inputs: Default::default(),
             activity: format!("{} of {title}", resolved.label),
             form: runs::params_form(params, title),
         };
@@ -828,6 +830,7 @@ pub fn run(job: HartreeJob, control: &RunControl) -> io::Result<AdapterResult> {
     let directory = create_results_dir("hartree")?;
     control.set_directory(&directory);
     runs::save_form(&directory, job.form.as_ref());
+    crate::project::qc::save(&directory, GEOMETRY, &job.inputs)?;
     fs::write(directory.join(GEOMETRY), &job.xyz)?;
 
     let mut progress = Progress {

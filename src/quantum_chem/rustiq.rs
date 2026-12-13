@@ -964,6 +964,7 @@ pub struct RustiqJob {
     threads: usize,
     molden: bool,
     target: Option<MolTarget>,
+    pub(crate) inputs: crate::project::qc::Inputs,
     /// For the computation status display.
     pub activity: String,
     /// Saved in the run folder, to restore the form.
@@ -971,6 +972,15 @@ pub struct RustiqJob {
 }
 
 impl RustiqJob {
+    pub(crate) fn set_inputs(&mut self, inputs: crate::project::qc::Inputs) {
+        if !inputs.is_empty()
+            && runs::xyz_rows(&self.xyz)
+                .is_some_and(|rows| crate::project::qc::matches_rows(&inputs, &rows))
+        {
+            self.inputs = inputs;
+        }
+    }
+
     /// `target`: the molecule the geometry came from, if it still matches it.
     pub fn from_params(
         params: &RustiqParams,
@@ -995,6 +1005,7 @@ impl RustiqJob {
             threads: params.threads.max(1) as usize,
             molden: params.molden,
             target,
+            inputs: Default::default(),
             activity: format!("{} of {title}", params.method.keyword()),
             form: runs::params_form(params, title),
         })
@@ -1029,6 +1040,7 @@ impl RustiqJob {
             threads: params.threads.max(1) as usize,
             molden: params.molden,
             target: None,
+            inputs: Default::default(),
             activity: format!("{method} of {title}"),
             form: Some(json!({ "input_mode": input_mode })),
         })
@@ -1135,6 +1147,7 @@ pub fn run(job: RustiqJob, control: &RunControl) -> io::Result<AdapterResult> {
     let directory = create_results_dir("rustiq")?;
     control.set_directory(&directory);
     runs::save_form(&directory, job.form.as_ref());
+    crate::project::qc::save(&directory, GEOMETRY, &job.inputs)?;
 
     fs::write(directory.join(GEOMETRY), &job.xyz)?;
     fs::write(directory.join(RUNFILE), job.runfile.to_toml(GEOMETRY))?;

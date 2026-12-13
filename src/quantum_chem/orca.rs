@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 use super::{
     ScanPeak,
     atom_order::same_atoms,
+    input_geometry::{self, OrcaGeometry},
     progress::{self, ProgressWatcher},
     runs,
 };
@@ -43,8 +44,10 @@ use crate::external_tools::{
     RunControl, Tool, find_executable, paths::find_on_path, process::run_tool_with_io,
     process_executables_dir, run_tool_logged, shared_adapter::AdapterResult,
 };
+use crate::project::qc;
 
 mod goat;
+pub(crate) mod qmmm;
 pub(crate) use goat::{
     ENSEMBLE_INPUT as GOAT_ENSEMBLE_INPUT, GoatKind, GoatMetric, GoatParams, GoatUphill,
 };
@@ -1965,6 +1968,7 @@ pub struct OrcaJob {
     /// "parameters", "text", or "upload".
     pub mode: &'static str,
     pub target: Option<MolTarget>,
+    inputs: Vec<(String, qc::Inputs)>,
     /// Shown in the results; e.g. the task and method.
     pub summary: Value,
     /// For the computation status display.
@@ -1977,6 +1981,12 @@ pub struct OrcaJob {
 }
 
 impl OrcaJob {
+    pub(crate) fn add_inputs(&mut self, name: &str, inputs: qc::Inputs) {
+        if !inputs.is_empty() {
+            self.inputs.push((name.to_owned(), inputs));
+        }
+    }
+
     /// `target`: the molecule the geometry came from, if it still matches it.
     pub fn from_params(params: &OrcaParams, title: &str, target: Option<MolTarget>) -> Self {
         let mut files: Vec<_> = params
@@ -1999,6 +2009,7 @@ impl OrcaJob {
         Self {
             input: params.make_input(title),
             mode: "parameters",
+            inputs: Vec::new(),
             files,
             summary: json!({
                 "task": params.task_label(),
@@ -2044,6 +2055,7 @@ impl OrcaJob {
             mode,
             files,
             target: None,
+            inputs: Vec::new(),
             summary: json!({}),
             activity: "running an input".to_owned(),
             form: Some(json!({ "input_mode": mode })),
@@ -2173,6 +2185,15 @@ pub(super) fn run_in(
     let out_path = directory.join(format!("{BASE}.out"));
     fs::write(&input, &job.input)?;
     runs::save_form(&directory, job.form.as_ref());
+
+    for (i, (name, inputs)) in job.inputs.iter().enumerate() {
+        if i == 0 {
+            qc::save(&directory, name, inputs)?;
+        } else {
+            let folder = directory.join(format!("{}_{:02}", qc::files::DIR, i + 1));
+            qc::files::write(&folder, name, inputs)?;
+        }
+    }
 
     for file in &job.files {
         if !is_bare_file_name(&file.name) || file.name.eq_ignore_ascii_case(&format!("{BASE}.inp"))
@@ -2373,6 +2394,19 @@ pub(super) fn run_in(
     details["output_files"] = json!(files);
     details["final_geometry"] = json!(geometry);
     details["moves_atoms"] = json!(moves_atoms);
+
+    if let Some((name, inputs)) = job.inputs.first()
+        && let Ok(OrcaGeometry::File(file)) = input_geometry::orca(&job.input)
+        && *name == file
+        && job
+            .input
+            .split_whitespace()
+            .any(|word| word.eq_ignore_ascii_case("%qmmm") || word.eq_ignore_ascii_case("qmmm"))
+        && !(inputs.len() == 1 && crate::file_io::is_xyz_geometry(inputs[0].molecule.common()))
+    {
+        details["input_molecules"] = json!(inputs.len());
+    }
+
     if let Some(target) = &job.target {
         details["molecule"] = target.to_json();
     }

@@ -32,7 +32,7 @@ use super::{
         self, GeometryFrom, PythonPreview, QcApply, QcRequest,
         axtb::AxtbForm,
         hartree::HartreeForm,
-        orca::{GeometrySources, OrcaForm},
+        orca::{GeometrySource, GeometrySources, OrcaForm},
         rustiq::RustiqForm,
         xtb::XtbForm,
     },
@@ -47,6 +47,7 @@ use crate::{
         tool_form::{FieldGroup, FieldKind, FormContract, FormField, Preset},
     },
     file_io::sequence::{load_sequences, seq_exts_open},
+    project::qc,
     quantum_chem::{
         input_geometry,
         orca::MolTarget,
@@ -410,7 +411,8 @@ struct Form {
     opened_protein: Option<usize>,
     /// The molecules the geometry was taken from, for naming results.
     molecule: Option<String>,
-    geometry_target: Option<(String, MolTarget)>,
+    geometry_source: Option<GeometrySource>,
+    text_inputs: Option<(String, qc::Inputs)>,
 }
 
 impl Form {
@@ -438,7 +440,8 @@ impl Form {
             upload_format,
             opened_protein: None,
             molecule: None,
-            geometry_target: None,
+            geometry_source: None,
+            text_inputs: None,
         })
     }
 
@@ -448,7 +451,8 @@ impl Form {
         self.projection_error = None;
         self.opened_protein = None;
         self.molecule = None;
-        self.geometry_target = None;
+        self.geometry_source = None;
+        self.text_inputs = None;
         self.values = self.contract.defaults();
         self.values.extend(self.presets[index].form_values());
         self.keep_threads(tool, threads);
@@ -541,10 +545,14 @@ impl Form {
         self.preset = None;
         self.opened_protein = None;
         self.molecule = saved.title();
-        self.geometry_target = saved
-            .target()
-            .zip(self.values.get("coordinates").cloned())
-            .map(|(target, rows)| (rows, target));
+        self.geometry_source = self.values.get("coordinates").map(|rows| {
+            GeometrySource::saved(
+                rows.clone(),
+                self.molecule.clone().unwrap_or_default(),
+                saved,
+            )
+        });
+        self.text_inputs = None;
     }
 
     /// Psi4's and PySCF's CPU threads are a saved preference, which examples and resets keep.
@@ -1127,6 +1135,7 @@ enum FileAction {
     OrcaHessian,
     OrcaGoatEnsemble,
     OrcaForceField,
+    QmmmProject(PathBuf),
     /// The ORCA NEB product, or a file its input refers to.
     OrcaFile(quantum_chem::orca::GeometrySlot),
     RustiqInput,
@@ -1382,21 +1391,28 @@ impl ToolWindow {
         self.error = Some(error);
     }
 
+    pub(super) fn set_message(&mut self, message: String) {
+        self.error = None;
+        self.message = Some(message);
+    }
+
+    pub(super) fn pick_qmmm_project(&mut self, geometry: PathBuf) {
+        quantum_chem::orca::filter_extension(self.dialog.config_mut(), "mcproj");
+        self.file_action = Some(FileAction::QmmmProject(geometry));
+        self.dialog.pick_file();
+    }
+
     /// Replace the selected form's geometry, e.g. with the active molecule's.
-    pub(super) fn set_form_geometry(
-        &mut self,
-        coordinates: String,
-        name: &str,
-        target: Option<MolTarget>,
-    ) {
+    pub(super) fn set_form_geometry(&mut self, source: GeometrySource) {
         let Some(form) = self.forms.get_mut(&self.tool) else {
             return;
         };
-        form.molecule = Some(name.to_owned());
-        form.geometry_target = target.map(|target| (coordinates.clone(), target));
+
+        form.molecule = Some(source.name.clone());
 
         // Psi4 uses the name as an identifier.
-        let mut name: String = name
+        let mut name: String = source
+            .name
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .take(60)
@@ -1405,7 +1421,9 @@ impl ToolWindow {
             name.insert(0, 'm');
         }
 
-        form.values.insert("coordinates".into(), coordinates);
+        form.values
+            .insert("coordinates".into(), source.rows.clone());
+        form.geometry_source = Some(source);
         if self.tool == Tool::PyScf {
             form.values.insert("unit".into(), "Angstrom".into());
         } else {
@@ -1418,10 +1436,10 @@ impl ToolWindow {
 
     /// Replace the molecule in the selected backend's entered input with `* xyz` rows, keeping
     /// the rest.
-    pub(super) fn set_text_geometry(&mut self, rows: String, name: String) {
+    pub(super) fn set_text_geometry(&mut self, rows: String, name: String, inputs: qc::Inputs) {
         let result = match self.tool {
-            Tool::Orca => self.orca.set_text_geometry(rows, name),
-            Tool::RustIq => self.rustiq.set_text_geometry(&rows, &name),
+            Tool::Orca => self.orca.set_text_geometry(rows, name, inputs),
+            Tool::RustIq => self.rustiq.set_text_geometry(&rows, &name, inputs),
             Tool::Psi4 | Tool::PyScf => match self.forms.get_mut(&self.tool) {
                 Some(form) => {
                     let (key, replace): (_, fn(&str, &str) -> Result<String, String>) =
@@ -1433,6 +1451,7 @@ impl ToolWindow {
 
                     replace(text, &rows).map(|replaced| {
                         *text = replaced;
+                        form.text_inputs = Some((text.clone(), inputs));
                         form.molecule = Some(name);
                         form.authoritative_mode = form.mode.clone();
                         form.projection_error = None;
@@ -1970,17 +1989,28 @@ impl ToolWindow {
         let tool = self.tool;
         let payload = run.then(|| form.run_payload(tool, proteins));
         let job_name = form.molecule.clone();
-        let geometry_target = if run && tool == Tool::Psi4 && form.mode == "parameters" {
-            form.geometry_target
+        let source = form.geometry_source.as_ref().filter(|s| {
+            run && form.mode == "parameters"
+                && form
+                    .values
+                    .get("coordinates")
+                    .is_some_and(|rows| s.unedited(rows))
+        });
+        let geometry_target = source
+            .filter(|_| tool == Tool::Psi4)
+            .and_then(|s| s.target.clone());
+        let inputs = if run && form.mode == "text" {
+            let key = if tool == Tool::Psi4 {
+                "psi4_input"
+            } else {
+                "pyscf_input"
+            };
+            form.text_inputs
                 .as_ref()
-                .filter(|(rows, _)| {
-                    form.values
-                        .get("coordinates")
-                        .is_some_and(|coords| coords.split_whitespace().eq(rows.split_whitespace()))
-                })
-                .map(|(_, target)| target.clone())
+                .filter(|(text, _)| form.values.get(key) == Some(text))
+                .map(|(_, inputs)| inputs.clone())
         } else {
-            None
+            source.map(|s| s.inputs.clone())
         };
         let export_values = (run
             && matches!(tool, Tool::Psi4 | Tool::PyScf)
@@ -2076,6 +2106,10 @@ impl ToolWindow {
 
                             let prepare = |directory: &Path| {
                                 runs::save_form(directory, saved_form.as_ref());
+                                if let Some(inputs) = inputs {
+                                    qc::save(directory, "submitted-form.json", &inputs)?;
+                                }
+
                                 Ok(payload)
                             };
                             let mut result = if remote {
@@ -2642,6 +2676,12 @@ impl ToolWindow {
                 }
             }
             Some(FileAction::OrcaInput) => self.orca.input_file = path.display().to_string(),
+            Some(FileAction::QmmmProject(geometry)) => {
+                self.request = Some(QcRequest::OpenQmmm {
+                    path: geometry,
+                    templates: crate::quantum_chem::orca::qmmm::Templates::Project(path),
+                });
+            }
             Some(FileAction::OrcaForceField) => {
                 self.orca.params.qmmm_ff = path.display().to_string()
             }

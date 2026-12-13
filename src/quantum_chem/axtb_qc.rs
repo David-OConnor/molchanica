@@ -17,6 +17,7 @@ use crate::external_tools::{RunControl, shared_adapter::AdapterResult};
 pub struct AxtbJob {
     calculation: axtb::AxtbJob,
     target: Option<MolTarget>,
+    pub(crate) inputs: crate::project::qc::Inputs,
     pub activity: String,
     form: Option<Value>,
 }
@@ -26,6 +27,7 @@ impl AxtbJob {
         Ok(Self {
             calculation: axtb::AxtbJob::new(params, title)?,
             target,
+            inputs: Default::default(),
             activity: format!("{} of {title}", params.task.label().to_lowercase()),
             form: runs::params_form(params, title),
         })
@@ -43,6 +45,7 @@ pub(super) fn run_in(
 ) -> io::Result<AdapterResult> {
     control.set_directory(&directory);
     runs::save_form(&directory, job.form.as_ref());
+    crate::project::qc::save(&directory, "geometry.xyz", &job.inputs)?;
 
     // Return on cancellation while the calculation winds down at its next check.
     let worker = {

@@ -7,14 +7,13 @@ use super::{rustiq::toml_string, xtb_qc};
 
 /// Where an ORCA input's geometry goes.
 pub enum OrcaGeometry {
-    /// The input, with its `* xyz` rows replaced.
-    Text(String),
+    /// The rows between `* xyz` and `*`.
+    Rows(Range<usize>),
     /// The file the input reads it from, e.g. with `* xyzfile 0 1 mol.xyz`.
     File(String),
 }
 
-/// Replace the rows of an ORCA input's first `* xyz` block, or name the file `* xyzfile` reads.
-pub fn orca(text: &str, rows: &str) -> Result<OrcaGeometry, String> {
+pub fn orca(text: &str) -> Result<OrcaGeometry, String> {
     let lines = line_ranges(text);
     let header = lines
         .iter()
@@ -39,16 +38,16 @@ pub fn orca(text: &str, rows: &str) -> Result<OrcaGeometry, String> {
                 .ok_or("The * xyz block has no closing *.")?;
             let body = lines[header].end + 1..lines[header + 1 + close].start;
 
-            Ok(OrcaGeometry::Text(splice(
-                text,
-                body.clone(),
-                &replace_rows(&text[body], rows, ""),
-            )))
+            Ok(OrcaGeometry::Rows(body))
         }
         kind => Err(format!(
             "Only * xyz and * xyzfile geometries can be replaced, not * {kind}."
         )),
     }
+}
+
+pub fn set_orca_rows(text: &str, body: Range<usize>, rows: &str) -> String {
+    splice(text, body.clone(), &replace_rows(&text[body], rows, ""))
 }
 
 /// Replace a RustiQ runfile's `[molecule]` geometry with the XYZ itself, in Å.

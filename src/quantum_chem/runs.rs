@@ -396,6 +396,31 @@ pub fn load_result(dir: &Path) -> io::Result<AdapterResult> {
         log,
         unpacked: false,
     };
+
+    // Prefer the chosen run's XYZ even when the original folder still exists.
+    if details["tool_slug"] == "orca"
+        && let Some(log) = recovery.log.as_deref().filter(|&log| log != dir)
+    {
+        let local = |path: &Path| {
+            let local = dir.join(path.strip_prefix(log).ok()?);
+
+            local.is_file().then_some(local)
+        };
+
+        for file in &mut files {
+            if let Some(found) = local(file) {
+                *file = found;
+            }
+        }
+
+        if let Some(found) = details["final_geometry"]
+            .as_str()
+            .and_then(|p| local(Path::new(p)))
+        {
+            details["final_geometry"] = json!(found);
+        }
+    }
+
     if files.is_empty() || files.iter().any(|file| !file.exists()) {
         files = recovery.files(files)?;
     }
@@ -514,8 +539,10 @@ pub fn save_form(directory: &Path, form: Option<&Value>) {
 
 /// Whether a file in a run folder is an output, rather than the run's own record.
 pub fn is_output(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name != RESULT_FILE && name != FORM_FILE)
+    !crate::project::qc::files::is_input(path)
+        && path.file_name().is_some_and(|name| {
+            name != RESULT_FILE && name != FORM_FILE && name != crate::project::qc::FILE
+        })
 }
 
 pub(super) fn save_parameter_result(
