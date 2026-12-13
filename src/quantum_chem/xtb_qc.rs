@@ -25,6 +25,7 @@ use crate::external_tools::{
 pub struct XtbJob {
     calculation: qc::XtbJob,
     target: Option<MolTarget>,
+    pub(crate) inputs: crate::project::qc::Inputs,
     pub activity: String,
     form: Option<Value>,
 }
@@ -34,6 +35,7 @@ impl XtbJob {
         Ok(Self {
             calculation: qc::XtbJob::new(params, title)?,
             target,
+            inputs: Default::default(),
             activity: format!("{} of {title}", params.task.label().to_lowercase()),
             form: runs::params_form(params, title),
         })
@@ -73,6 +75,7 @@ pub(super) fn run_in(
     let program = job.calculation.program();
     control.set_directory(&directory);
     runs::save_form(&directory, job.form.as_ref());
+    crate::project::qc::save(&directory, "geometry.xyz", &job.inputs)?;
 
     let details = job.calculation.run_with(
         &directory,

@@ -19,7 +19,7 @@ use bond_changes::BondAnalysis;
 use dynamics::snapshot::Snapshot;
 use egui::{ComboBox, DragValue, RichText, ScrollArea, TextEdit, Ui};
 use lin_alg::f64::Vec3;
-use mol_defs::molecules::MolType;
+use mol_defs::molecules::{MolType, MoleculeGeneric, small::MoleculeSmall};
 use na_seq::Element;
 
 use super::{
@@ -30,6 +30,7 @@ use super::{
 use crate::{
     external_tools::{RunControl, Tool, find_executable},
     md::{trajectory::TrajFormat, viewer::ViewerMolecule},
+    project::qc,
     state::State,
     ui::COLOR_ACTION,
 };
@@ -626,6 +627,21 @@ fn analyze(
 
     let mut rows = Vec::with_capacity(frames.len());
     let mut spans = BTreeMap::<Pair, (f64, f64, usize)>::new();
+
+    // The MD viewer retains the atoms and bonds shared by all frames.
+    let mut reference = qc::Source {
+        molecule: MoleculeGeneric::Small(MoleculeSmall {
+            common: mol.mol,
+            ..Default::default()
+        }),
+        indices: (0..atoms.len()).collect(),
+        parameters: None,
+    };
+    let file = match method {
+        Method::Native | Method::Orca(_) => "input.inp",
+        _ => "geometry.xyz",
+    };
+
     for frame in frames {
         if control.is_abort_requested() {
             return Err(io::Error::other("Calculation cancelled"));
@@ -681,6 +697,18 @@ fn analyze(
         );
         let path = directory.join(format!("frame-{}", frame.number));
         fs::create_dir(&path)?;
+
+        reference
+            .molecule
+            .common_mut()
+            .atom_posits
+            .clone_from(&positions);
+        qc::files::write(
+            &path.join(qc::files::DIR),
+            file,
+            std::slice::from_ref(&reference),
+        )?;
+
         let (energy, orders) = method
             .calculate(geometry, &path, charge, multiplicity, &control)
             .map_err(|e| {
@@ -729,10 +757,11 @@ fn analyze(
         title,
         index: method.index(),
         directory,
-        atoms: mol
-            .mol
+        atoms: reference
+            .molecule
+            .common()
             .atoms
-            .into_iter()
+            .iter()
             .map(|a| (a.element, a.serial_number))
             .collect(),
         rows,

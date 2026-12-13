@@ -17,7 +17,7 @@ use std::{
 #[cfg(feature = "adme")]
 use adme::{DatasetTdc, TherapeuticProperties, infer::Infer, infer_therapeutic_props};
 use bio_files::{
-    DensityMap, MmCif, Mol2, Mol2ConformerSet, Pdbqt, SdfFormat, Xyz,
+    DensityMap, Mol2, Mol2ConformerSet, Pdbqt, SdfFormat, Xyz,
     gromacs::gro::{AtomGro, Gro},
     md_params::ForceFieldParams,
     sdf::Sdf,
@@ -72,6 +72,7 @@ use crate::{
 pub mod download_mols;
 pub mod ff_params;
 pub(crate) mod managed_mols;
+pub(crate) mod peptide_cif;
 pub mod sequence;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -230,7 +231,7 @@ fn set_mol2_name_notes(text: &str, common: &MoleculeCommon) -> String {
     bio_files::set_mol2_comment(&text, &common.notes)
 }
 
-fn set_cif_name_notes(text: &str, common: &MoleculeCommon) -> String {
+pub(crate) fn set_cif_name_notes(text: &str, common: &MoleculeCommon) -> String {
     let name = common.name.as_deref().unwrap_or_default();
     let text = bio_files::set_cif_item(text, NAME_KEY_MMCIF, name);
 
@@ -327,7 +328,7 @@ pub(crate) fn flush_name_notes(state: &mut State, force: bool) {
 }
 
 /// Load a Mol2, using file metadata and falling back to older managed manifests.
-fn mol_from_mol2(
+pub(crate) fn mol_from_mol2(
     mol2: Mol2,
     manifest: Option<&ManagedMolManifest>,
     path: &Path,
@@ -475,15 +476,11 @@ pub(crate) fn parse_session_history(
                     MoleculeGeneric::Small(molecule)
                 }
                 "cif" => {
-                    let data = fs::read_to_string(path)?;
-                    let cif = MmCif::new(&data)?;
                     let ff_map = peptide_ff_q_map.ok_or_else(|| {
                         io::Error::other("Missing FF map when opening a protein; can't validate H")
                     })?;
-                    let mut molecule =
-                        MoleculePeptide::from_mmcif(cif, ff_map, Some(path.to_owned()), ph)?;
-                    molecule.set_source_cif(data)?;
-                    MoleculeGeneric::Peptide(molecule)
+
+                    MoleculeGeneric::Peptide(peptide_cif::load(path, ff_map, ph)?)
                 }
                 _ => {
                     return Err(io::Error::new(
@@ -814,24 +811,13 @@ impl State {
                     return self.open_density_file(path, scene, engine_updates);
                 }
 
-                let data_str = fs::read_to_string(path)?;
-                let cif_data = MmCif::new(&data_str)?;
-
                 let Some(ff_map) = &self.ff_param_set.amber().unwrap().peptide_ff_q_map else {
                     return Err(io::Error::other(
                         "Missing FF map when opening a protein; can't validate H",
                     ));
                 };
 
-                let mut mol = MoleculePeptide::from_mmcif(
-                    cif_data,
-                    ff_map,
-                    Some(path.to_owned()),
-                    self.to_save.ph,
-                )?;
-                mol.set_source_cif(data_str)?;
-
-                Ok(MoleculeGeneric::Peptide(mol))
+                peptide_cif::load(path, ff_map, self.to_save.ph).map(MoleculeGeneric::Peptide)
             }
             _ => Err(io::Error::new(
                 ErrorKind::InvalidData,
@@ -1366,6 +1352,16 @@ impl State {
         );
     }
 
+    /// Keep the relative placement and topology of a QM/MM complex.
+    pub(crate) fn load_qc_molecule(
+        &mut self,
+        mol: MoleculeGeneric,
+        scene: &mut Scene,
+        updates: &mut EngineUpdates,
+    ) {
+        self.load_mol_to_state_inner(mol, scene, updates, None, MolLoad::ExactGeometry);
+    }
+
     pub(crate) fn load_md_frame_to_state(
         &mut self,
         mol: MoleculeCommon,
@@ -1548,7 +1544,9 @@ impl State {
                 (ident, centroid)
             }
             MoleculeGeneric::NucleicAcid(mut mol) => {
-                place_mol_in_view(&mut mol.common, self, &scene.camera);
+                if mode != MolLoad::ExactGeometry {
+                    place_mol_in_view(&mut mol.common, self, &scene.camera);
+                }
 
                 let centroid = mol.common.centroid();
                 let ident = mol.common.ident.clone();
@@ -1562,7 +1560,9 @@ impl State {
                 (ident, centroid)
             }
             MoleculeGeneric::Lipid(mut mol) => {
-                place_mol_in_view(&mut mol.common, self, &scene.camera);
+                if mode != MolLoad::ExactGeometry {
+                    place_mol_in_view(&mut mol.common, self, &scene.camera);
+                }
 
                 let centroid = mol.common.centroid();
                 let ident = mol.common.ident.clone();
@@ -1579,7 +1579,9 @@ impl State {
                 (ident, centroid)
             }
             MoleculeGeneric::Pocket(mut mol) => {
-                place_mol_in_view(&mut mol.common, self, &scene.camera);
+                if mode != MolLoad::ExactGeometry {
+                    place_mol_in_view(&mut mol.common, self, &scene.camera);
+                }
 
                 let centroid = mol.common.centroid();
                 let ident = mol.common.ident.clone();

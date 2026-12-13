@@ -20,6 +20,7 @@ use super::{
     choice_override, input_preview_ui, override_box, qmmm::Regions, zero_is_default,
 };
 use crate::{
+    project::qc,
     quantum_chem::{
         KCAL_PER_HARTREE,
         atom_order::{AtomOrder, match_atoms},
@@ -71,13 +72,14 @@ pub(in crate::ui::popup) struct GeometrySources {
 }
 
 /// The molecules a form's geometry was taken from.
-pub(super) struct GeometrySource {
+pub(in crate::ui::popup) struct GeometrySource {
     pub name: String,
     /// Set when from a single molecule.
-    target: Option<MolTarget>,
+    pub target: Option<MolTarget>,
     /// Its rows' elements; the geometry is still these molecules' while they match.
     pub elements: Vec<Option<Element>>,
-    rows: String,
+    pub rows: String,
+    pub inputs: qc::Inputs,
     pub charge_sum: Option<f32>,
 }
 
@@ -87,14 +89,22 @@ impl GeometrySource {
         name: String,
         target: Option<MolTarget>,
         charge_sum: Option<f32>,
+        inputs: qc::Inputs,
     ) -> Self {
         Self {
             name,
             target,
             elements: geometry_elements(&rows),
             rows,
+            inputs,
             charge_sum,
         }
+    }
+
+    pub fn saved(rows: String, name: String, saved: &SavedInput) -> Self {
+        let inputs = qc::saved_inputs(&saved.directory, &rows);
+
+        Self::new(rows, name, saved.target(), None, inputs)
     }
 
     /// Whether `geometry` is still the rows taken, whitespace aside.
@@ -124,19 +134,27 @@ pub(in crate::ui::popup) enum GeometrySlot {
 }
 
 /// What to put in the run folder under an [`InputFile`]'s name.
-pub(in crate::ui::popup) enum FileSource {
+enum FileSource {
     /// Copied from disk.
     Path(PathBuf),
     /// Molecules' atoms, as an XYZ file. `label` names them.
-    Written { label: String, text: String },
+    Written {
+        label: String,
+        text: String,
+        inputs: qc::Inputs,
+    },
+}
+
+impl FileSource {
+    fn from_disk(path: PathBuf) -> Self {
+        Self::Path(std::path::absolute(&path).unwrap_or(path))
+    }
 }
 
 /// A file the entered input refers to by name.
-pub(in crate::ui::popup) struct InputFile {
-    pub name: String,
-    pub source: Option<FileSource>,
-    /// Whether the input still refers to it. Kept while set, e.g. while its name is retyped.
-    referenced: bool,
+struct InputFile {
+    name: String,
+    source: Option<FileSource>,
 }
 
 /// The ORCA form's state.
@@ -145,16 +163,15 @@ pub(in crate::ui::popup) struct OrcaForm {
     pub mode: InputMode,
     pub params: OrcaParams,
     /// A complete input, for [`InputMode::Text`].
-    pub text: String,
+    text: String,
     /// Files [`Self::text`] refers to by name, and what to put in the run folder for each.
-    pub files: Vec<InputFile>,
-    /// The text [`Self::files`] was last matched to.
-    files_text: String,
+    files: Vec<InputFile>,
     /// For [`InputMode::Upload`].
     pub input_file: String,
     /// The parameters [`Self::text`] was last written from; regenerated on switching to the text
     /// mode if they have changed since.
     text_source: Option<OrcaParams>,
+    inline_inputs: qc::Inputs,
     /// The input the parameters make, shown above them.
     pub preview: InputPreview,
     /// The parameters the preview was made from.
@@ -169,7 +186,7 @@ pub(in crate::ui::popup) struct OrcaForm {
     region_origins: RegionOrigins,
     pub(super) geometry_from: Option<GeometryFrom>,
     /// The NEB product's molecules, and the rows taken from them.
-    product_source: Option<(String, String)>,
+    product_source: Option<(String, String, qc::Inputs)>,
     /// The NEB product's atom count, and why it can't be used, as of the preview.
     product_count: usize,
     neb_error: Option<&'static str>,
@@ -223,9 +240,9 @@ impl OrcaForm {
             mode: self.mode,
             text: std::mem::take(&mut self.text),
             files: std::mem::take(&mut self.files),
-            files_text: std::mem::take(&mut self.files_text),
             input_file: std::mem::take(&mut self.input_file),
             text_source: self.text_source.take(),
+            inline_inputs: std::mem::take(&mut self.inline_inputs),
             ..Default::default()
         };
         self.params.nprocs = nprocs;
@@ -266,11 +283,22 @@ impl OrcaForm {
 
             // Not `set_geometry`, which clears the QM/MM regions.
             *self = Self {
-                geometry_source: Some(GeometrySource::new(rows, title, saved.target(), None)),
+                geometry_source: Some(GeometrySource::saved(rows, title, saved)),
                 params,
                 ..Default::default()
             };
             self.params.nprocs = nprocs;
+
+            if saved.details["input_molecules"].is_number()
+                && self
+                    .geometry_source
+                    .as_ref()
+                    .is_none_or(|s| s.inputs.is_empty())
+            {
+                note = Some(
+                    "Couldn't restore the run's input molecules. Reselect them before rerunning.",
+                );
+            }
 
             if self.params.qmmm_ff == "system.ORCAFF.prms" {
                 self.params.prepared_qmmm_ff = saved.file(&self.params.qmmm_ff).map(Into::into);
@@ -281,17 +309,15 @@ impl OrcaForm {
             }
         }
 
-        self.files.clear();
-        self.files_text.clear();
-        self.text = input;
-        self.text_source = Some(self.params.clone());
-        self.sync_files();
-        for file in &mut self.files {
-            let path = saved.directory.join(&file.name);
-            if path.is_file() {
-                file.source = Some(FileSource::Path(path));
-            }
-        }
+        self.set_text_from_disk(input, &saved.directory);
+        self.inline_inputs = if mode == "parameters" {
+            self.geometry_source
+                .as_ref()
+                .map(|s| s.inputs.clone())
+                .unwrap_or_default()
+        } else {
+            qc::load(&saved.directory).unwrap_or_default().into()
+        };
 
         // The file chosen, if it's still there.
         let input_file = saved.form["input_file"]
@@ -309,9 +335,13 @@ impl OrcaForm {
         note
     }
 
-    /// Record that the text was written from the current parameters, and set the files it refers
-    /// to from them.
-    pub fn set_text_from_params(&mut self, text: String) {
+    /// Write the input and its files from the parameters.
+    pub fn set_text_from_params(&mut self) {
+        self.text = self.params.make_input(self.title());
+        self.text_source = Some(self.params.clone());
+        self.inline_inputs = self.inputs();
+        self.sync_files();
+
         let product = self.product_name().unwrap_or("Product").to_owned();
         for (name, contents) in self.params.input_files(self.title()) {
             let count = contents.lines().next().unwrap_or_default().trim();
@@ -321,87 +351,121 @@ impl OrcaForm {
                 name.clone()
             };
             self.set_file(
-                name,
+                &name,
                 FileSource::Written {
                     label,
                     text: contents,
+                    inputs: match name.as_str() {
+                        "reactant.xyz" => self.inline_inputs.clone(),
+                        NEB_PRODUCT => self.product_inputs(),
+                        _ => Default::default(),
+                    },
                 },
             );
         }
+
         if self.params.task == OrcaTask::ConformerSearch
             && let Some(path) = self.params.goat.read_ensemble.clone()
         {
-            self.set_file(GOAT_ENSEMBLE_INPUT.to_owned(), FileSource::Path(path));
+            self.set_file(GOAT_ENSEMBLE_INPUT, FileSource::from_disk(path));
         }
-
-        self.text = text;
-        self.text_source = Some(self.params.clone());
     }
 
     pub fn edit_input_file(&mut self) -> std::io::Result<()> {
         let path = PathBuf::from(self.input_file.trim());
         let text = std::fs::read_to_string(&path)?;
-        self.files.clear();
-        self.files_text.clear();
-        self.text = text;
-        self.text_source = Some(self.params.clone());
-        self.sync_files();
-        for file in &mut self.files {
-            let sibling = path.with_file_name(&file.name);
-            if sibling.is_file() {
-                file.source = Some(FileSource::Path(sibling));
-            }
-        }
+
+        self.set_text_from_disk(text, path.parent().unwrap_or(Path::new(".")));
         self.mode = InputMode::Text;
 
         Ok(())
     }
 
-    /// Match [`Self::files`] to the files the text refers to.
-    pub fn sync_files(&mut self) {
-        if self.files_text == self.text {
-            return;
-        }
+    fn set_text_from_disk(&mut self, text: String, directory: &Path) {
+        self.text = text;
+        self.inline_inputs = Default::default();
+        self.text_source = Some(self.params.clone());
+        self.files.clear();
+        self.sync_files();
 
+        for file in &mut self.files {
+            let sibling = directory.join(&file.name);
+            if sibling.is_file() {
+                file.source = Some(FileSource::from_disk(sibling));
+            }
+        }
+    }
+
+    /// Keep selections only for names still in the input.
+    fn sync_files(&mut self) {
         let mut old = std::mem::take(&mut self.files);
         for name in referenced_files(&self.text) {
             let source = old
-                .iter()
-                .position(|file| file.name == name)
-                .and_then(|i| old.remove(i).source);
-            self.files.push(InputFile {
-                name,
-                source,
-                referenced: true,
-            });
-        }
-        self.files.extend(
-            old.into_iter()
-                .filter(|file| file.source.is_some())
-                .map(|file| InputFile {
-                    referenced: false,
-                    ..file
-                }),
-        );
+                .iter_mut()
+                .find(|file| file.name == name)
+                .and_then(|file| file.source.take());
 
-        self.files_text = self.text.clone();
+            self.files.push(InputFile { name, source });
+        }
     }
 
-    fn set_file(&mut self, name: String, source: FileSource) {
-        match self.files.iter_mut().find(|file| file.name == name) {
-            Some(file) => file.source = Some(source),
-            None => self.files.push(InputFile {
-                name,
-                source: Some(source),
-                referenced: false,
-            }),
+    fn set_file(&mut self, name: &str, source: FileSource) {
+        if let Some(file) = self.files.iter_mut().find(|file| file.name == name) {
+            file.source = Some(source);
         }
-        // Rematch, to mark it referenced.
-        self.files_text.clear();
     }
 
-    /// The files to put in the run folder for the entered input.
-    pub fn job_files(&self) -> Vec<JobFile> {
+    pub(super) fn parameters_job(&self) -> OrcaJob {
+        let mut job = OrcaJob::from_params(&self.params, self.title(), self.target());
+        let file = if self.params.task == OrcaTask::Qmmm {
+            "reactant.xyz"
+        } else {
+            "input.inp"
+        };
+        job.add_inputs(file, self.inputs());
+
+        if self.params.task == OrcaTask::Neb {
+            job.add_inputs(NEB_PRODUCT, self.product_inputs());
+        }
+
+        job
+    }
+
+    pub(super) fn text_job(&self) -> OrcaJob {
+        let mut job = OrcaJob::from_text(self.text.clone(), "text", self.job_files());
+        let mut files: Vec<_> = self.files.iter().collect();
+
+        match input_geometry::orca(&self.text) {
+            Ok(OrcaGeometry::Rows(body))
+                if qc::matches_rows(&self.inline_inputs, &self.text[body.clone()]) =>
+            {
+                job.add_inputs("input.inp", self.inline_inputs.clone());
+            }
+            Ok(OrcaGeometry::File(main)) => files.sort_by_key(|f| f.name != main),
+            _ => {}
+        }
+
+        for file in files {
+            match &file.source {
+                Some(FileSource::Written { inputs, .. }) => {
+                    job.add_inputs(&file.name, inputs.clone())
+                }
+                Some(FileSource::Path(path))
+                    if !self.inline_inputs.is_empty()
+                        && file.name.ends_with(".xyz")
+                        && read_xyz_rows(path)
+                            .is_ok_and(|rows| qc::matches_rows(&self.inline_inputs, &rows)) =>
+                {
+                    job.add_inputs(&file.name, self.inline_inputs.clone());
+                }
+                _ => {}
+            }
+        }
+
+        job
+    }
+
+    fn job_files(&self) -> Vec<JobFile> {
         self.files
             .iter()
             .filter_map(|file| {
@@ -419,34 +483,63 @@ impl OrcaForm {
     }
 
     /// Put molecules' atoms, as `* xyz` rows, in the NEB product, or in a file the input refers to.
-    pub fn set_atoms(&mut self, slot: GeometrySlot, rows: String, name: String) {
+    pub fn set_atoms(
+        &mut self,
+        slot: GeometrySlot,
+        rows: String,
+        name: String,
+        inputs: qc::Inputs,
+    ) {
         match slot {
-            GeometrySlot::Product => self.set_product(rows, name),
+            GeometrySlot::Product => self.set_product(rows, name, inputs),
             GeometrySlot::File(file) => {
                 let label = format!("{name}, {} atoms", rows.lines().count());
                 let text = xyz_file(&rows, &name);
-                self.set_file(file, FileSource::Written { label, text });
+                self.set_file(
+                    &file,
+                    FileSource::Written {
+                        label,
+                        text,
+                        inputs,
+                    },
+                );
             }
         }
     }
 
     /// Replace the entered input's molecule with `* xyz` rows: its own rows, or the file its
     /// `* xyzfile` reads.
-    pub fn set_text_geometry(&mut self, rows: String, name: String) -> Result<(), String> {
-        match input_geometry::orca(&self.text, &rows)? {
-            OrcaGeometry::Text(text) => self.text = text,
-            OrcaGeometry::File(file) => self.set_atoms(GeometrySlot::File(file), rows, name),
+    pub fn set_text_geometry(
+        &mut self,
+        rows: String,
+        name: String,
+        inputs: qc::Inputs,
+    ) -> Result<(), String> {
+        match input_geometry::orca(&self.text)? {
+            OrcaGeometry::Rows(body) => {
+                self.text = input_geometry::set_orca_rows(&self.text, body, &rows);
+                self.inline_inputs = inputs;
+                self.sync_files();
+            }
+            OrcaGeometry::File(file) => {
+                if !self.files.iter().any(|f| f.name == file) {
+                    return Err("Use a bare file name in * xyzfile, e.g. reactant.xyz.".into());
+                }
+
+                self.set_atoms(GeometrySlot::File(file), rows, name, inputs);
+            }
         }
 
         Ok(())
     }
 
-    pub fn set_amber_file(&mut self, file: String, contents: &str, label: String) {
+    pub fn set_amber_file(&mut self, file: &str, contents: &str, label: String) {
         self.set_file(
             file,
             FileSource::Written {
                 text: contents.to_owned(),
                 label,
+                inputs: Default::default(),
             },
         );
     }
@@ -460,22 +553,30 @@ impl OrcaForm {
                     || "Product".to_owned(),
                     |name| name.to_string_lossy().into(),
                 );
-                self.set_product(rows, name);
+                self.set_product(rows, name, Default::default());
             }
-            GeometrySlot::File(file) => self.set_file(file, FileSource::Path(path)),
+            GeometrySlot::File(file) => self.set_file(&file, FileSource::from_disk(path)),
         }
 
         Ok(())
     }
 
-    fn set_product(&mut self, rows: String, name: String) {
-        self.product_source = Some((name, rows.clone()));
+    fn set_product(&mut self, rows: String, name: String, inputs: qc::Inputs) {
+        self.product_source = Some((name, rows.clone(), inputs));
         self.params.neb_product = rows;
+    }
+
+    fn product_inputs(&self) -> qc::Inputs {
+        self.product_source
+            .as_ref()
+            .filter(|_| self.product_name().is_some())
+            .map(|(_, _, inputs)| inputs.clone())
+            .unwrap_or_default()
     }
 
     /// The molecules the NEB product came from, while its rows are unedited.
     fn product_name(&self) -> Option<&str> {
-        let (name, rows) = self.product_source.as_ref()?;
+        let (name, rows, _) = self.product_source.as_ref()?;
 
         rows.split_whitespace()
             .eq(self.params.neb_product.split_whitespace())
@@ -483,15 +584,9 @@ impl OrcaForm {
     }
 
     /// Replace the geometry with molecules' atoms.
-    pub fn set_geometry(
-        &mut self,
-        rows: String,
-        name: String,
-        target: Option<MolTarget>,
-        charge_sum: Option<f32>,
-    ) {
-        self.geometry_source = Some(GeometrySource::new(rows.clone(), name, target, charge_sum));
-        self.params.geometry = rows;
+    pub(super) fn set_geometry(&mut self, source: GeometrySource) {
+        self.params.geometry = source.rows.clone();
+        self.geometry_source = Some(source);
         self.qmmm_regions = Default::default();
         self.geometry_from = None;
         if self.params.prepared_qmmm_ff.take().is_some()
@@ -510,7 +605,13 @@ impl OrcaForm {
         let rows = read_xyz_rows(geometry)
             .map_err(|_| std::io::Error::other("The transition-state XYZ is invalid."))?;
 
-        self.set_geometry(rows, "Transition state".into(), None, None);
+        self.set_geometry(GeometrySource::new(
+            rows,
+            "Transition state".into(),
+            None,
+            None,
+            Default::default(),
+        ));
         self.params.irc_hessian = Some(hessian);
         self.params.task = OrcaTask::Irc;
         self.mode = InputMode::Parameters;
@@ -523,6 +624,13 @@ impl OrcaForm {
         self.geometry_source
             .as_ref()
             .filter(|source| source.elements == self.elements)
+    }
+
+    pub(super) fn inputs(&self) -> crate::project::qc::Inputs {
+        self.source()
+            .filter(|s| s.unedited(&self.params.geometry))
+            .map(|s| s.inputs.clone())
+            .unwrap_or_default()
     }
 
     /// The molecule to apply results to.
@@ -763,7 +871,10 @@ fn text_input_ui(
         {
             event.make_text = true;
         }
-        super::text_input_btns(&mut form.text, ui);
+        if super::text_input_btns(&mut form.text, ui) {
+            form.files.clear();
+        }
+
         ui.hyperlink_to(
             "Input reference",
             "https://www.faccts.de/docs/orca/7.0/manual/contents/essentials/input.html",
@@ -773,8 +884,6 @@ fn text_input_ui(
     ui.label(
         RichText::new("Runs as written. Edits here don't carry back to the parameters.").small(),
     );
-
-    form.sync_files();
 
     // Reserve room for wrapped file rows, the heading, and the resize bar.
     let height = ui.available_height();
@@ -787,19 +896,22 @@ fn text_input_ui(
     let files_height =
         (row_height * (lines_per_file * form.files.len() as f32 + 2.)).min(height * 0.6);
     let max_height = (height - files_height).max(64.);
+
     let editor = TextEdit::multiline(&mut form.text)
         .code_editor()
         .desired_rows(20)
         .desired_width(f32::INFINITY);
     let id = ui.make_persistent_id("orca_text");
-    resizable_text_edit(ui, id, editor, max_height, max_height);
+    if resizable_text_edit(ui, id, editor, max_height, max_height).changed() {
+        form.sync_files();
+    }
 
-    input_files_ui(&mut form.files, sources, event, ui);
+    input_files_ui(&form.files, sources, event, ui);
 }
 
 /// The files an entered input refers to by name, each from molecules or from disk.
 fn input_files_ui(
-    files: &mut Vec<InputFile>,
+    files: &[InputFile],
     sources: &GeometrySources,
     event: &mut FormEvent,
     ui: &mut Ui,
@@ -815,26 +927,26 @@ fn input_files_ui(
             )
             .small(),
         );
+
         return;
     }
 
     ui.label("Files the input refers to").on_hover_text(help);
 
-    let mut remove = None;
-    for (i, file) in files.iter().enumerate() {
+    for file in files {
         ui.horizontal_wrapped(|ui| {
-            ui.monospace(&file.name);
+            ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+            ui.label(RichText::new(&file.name).monospace().color(Color32::WHITE));
 
             match &file.source {
                 None => {
                     ui.colored_label(COLOR_AMBER, "Not set");
                 }
                 Some(FileSource::Path(path)) => {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    ui.label(name).on_hover_text(path.display().to_string());
+                    ui.colored_label(Color32::GREEN, path.display().to_string());
                 }
                 Some(FileSource::Written { label, .. }) => {
-                    ui.label(label);
+                    ui.colored_label(Color32::GREEN, label);
                 }
             }
 
@@ -853,19 +965,7 @@ fn input_files_ui(
             if ui.button("Choose file…").clicked() {
                 event.pick_from_disk = Some(slot);
             }
-            if !file.referenced
-                && ui
-                    .small_button("✕")
-                    .on_hover_text("The input no longer refers to this file. Remove it.")
-                    .clicked()
-            {
-                remove = Some(i);
-            }
         });
-    }
-
-    if let Some(i) = remove {
-        files.remove(i);
     }
 }
 
@@ -947,9 +1047,10 @@ pub(super) use keyword_combo;
 use crate::quantum_chem::orca::{
     AuxBasis, BASIS_CATEGORIES, ChargeScheme, DftGrid, Dispersion, FreqKind, GOAT_ENSEMBLE_INPUT,
     IrcDirection, JobFile, JobFileSource, MAX_SCAN_COORDS, METHODS, MdThermostat, MolTarget,
-    NEB_PRODUCT, NebKind, OPT_THRESHOLDS, OrcaParams, OrcaTask, QmmmMm, Reference, RiApprox,
-    SOLVENTS, ScanCoord, ScanKind, ScfAid, ScfConv, Solvation, electron_count, geometry_atoms,
-    geometry_elements, geometry_positions, referenced_files, reorder_rows, round_to, xyz_file,
+    NEB_PRODUCT, NebKind, OPT_THRESHOLDS, OrcaJob, OrcaParams, OrcaTask, QmmmMm, Reference,
+    RiApprox, SOLVENTS, ScanCoord, ScanKind, ScfAid, ScfConv, Solvation, electron_count,
+    geometry_atoms, geometry_elements, geometry_positions, referenced_files, reorder_rows,
+    round_to, xyz_file,
 };
 
 const DOCS: &str = "https://www.faccts.de/docs/orca/7.0/manual/";
