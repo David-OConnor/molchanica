@@ -2110,25 +2110,32 @@ pub(crate) fn check_mpi(orca: &Path, input: &str) -> io::Result<()> {
     }
 }
 
-/// ORCA runs external xTB methods through `XTBEXE`. Point it at the managed xtb, unless it already
-/// names one that exists.
-fn set_xtb_executable(command: &mut Command, method: &str) {
-    if !is_external_xtb(method) {
-        return;
-    }
-    let current = std::env::var_os("XTBEXE");
-    if current.is_some_and(|path| Path::new(&path).is_file()) {
-        return;
+/// Select xTB for this ORCA process, including pasted and uploaded inputs.
+fn set_xtb_executable(command: &mut Command, input: &str) -> io::Result<()> {
+    let method = input
+        .lines()
+        .filter_map(|line| line.split('#').next()?.trim_start().strip_prefix('!'))
+        .flat_map(str::split_whitespace)
+        .find(|word| is_external_xtb(word));
+
+    let Some(method) = method else {
+        return Ok(());
+    };
+
+    // Standard xtb can ignore --gxtb and return a successful GFN2 result.
+    if method.eq_ignore_ascii_case("g-xTB") {
+        command.env("XTBEXE", find_executable(Tool::Gxtb)?);
+    } else if let Ok(xtb) = find_executable(Tool::Xtb) {
+        command.env("XTBEXE", xtb);
+        if method.eq_ignore_ascii_case("XTB0") || method.eq_ignore_ascii_case("GFN0-xTB") {
+            super::xtb_qc::gfn0_data_path(command);
+        }
+    } else if std::env::var_os("XTBEXE").is_some_and(|path| !Path::new(&path).is_file()) {
+        // Let ORCA look for otool_xtb or xtb beside its own executable.
+        command.env_remove("XTBEXE");
     }
 
-    let tool = if method.trim().eq_ignore_ascii_case("g-xtb") {
-        Tool::Gxtb
-    } else {
-        Tool::Xtb
-    };
-    if let Ok(xtb) = find_executable(tool) {
-        command.env("XTBEXE", xtb);
-    }
+    Ok(())
 }
 
 /// Whether ORCA is installed, and can run in parallel.
@@ -2190,12 +2197,7 @@ pub(super) fn run_in(
     }
 
     let mut command = Command::new(&executable);
-    if job.summary["method"] == "XTB0" {
-        super::xtb_qc::gfn0_data_path(&mut command);
-    }
-    if let Some(method) = job.summary["method"].as_str() {
-        set_xtb_executable(&mut command, method);
-    }
+    set_xtb_executable(&mut command, &job.input)?;
 
     command
         .arg(input.file_name().unwrap())
@@ -2222,6 +2224,12 @@ pub(super) fn run_in(
     };
 
     let text = fs::read_to_string(&out_path).unwrap_or_default();
+    if text.contains("Unknown option '--gxtb'") {
+        return Err(with_run_files(
+            "The selected xtb executable ignored --gxtb. Check the g-xTB installation or GXTB_EXECUTABLE.".to_owned(),
+        ));
+    }
+
     let normal = output::terminated_normally(&text);
     if let Err(error) = execution {
         let reason = output::error_message(&text).unwrap_or_else(|| error.to_string());
