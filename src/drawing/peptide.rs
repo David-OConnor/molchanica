@@ -557,12 +557,12 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
         .iter()
         .rev()
         .find(|c| c.enabled && c.object == object_key);
-    let owns_shared_mesh = state.peptide_for_tools_i() == Some(mol_i);
+    let selected_peptide = state.peptide_for_tools_i() == Some(mol_i);
     // Dots and solvent-surface views still use shared mesh slots. Ribbons for other peptides
     // are collected into a second mesh by the scene flag handler.
     let mol_view = effective_mol_view_peptide(state, mol_i);
 
-    if owns_shared_mesh && mol_view == MoleculeView::Ribbon {
+    if selected_peptide && mol_view == MoleculeView::Ribbon {
         let transform =
             if state.volatile.flags.ss_mesh_created && !state.volatile.flags.update_ss_mesh {
                 state.volatile.mol_manip.ribbon_mesh_transform
@@ -583,7 +583,7 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
     }
 
     // Note that this renders over a sticks model.
-    if owns_shared_mesh
+    if selected_peptide
         && !state.ui.visibility.hide_protein
         && mol_view == MoleculeView::Dots
         && !state.volatile.mol_manip.peptide_mesh_manip_pending
@@ -598,7 +598,7 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
     }
 
     // todo: Consider if you handle this here, or in a sep fn.
-    if owns_shared_mesh && !state.ui.visibility.hide_protein && mol_view == MoleculeView::Surface {
+    if selected_peptide && !state.ui.visibility.hide_protein && mol_view == MoleculeView::Surface {
         let transform = if state.volatile.flags.sas_mesh_created {
             state.volatile.mol_manip.surface_mesh_transform
         } else {
@@ -614,10 +614,11 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
 
     let chains_invis: Vec<&Chain> = mol.chains.iter().filter(|c| !c.visible).collect();
 
-    let sel = if !mol_active || ui.selection.is_bond() {
-        &Selection::None
-    } else {
-        &ui.selection
+    // Move to keeps the mobile molecule active while selecting a protein residue.
+    let sel = match &ui.selection {
+        Selection::Residue(_) if selected_peptide => &ui.selection,
+        sel if mol_active && !sel.is_bond() => sel,
+        _ => &Selection::None,
     };
 
     // Draw water oxygens as balls. Hydrogens, if present, are drawn as other atoms are.

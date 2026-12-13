@@ -164,45 +164,54 @@ fn chain_filter(
         .on_hover_text("Limit the table to these chains.");
 }
 
-/// A chain visibility change requested from the chain vis row.
-enum ChainVisAction {
-    /// Toggle the chain at this index.
+pub(super) enum ChainAction {
     Toggle(usize),
-    /// Set every chain's visibility to this value.
     SetAll(bool),
 }
 
-/// A visibility toggle per chain, with All and None buttons. Returns the action clicked.
-fn chain_vis_row(mol: &MoleculePeptide, ui: &mut Ui) -> Option<ChainVisAction> {
+/// Each chain supplies its label and whether it's shown.
+pub(super) fn chain_buttons<'a>(
+    ui: &mut Ui,
+    label: &str,
+    chains: impl Iterator<Item = (&'a str, bool)>,
+) -> Option<ChainAction> {
     let mut clicked = None;
 
     ui.horizontal_wrapped(|ui| {
-        ui.label("Chain vis:");
+        ui.label(label);
 
         if ui.button("All").on_hover_text("Show all chains.").clicked() {
-            clicked = Some(ChainVisAction::SetAll(true));
+            clicked = Some(ChainAction::SetAll(true));
         }
         if ui
             .button("None")
             .on_hover_text("Hide all chains.")
             .clicked()
         {
-            clicked = Some(ChainVisAction::SetAll(false));
+            clicked = Some(ChainAction::SetAll(false));
         }
 
-        for (i, chain) in mol.chains.iter().enumerate() {
-            let color = active_color(chain.visible);
+        for (i, (id, shown)) in chains.enumerate() {
+            let color = active_color(shown);
 
-            if ui
-                .button(RichText::new(chain.id.clone()).color(color))
-                .clicked()
-            {
-                clicked = Some(ChainVisAction::Toggle(i));
+            if ui.button(RichText::new(id).color(color)).clicked() {
+                clicked = Some(ChainAction::Toggle(i));
             }
         }
     });
 
     clicked
+}
+
+pub(super) fn select_peptide_residue(state: &mut State, peptide_i: usize, res_i: usize) {
+    if state.volatile.active_peptide != Some(peptide_i) {
+        state.volatile.active_peptide = Some(peptide_i);
+        state.volatile.set_aa_seq(state.peptides.get(peptide_i));
+        state.volatile.flags.ss_mesh_created = false;
+        state.volatile.flags.sas_mesh_created = false;
+    }
+
+    state.ui.selection = Selection::Residue(res_i);
 }
 
 /// Create ligands from hetero residues and pockets around protein residues.
@@ -224,7 +233,8 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
         format!("Residues and chains from {}", mol.common.ident),
         Color32::WHITE
     );
-    let chain_vis_action = chain_vis_row(mol, ui);
+    let chains = mol.chains.iter().map(|c| (c.id.as_str(), c.visible));
+    let chain_vis_action = chain_buttons(ui, "Chain vis:", chains);
     ui.separator();
     ui.add_space(ROW_SPACING);
 
@@ -494,10 +504,10 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
     if let Some(action) = chain_vis_action {
         let chains = &mut state.peptides[peptide_i].chains;
         match action {
-            ChainVisAction::Toggle(chain_i) => {
+            ChainAction::Toggle(chain_i) => {
                 chains[chain_i].visible = !chains[chain_i].visible;
             }
-            ChainVisAction::SetAll(visible) => {
+            ChainAction::SetAll(visible) => {
                 for chain in chains.iter_mut() {
                     chain.visible = visible;
                 }
@@ -514,8 +524,7 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
 
     if let Some(res_i) = res_to_select {
         state.volatile.active_mol = Some((MolType::Peptide, peptide_i));
-        state.volatile.active_peptide = Some(peptide_i);
-        state.ui.selection = Selection::Residue(res_i);
+        select_peptide_residue(state, peptide_i, res_i);
 
         if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut() {
             state.volatile.orbit_center = state.volatile.active_mol;
