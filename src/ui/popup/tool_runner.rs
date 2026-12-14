@@ -67,6 +67,7 @@ use crate::{
 /// Outputs larger than this are not previewed inline.
 const MAX_PREVIEW_BYTES: u64 = 2_000_000;
 
+const REMOTE_NOTE: &str = "Runs on athanortools.com. Raw outputs are downloaded and saved locally.";
 const OPEN_RUN_HELP: &str = "Open a saved run's results and inputs. Choose its folder \
     (double-click it), or a file in it, e.g. result.json, input.inp, xtb.out, \
     submitted-form.json, or raw-results.zip. Select several to open them all.";
@@ -145,7 +146,7 @@ fn compute_guidance(tool: Tool, target: ComputeTarget, adapter: Option<&AdapterI
 }
 
 /// The API token setting, as `remote::run` takes it.
-fn remote_token(token: &str) -> Option<String> {
+pub(super) fn remote_token(token: &str) -> Option<String> {
     let token = token.trim();
 
     (!token.is_empty()).then(|| token.to_owned())
@@ -1469,7 +1470,7 @@ impl ToolWindow {
     }
 
     /// `name`: the molecules the run is for, for naming its results.
-    pub(super) fn start_local_qc(
+    pub(super) fn start_qc(
         &mut self,
         ui: &Ui,
         computations: &Computations,
@@ -1969,7 +1970,7 @@ impl ToolWindow {
             }
 
             let note = if remote {
-                "Runs on athanortools.com. Raw outputs are downloaded and saved locally."
+                REMOTE_NOTE
             } else if self.tool == Tool::Psi4 {
                 "Runs locally on the CPU."
             } else {
@@ -2211,7 +2212,7 @@ impl ToolWindow {
         }
 
         let not_ready = self.orca.not_ready().map(str::to_owned);
-        if self.local_footer(remote, busy, not_ready, ui) {
+        if self.qc_footer(remote, busy, not_ready, ui) {
             self.request = Some(QcRequest::OrcaRun);
         }
     }
@@ -2242,7 +2243,7 @@ impl ToolWindow {
         });
 
         let not_ready = self.xtb_form(program).not_ready();
-        if self.local_footer(remote, busy, not_ready, ui) {
+        if self.qc_footer(remote, busy, not_ready, ui) {
             self.request = Some(QcRequest::XtbRun(program));
         }
     }
@@ -2261,7 +2262,7 @@ impl ToolWindow {
         });
 
         let not_ready = self.axtb.not_ready();
-        if self.local_footer(remote, busy, not_ready, ui) {
+        if self.qc_footer(remote, busy, not_ready, ui) {
             self.request = Some(QcRequest::AxtbRun);
         }
     }
@@ -2284,7 +2285,7 @@ impl ToolWindow {
         });
 
         let not_ready = self.hartree.not_ready();
-        if self.local_footer(remote, busy, not_ready, ui) {
+        if self.qc_footer(remote, busy, not_ready, ui) {
             self.request = Some(QcRequest::HartreeRun);
         }
     }
@@ -2322,14 +2323,13 @@ impl ToolWindow {
         }
 
         let not_ready = self.rustiq.not_ready();
-        if self.local_footer(remote, busy, not_ready, ui) {
+        if self.qc_footer(remote, busy, not_ready, ui) {
             self.request = Some(QcRequest::RustiqRun);
         }
     }
 
-    /// Run, for a backend that only runs locally, e.g. ORCA. `not_ready`: why its form can't run, if
-    /// it can't. Returns whether Run was clicked.
-    fn local_footer(
+    /// Run button for the native QC forms. `not_ready` is the form's validation error.
+    fn qc_footer(
         &mut self,
         remote: bool,
         busy: bool,
@@ -2340,15 +2340,15 @@ impl ToolWindow {
 
         // See `draw`.
         let mut footer = ui.new_child(UiBuilder::new().max_rect(ui.available_rect_before_wrap()));
-        let installed = external_tools::is_installed(tool);
+        let local_only = remote && !quantum_chem::supports_remote(tool);
         let mut run = false;
 
         footer.horizontal(|ui| {
-            let blocker = if remote {
+            let blocker = if local_only {
                 Some(format!(
                     "{tool} isn't available remotely. Set Compute to Local."
                 ))
-            } else if !installed {
+            } else if !remote && !external_tools::is_installed(tool) {
                 Some(if tool.can_locate_executable() {
                     format!("{tool} could not be found. Use Locate executable in Tools.")
                 } else {
@@ -2369,8 +2369,10 @@ impl ToolWindow {
                 .on_disabled_hover_text(blocker.as_deref().unwrap_or("Running…"))
                 .clicked();
 
-            if remote {
+            if local_only {
                 ui.label(RichText::new("Local only").small().color(COLOR_AMBER));
+            } else if remote {
+                ui.label(RichText::new(REMOTE_NOTE).small());
             } else {
                 ui.label(RichText::new("Runs locally on the CPU.").small());
             }
@@ -3259,7 +3261,7 @@ fn remote_results_url(result: &AdapterResult) -> Option<&str> {
 }
 
 /// What a run does, for the computation status display.
-fn activity(what: &str, remote: bool) -> String {
+pub(super) fn activity(what: &str, remote: bool) -> String {
     if remote {
         format!("{what} on athanortools.com")
     } else {

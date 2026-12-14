@@ -1,9 +1,5 @@
-//! Running a shared-adapter tool on athanortools.com instead of locally.
-//!
-//! The site runs the same `bio_tools` adapters, so it takes the payload the local adapter would.
-//! Its raw results are downloaded and unpacked into a fresh local results directory, beside a
-//! `result.json` envelope like a local run's, so the result browser and "Open saved run" treat
-//! both alike. Any tool can run remotely, whatever this machine's OS and GPU.
+//! Running a tool on athanortools.com.
+//! Download the outputs and save a local `result.json` for the results browser.
 
 use std::{
     fs, io,
@@ -18,7 +14,7 @@ use serde_json::{Value, json};
 use super::{
     RunControl, Tool,
     paths::process_executables_dir,
-    shared_adapter::{self, AdapterResult, collect_files, create_results_dir},
+    shared_adapter::{AdapterResult, collect_files, create_results_dir},
 };
 
 /// How athanortools.com records where a run came from.
@@ -31,7 +27,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// Failed polls in a row tolerated before giving up. The job carries on on the server regardless.
 const MAX_POLL_FAILURES: u32 = 12;
 
-/// Where shared-adapter tools run.
+/// Where to run a tool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ComputeTarget {
     #[default]
@@ -62,14 +58,14 @@ pub fn run(
 }
 
 /// As [`run`], with input snapshots written into the local results directory first. See
-/// [`shared_adapter::run_prepared`].
+/// [`super::shared_adapter::run_prepared`].
 pub fn run_prepared(
     tool: Tool,
     token: Option<String>,
     control: &RunControl,
     prepare: impl FnOnce(&Path) -> io::Result<Value>,
 ) -> io::Result<AdapterResult> {
-    let slug = shared_adapter::slug(tool);
+    let slug = tool.spec().catalog_slug;
 
     let directory = create_results_dir(&process_executables_dir()?, tool)?;
     let payload = prepare(&directory)?;
@@ -204,6 +200,24 @@ fn local_details(slug: &str, job: &Job, unpacked: &Path) -> io::Result<Value> {
         Some(Value::Object(result)) => Value::Object(result.clone()),
         _ => json!({}),
     };
+
+    // xTB returns XYZ filenames. The results viewer needs paths in this run's download.
+    if matches!(slug, "xtb" | "gxtb") {
+        for key in ["input_geometry", "final_geometry"] {
+            let Some(name) = details[key].as_str() else {
+                continue;
+            };
+
+            let path = output_files
+                .iter()
+                .find(|path| path.file_name().is_some_and(|file| file == name))
+                .ok_or_else(|| {
+                    with_link(format!("Missing {name} in the downloaded results"), job)
+                })?;
+            details[key] = json!(path);
+        }
+    }
+
     let server_log_dir = details.get("run_log_dir").cloned();
     details["remote"] = json!({
         "host": athanortools::BASE_URL,

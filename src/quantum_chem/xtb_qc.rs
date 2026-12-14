@@ -11,7 +11,7 @@ pub use bio_files::xtb::qc::{
     DOCS, GFN_SOLVATIONS, GXTB_DOCS, OptLevel, SOLVENTS, XtbMethod, XtbParams, XtbProgram,
     XtbSolvation, XtbTask, geometry_error, geometry_rows, xyz,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{
     orca::{MolTarget, create_results_dir},
@@ -19,7 +19,7 @@ use super::{
     runs,
 };
 use crate::external_tools::{
-    RunControl, Tool, find_executable, run_tool_logged, shared_adapter::AdapterResult,
+    RunControl, Tool, find_executable, remote, run_tool_logged, shared_adapter::AdapterResult,
 };
 
 pub struct XtbJob {
@@ -27,7 +27,8 @@ pub struct XtbJob {
     target: Option<MolTarget>,
     pub(crate) inputs: crate::project::qc::Inputs,
     pub activity: String,
-    form: Option<Value>,
+    params: XtbParams,
+    title: String,
 }
 
 impl XtbJob {
@@ -37,9 +38,63 @@ impl XtbJob {
             target,
             inputs: Default::default(),
             activity: format!("{} of {title}", params.task.label().to_lowercase()),
-            form: runs::params_form(params, title),
+            params: params.clone(),
+            title: title.to_owned(),
         })
     }
+
+    fn save_inputs(&self, directory: &Path, control: &RunControl) -> io::Result<()> {
+        control.set_directory(directory);
+        let form = runs::params_form(&self.params, &self.title);
+        runs::save_form(directory, form.as_ref());
+
+        crate::project::qc::save(directory, "geometry.xyz", &self.inputs)
+    }
+
+    pub fn run_remote(
+        self,
+        token: Option<String>,
+        control: &RunControl,
+    ) -> io::Result<AdapterResult> {
+        let backend = tool(self.calculation.program());
+        let mut result = remote::run_prepared(backend, token, control, |directory| {
+            self.save_inputs(directory, control)?;
+
+            Ok(remote_payload(&self.params))
+        })?;
+
+        if let Some(target) = self.target
+            && let Err(error) = result.record_molecule(target.to_json())
+        {
+            result.details["molecule_warning"] =
+                json!(format!("Could not save the source molecule: {error}"));
+        }
+
+        Ok(result)
+    }
+}
+
+fn remote_payload(params: &XtbParams) -> Value {
+    json!({
+        "coordinates": params.geometry,
+        "calculation": params.task,
+        "method": params.method(),
+        "opt_level": params.opt_level,
+        "opt_cycles": params.opt_cycles,
+        "charge": params.charge,
+        "multiplicity": params.multiplicity,
+        "solvation": params.solvation,
+        "solvent": params.solvent(),
+        "electronic_temp": params.electronic_temp,
+        "accuracy": params.accuracy,
+        "max_scc_iters": params.max_scc_iters,
+        "threads": params.threads,
+        "molden": params.molden,
+        "density_cube": params.writes_cube(),
+        "cube_step": params.cube_step,
+        "extra_args": params.extra_args,
+        "detailed_input": params.detailed_input,
+    })
 }
 
 fn tool(program: XtbProgram) -> Tool {
@@ -73,9 +128,7 @@ pub(super) fn run_in(
     executable: &Path,
 ) -> io::Result<AdapterResult> {
     let program = job.calculation.program();
-    control.set_directory(&directory);
-    runs::save_form(&directory, job.form.as_ref());
-    crate::project::qc::save(&directory, "geometry.xyz", &job.inputs)?;
+    job.save_inputs(&directory, control)?;
 
     let details = job.calculation.run_with(
         &directory,
