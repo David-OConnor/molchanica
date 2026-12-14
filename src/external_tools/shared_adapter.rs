@@ -351,7 +351,7 @@ pub(super) fn create_results_dir(executables: &Path, tool: Tool) -> io::Result<P
         .as_nanos();
     let directory = executables
         .join("results")
-        .join(slug(tool))
+        .join(tool.spec().catalog_slug)
         .join(format!("{stamp}-{}", std::process::id()));
 
     fs::create_dir_all(&directory)?;

@@ -43,7 +43,7 @@ use super::{
     external_tools::{install_btn, tool_links},
     flex_lists::PageLists,
     remote_token_ui,
-    tool_runner::{JobAction, ToolWindow, ToolWindowKind, tool_window},
+    tool_runner::{JobAction, ToolWindow, ToolWindowKind, activity, remote_token, tool_window},
 };
 use crate::{
     edit_history::{self, EditorSnapshot},
@@ -84,6 +84,10 @@ const BACKENDS: [Tool; 8] = [
     Tool::RustIq,
     Tool::Hartree,
 ];
+
+pub(super) fn supports_remote(tool: Tool) -> bool {
+    matches!(tool, Tool::Psi4 | Tool::PyScf | Tool::Xtb | Tool::Gxtb)
+}
 
 const NO_MD_MOLS: &str = "No molecules are selected for MD. Select them with MD in the sidebar.";
 
@@ -214,10 +218,7 @@ pub(super) fn window(
     }
 
     if state.to_save.quantum_compute_target == ComputeTarget::Remote {
-        if matches!(
-            tool,
-            Tool::Orca | Tool::Xtb | Tool::Gxtb | Tool::Axtb | Tool::RustIq | Tool::Hartree
-        ) {
+        if !supports_remote(tool) {
             ui.label(
                 RichText::new(format!(
                     "{tool} isn't available remotely. Set Compute to Local to run it."
@@ -580,7 +581,7 @@ pub(in crate::ui) fn start_quick(state: &mut State, ui: &Ui, run: QuickRun) {
     let name = Some(geometry.name.clone());
     let window = state.ui.tool_windows.quantum_chem();
     window.set_tool(tool);
-    window.start_local_qc(
+    window.start_qc(
         ui,
         &state.volatile.ongoing_computations,
         activity,
@@ -818,7 +819,7 @@ fn handle_request(
             };
 
             match job {
-                Ok(job) => window.start_local_qc(
+                Ok(job) => window.start_qc(
                     ui,
                     computations,
                     job.activity.clone(),
@@ -830,6 +831,8 @@ fn handle_request(
             }
         }
         QcRequest::XtbRun(program) => {
+            let remote = state.to_save.quantum_compute_target == ComputeTarget::Remote;
+            let token = remote_token(&state.to_save.athanor_api_token);
             let computations = &state.volatile.ongoing_computations;
             let window = state.ui.tool_windows.quantum_chem();
             let form = window.xtb_form(program);
@@ -839,13 +842,19 @@ fn handle_request(
             match XtbJob::new(&form.params, form.title(), form.target()) {
                 Ok(mut job) => {
                     job.inputs = form.inputs();
-                    window.start_local_qc(
+                    window.start_qc(
                         ui,
                         computations,
-                        job.activity.clone(),
+                        activity(&job.activity, remote),
                         name,
                         JobAction::Run,
-                        move |control| crate::quantum_chem::xtb_qc::run(job, control),
+                        move |control| {
+                            if remote {
+                                job.run_remote(token, control)
+                            } else {
+                                crate::quantum_chem::xtb_qc::run(job, control)
+                            }
+                        },
                     )
                 }
                 Err(error) => window.set_error(error.to_string()),
@@ -861,7 +870,7 @@ fn handle_request(
             match AxtbJob::new(&form.params, form.title(), form.target()) {
                 Ok(mut job) => {
                     job.inputs = form.inputs();
-                    window.start_local_qc(
+                    window.start_qc(
                         ui,
                         computations,
                         job.activity.clone(),
@@ -922,7 +931,7 @@ fn handle_request(
             };
 
             match job {
-                Ok(job) => window.start_local_qc(
+                Ok(job) => window.start_qc(
                     ui,
                     computations,
                     job.activity.clone(),
@@ -943,7 +952,7 @@ fn handle_request(
             match HartreeJob::new(&form.params, form.title(), form.target()) {
                 Ok(mut job) => {
                     job.inputs = form.inputs();
-                    window.start_local_qc(
+                    window.start_qc(
                         ui,
                         computations,
                         job.activity.clone(),
