@@ -10,6 +10,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::LazyLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -161,13 +162,29 @@ pub const SOLVENTS: &[Choice] = &[
     c("isopropanol", "2-Propanol", "", ""),
     c("methanol", "Methanol", "", ""),
     c("nitromethane", "Nitromethane", "", ""),
-    c("octanol", "1-Octanol", "", ""),
+    c("octanol", "1-Octanol", "", "Dry 1-octanol."),
+    c("woctanol", "1-Octanol (water-saturated)", "", "ALPB and ddCOSMO only."),
     c("propanol", "1-Propanol", "", ""),
     c("pyridine", "Pyridine", "", ""),
     c("thf", "THF", "", ""),
     c("toluene", "Toluene", "", ""),
     c("conductor", "Conductor (ε = ∞)", "", "CPCM only."),
 ];
+
+/// Named solvents in ORCA's openCOSMO-RS database.
+pub static COSMORS_SOLVENTS: LazyLock<Vec<Choice>> = LazyLock::new(|| {
+    SOLVENTS
+        .iter()
+        .filter_map(|choice| match choice.value {
+            "woctanol" | "conductor" => None,
+            "octanol" => Some(Choice {
+                value: "1-octanol",
+                ..*choice
+            }),
+            _ => Some(*choice),
+        })
+        .collect()
+});
 
 /// Whether `method` needs a basis set written beside it.
 pub fn method_has_basis(method: &str) -> bool {
@@ -668,6 +685,8 @@ mod saved {
 pub struct OrcaParams {
     pub task: OrcaTask,
     pub qmmm_calculation: OrcaTask,
+    /// Use Opt instead of L-Opt for a QM/MM minimum.
+    pub qmmm_opt: bool,
     pub qmmm_ff: String,
     /// Not saved: a restored run reads it from its folder.
     #[serde(skip)]
@@ -694,6 +713,8 @@ pub struct OrcaParams {
     pub solvation: Solvation,
     pub solvent: String,
     pub solvent_custom: String,
+    pub cosmors_solvent: String,
+    pub cosmors_solvent_custom: String,
     pub scf_conv: ScfConv,
     pub scf_aid: ScfAid,
     pub grid: DftGrid,
@@ -760,6 +781,7 @@ impl Default for OrcaParams {
         Self {
             task: OrcaTask::default(),
             qmmm_calculation: OrcaTask::Optimize,
+            qmmm_opt: false,
             qmmm_ff: String::new(),
             prepared_qmmm_ff: None,
             qm_atoms: String::new(),
@@ -776,6 +798,8 @@ impl Default for OrcaParams {
             solvation: Solvation::default(),
             solvent: "water".to_owned(),
             solvent_custom: String::new(),
+            cosmors_solvent: "water".to_owned(),
+            cosmors_solvent_custom: String::new(),
             scf_conv: ScfConv::default(),
             scf_aid: ScfAid::default(),
             grid: DftGrid::default(),
@@ -987,10 +1011,18 @@ fn parse_atom_range(token: &str) -> Option<(usize, usize)> {
 
 impl OrcaParams {
     pub fn method(&self) -> &str {
+        if self.task == OrcaTask::CosmoRs {
+            return "BP86";
+        }
+
         overridden(&self.method, &self.method_custom)
     }
 
     pub fn basis(&self) -> String {
+        if self.task == OrcaTask::CosmoRs {
+            return "def2-TZVPD".to_owned();
+        }
+
         match self.basis_custom.trim() {
             "" => self.basis.keyword(),
             custom => custom.to_owned(),
@@ -998,16 +1030,39 @@ impl OrcaParams {
     }
 
     pub fn solvent(&self) -> &str {
+        if self.task == OrcaTask::CosmoRs {
+            return overridden(&self.cosmors_solvent, &self.cosmors_solvent_custom);
+        }
+
         overridden(&self.solvent, &self.solvent_custom)
+    }
+
+    pub fn cosmors_error(&self) -> Option<&'static str> {
+        if self.task != OrcaTask::CosmoRs {
+            return None;
+        }
+
+        match self.solvent().to_ascii_lowercase().as_str() {
+            "woctanol" | "wetoctanol" | "octanol(wet)" => {
+                Some("COSMO-RS has no wet octanol solvent. Choose 1-octanol or use xTB with ALPB.")
+            }
+            "conductor" | "" => Some("Choose a named solvent for COSMO-RS."),
+            _ => None,
+        }
     }
 
     pub fn uses_basis(&self) -> bool {
         method_has_basis(self.method())
     }
 
+    pub fn supports_plots(&self) -> bool {
+        !matches!(self.task, OrcaTask::ConformerSearch | OrcaTask::CosmoRs)
+    }
+
     pub fn supports_mayer_bond_orders(&self) -> bool {
-        !lacks_wavefunction(self.method())
-            && !matches!(self.task, OrcaTask::ConformerSearch | OrcaTask::Dynamics)
+        self.supports_plots()
+            && !lacks_wavefunction(self.method())
+            && self.task != OrcaTask::Dynamics
     }
 
     /// QM/MM with SURFF as the MM side.
@@ -1016,7 +1071,7 @@ impl OrcaParams {
     }
 
     pub fn plot_error(&self) -> Option<&'static str> {
-        if self.task == OrcaTask::ConformerSearch || !self.plots.selected() {
+        if !self.supports_plots() || !self.plots.selected() {
             return None;
         }
 
@@ -1122,6 +1177,7 @@ impl OrcaParams {
     /// The task, as results describe it.
     fn task_label(&self) -> String {
         match self.task {
+            OrcaTask::CosmoRs => format!("COSMO-RS ({})", self.solvent()),
             OrcaTask::Qmmm if self.qm_surff() => {
                 format!("QM/SURFF · {}", self.calculation().label())
             }
@@ -1136,6 +1192,10 @@ impl OrcaParams {
 
     /// The `!` keyword lines.
     pub fn keyword_lines(&self) -> Vec<String> {
+        if self.task == OrcaTask::CosmoRs {
+            return vec![format!("! {}({})", self.task.keyword(), self.solvent())];
+        }
+
         let mut lines = Vec::new();
         let basis = self.uses_basis();
         // A force field has no SCF.
@@ -1160,7 +1220,9 @@ impl OrcaParams {
         };
         let mut task = match self.calculation() {
             // Linear-scaling L-BFGS: for large systems, and recommended with SURFF.
-            OrcaTask::Optimize if self.task == OrcaTask::Qmmm || is_surff(self.method()) => {
+            OrcaTask::Optimize
+                if (self.task == OrcaTask::Qmmm && !self.qmmm_opt) || is_surff(self.method()) =>
+            {
                 vec!["L-Opt".to_owned()]
             }
             OrcaTask::Optimize | OrcaTask::Scan => vec![self.opt_thresh.keyword()],
@@ -1218,7 +1280,7 @@ impl OrcaParams {
             lines.push(vec![solvation]);
         }
         lines.push(vec![self.extra_keywords.trim().to_owned()]);
-        if self.plots.esp && self.task != OrcaTask::ConformerSearch {
+        if self.plots.esp && self.supports_plots() {
             lines.push(vec!["KeepDens".into()]);
         }
 
@@ -1270,6 +1332,11 @@ impl OrcaParams {
         if self.maxcore_mb > 0 {
             blocks.push(format!("%maxcore {}", self.maxcore_mb));
         }
+
+        if self.task == OrcaTask::CosmoRs {
+            return blocks;
+        }
+
         // ORCA reports Mayer bond orders by default.
         if self.supports_mayer_bond_orders()
             && (self.mayer_thresh - MAYER_THRESH_DEFAULT).abs() > 1e-6
@@ -1281,10 +1348,7 @@ impl OrcaParams {
         }
         // ORCA runs xTB in the bundled xtb program, so the GBW holds no basis for orca_2mkl.
         // xtb writes `input.molden.input` itself instead.
-        if self.plots.wavefunction
-            && self.task != OrcaTask::ConformerSearch
-            && is_external_xtb(self.method())
-        {
+        if self.plots.wavefunction && self.supports_plots() && is_external_xtb(self.method()) {
             blocks.push("%xtb\n  XTBINPUTSTRING2 \"--molden\"\nend".into());
         }
 
@@ -1318,6 +1382,7 @@ impl OrcaParams {
         }
         if self.task == OrcaTask::Qmmm
             && self.calculation() == OrcaTask::Optimize
+            && !self.qmmm_opt
             && self.opt_thresh != GeomOptThresh::Opt
         {
             geom.push(format!(
@@ -1390,7 +1455,7 @@ impl OrcaParams {
             blocks.push(md.make_inp());
         }
 
-        if self.task != OrcaTask::ConformerSearch
+        if self.supports_plots()
             && let Some(plots) = self.plots.block()
         {
             blocks.push(plots);
@@ -1412,10 +1477,10 @@ impl OrcaParams {
     /// The input, with geometry rows past `max_atoms` left out.
     pub fn make_input_abridged(&self, title: &str, max_atoms: usize) -> String {
         let mut text = format!("# {title}\n# Written by Molchanica\n");
-        if self.plots.wavefunction && self.task != OrcaTask::ConformerSearch {
+        if self.plots.wavefunction && self.supports_plots() {
             let _ = writeln!(text, "{MOLDEN_REQUEST}");
         }
-        if self.plots.esp && self.task != OrcaTask::ConformerSearch {
+        if self.plots.esp && self.supports_plots() {
             let _ = writeln!(text, "{ESP_REQUEST}{}", self.plots.grid_points);
         }
 
@@ -1590,6 +1655,7 @@ impl OrcaParams {
                     QmmmMm::OrcaFf
                 };
                 params.qmmm_calculation = by_label(calculation).unwrap_or(OrcaTask::SinglePoint);
+                params.qmmm_opt = has("Opt");
             }
             _ => match neb_kind {
                 Some(kind) => {
@@ -1609,19 +1675,26 @@ impl OrcaParams {
             params.goat.normal_opt = has("NormalOpt");
         }
 
-        // E.g. `CPCM(water)`.
-        let solvation = words.iter().find_map(|word| {
-            let (model, solvent) = word.strip_suffix(')')?.split_once('(')?;
-            let model = Solvation::ALL
+        // E.g. `CPCM(water)` or `COSMORS(1-octanol)`.
+        for (model, solvent) in words
+            .iter()
+            .filter_map(|word| word.strip_suffix(')')?.split_once('('))
+        {
+            if model.eq_ignore_ascii_case(OrcaTask::CosmoRs.keyword()) {
+                params.task = OrcaTask::CosmoRs;
+                params.cosmors_solvent = solvent.to_owned();
+                break;
+            }
+
+            if let Some(model) = Solvation::ALL
                 .iter()
                 .copied()
-                .find(|s| !s.keyword().is_empty() && s.keyword().eq_ignore_ascii_case(model))?;
-
-            Some((model, solvent.to_owned()))
-        });
-        if let Some((model, solvent)) = solvation {
-            params.solvation = model;
-            params.solvent = solvent;
+                .find(|s| !s.keyword().is_empty() && s.keyword().eq_ignore_ascii_case(model))
+            {
+                params.solvation = model;
+                params.solvent = solvent.to_owned();
+                break;
+            }
         }
 
         // The coordinates line, e.g. `* xyz 0 1`, and the rows after it.
@@ -1810,19 +1883,27 @@ impl OrcaParams {
         if self.uses_basis() && self.basis().is_empty() {
             warnings.push("No basis set is set.".to_owned());
         }
+
         let surff = is_surff(self.method());
-        if matches!(self.solvation, Solvation::DdCosmo | Solvation::CpcmX) && !is_xtb(self.method())
-        {
-            warnings.push(format!(
-                "{} solvation needs an xTB method.",
-                self.solvation.label()
-            ));
-        }
-        if self.solvation == Solvation::Alpb && !is_xtb(self.method()) && !surff {
-            warnings.push("ALPB solvation needs an xTB method, or SURFF.".to_owned());
-        }
-        if surff && !matches!(self.solvation, Solvation::None | Solvation::Alpb) {
-            warnings.push("SURFF supports ALPB solvation only.".to_owned());
+        if self.task == OrcaTask::CosmoRs {
+            if let Some(error) = self.cosmors_error() {
+                warnings.push(error.to_owned());
+            }
+        } else {
+            if matches!(self.solvation, Solvation::DdCosmo | Solvation::CpcmX)
+                && !is_xtb(self.method())
+            {
+                warnings.push(format!(
+                    "{} solvation needs an xTB method.",
+                    self.solvation.label()
+                ));
+            }
+            if self.solvation == Solvation::Alpb && !is_xtb(self.method()) && !surff {
+                warnings.push("ALPB solvation needs an xTB method, or SURFF.".to_owned());
+            }
+            if surff && !matches!(self.solvation, Solvation::None | Solvation::Alpb) {
+                warnings.push("SURFF supports ALPB solvation only.".to_owned());
+            }
         }
 
         if self.task != OrcaTask::Qmmm
@@ -2029,7 +2110,7 @@ impl OrcaJob {
                     .then(|| params.scan.iter().map(ScanCoord::name).collect::<Vec<_>>()),
             }),
             geometry_file: params.geometry_file(),
-            esp_grid_points: (params.plots.esp && params.task != OrcaTask::ConformerSearch)
+            esp_grid_points: (params.plots.esp && params.supports_plots())
                 .then_some(params.plots.grid_points),
             activity: format!("{} of {title}", params.task.label().to_lowercase()),
             target,
@@ -2352,19 +2433,24 @@ pub(super) fn run_in(
     };
     let has_optimized_geometry = geometry.is_some() && (goat_kind.is_some() || optimized);
     if has_optimized_geometry {
-        let initial = xyz_energy(&directory.join(format!("{BASE}_trj.xyz"))).or_else(|| {
-            let optimizations = text.split_once("GEOMETRY OPTIMIZATION CYCLE")?.1;
+        let initial = if details["qmmm_energy_hartree"].is_number() {
+            initial_qmmm_energy(&text)
+        } else {
+            xyz_energy(&directory.join(format!("{BASE}_trj.xyz"))).or_else(|| {
+                let optimizations = text.split_once("GEOMETRY OPTIMIZATION CYCLE")?.1;
 
-            optimizations.lines().find_map(|line| {
-                let (_, value) = line.split_once("FINAL SINGLE POINT ENERGY")?;
+                optimizations.lines().find_map(|line| {
+                    let (_, value) = line.split_once("FINAL SINGLE POINT ENERGY")?;
 
-                value.split_whitespace().next()?.parse::<f64>().ok()
+                    value.split_whitespace().next()?.parse::<f64>().ok()
+                })
             })
-        });
+        };
         if let Some(energy) = initial {
             details["initial_energy_hartree"] = json!(energy);
         }
         if goat_kind.is_none()
+            && !details["qmmm_energy_hartree"].is_number()
             && let Some(energy) = geometry.as_deref().and_then(xyz_energy)
         {
             details["energy_hartree"] = json!(energy);
@@ -2487,11 +2573,50 @@ pub(crate) fn collect_files(path: &Path, files: &mut Vec<PathBuf>) -> io::Result
 // Output parsing
 // ---------------------------------------------------------------------------------------------
 
+pub(super) fn read_cosmors(text: &str, details: &mut Value) {
+    let Some(solvation) = output::cosmors_solvation(text) else {
+        return;
+    };
+
+    details["solvation_hartree"] = json!(solvation.hartree);
+    details["solvation_kcal_mol"] = json!(solvation.kcal_mol);
+    details["cosmors_solvent"] = json!(solvation.solvent);
+
+    // Older summaries stored the solvent's CPCM energy here.
+    if details["energy_hartree"].is_number()
+        && output::final_energy(text).is_none()
+        && let Some(fields) = details.as_object_mut()
+    {
+        fields.remove("energy_hartree");
+    }
+}
+
+/// QM/MM XYZ comments may contain zero even after convergence.
+pub(super) fn qmmm_energy(text: &str) -> Option<f64> {
+    output::last_number_after(text, "FINAL SINGLE POINT ENERGY (QM/MM)").filter(|e| e.is_finite())
+}
+
+pub(super) fn initial_qmmm_energy(text: &str) -> Option<f64> {
+    let (_, cycles) = text.split_once("GEOMETRY OPTIMIZATION CYCLE")?;
+    let (_, first) = cycles.split_once("FINAL SINGLE POINT ENERGY (QM/MM)")?;
+
+    first
+        .split_whitespace()
+        .next()?
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
 /// Results read from ORCA's output, as the run details.
 pub fn parse_output(text: &str) -> Value {
     let mut details = json!({});
 
-    if let Some(energy) = output::final_energy(text) {
+    read_cosmors(text, &mut details);
+    if let Some(energy) = qmmm_energy(text) {
+        details["qmmm_energy_hartree"] = json!(energy);
+        details["energy_hartree"] = json!(energy);
+    } else if let Some(energy) = output::final_energy(text) {
         details["energy_hartree"] = json!(energy);
     }
     if let Some(dipole) = output::dipole_debye(text) {

@@ -7,6 +7,7 @@ pub(super) mod axtb;
 pub(super) mod bond_orders;
 pub(super) mod hartree;
 pub(super) mod orca;
+pub(super) mod pocket;
 mod qmmm;
 pub(super) mod rustiq;
 pub(super) mod xtb;
@@ -176,6 +177,17 @@ pub(super) fn window(
     let qc = state.ui.tool_windows.quantum_chem();
     let busy = qc.busy();
     let shown_tool = qc.tool();
+
+    ui.add_enabled_ui(!busy, |ui| {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut qc.pocket.visible, false, "Single calculation");
+            ui.selectable_value(&mut qc.pocket.visible, true, "Pocket reaction");
+        });
+    });
+    if qc.pocket.visible {
+        pocket::show(state, scene, updates, ui);
+        return;
+    }
 
     ui.horizontal(|ui| {
         recent_runs(state.ui.tool_windows.quantum_chem(), ui);
@@ -448,6 +460,10 @@ fn geometry(state: &State, from: GeometryFrom) -> Result<Geometry, &'static str>
         });
     }
 
+    capture_geometry(state, mols)
+}
+
+fn capture_geometry(state: &State, mols: Vec<MolRef<'_>>) -> Result<Geometry, &'static str> {
     let mut atoms = Vec::new();
     let mut inputs = Vec::new();
     for &entry @ (kind, index, common) in &mols {

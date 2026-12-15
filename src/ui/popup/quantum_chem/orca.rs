@@ -220,6 +220,7 @@ impl OrcaForm {
                 .or_else(|| self.params.qmmm_error(self.elements.len()))
                 .or(self.neb_error)
                 .or_else(|| self.params.goat_error(self.elements.len()))
+                .or_else(|| self.params.cosmors_error())
                 .or_else(|| self.params.plot_error()),
             InputMode::Text if self.text.trim().is_empty() => Some("Enter an ORCA input."),
             InputMode::Text if self.files.iter().any(|file| file.source.is_none()) => {
@@ -1045,12 +1046,12 @@ macro_rules! keyword_combo {
 pub(super) use keyword_combo;
 
 use crate::quantum_chem::orca::{
-    AuxBasis, BASIS_CATEGORIES, ChargeScheme, DftGrid, Dispersion, FreqKind, GOAT_ENSEMBLE_INPUT,
-    IrcDirection, JobFile, JobFileSource, MAX_SCAN_COORDS, METHODS, MdThermostat, MolTarget,
-    NEB_PRODUCT, NebKind, OPT_THRESHOLDS, OrcaJob, OrcaParams, OrcaTask, QmmmMm, Reference,
-    RiApprox, SOLVENTS, ScanCoord, ScanKind, ScfAid, ScfConv, Solvation, electron_count,
-    geometry_atoms, geometry_elements, geometry_positions, referenced_files, reorder_rows,
-    round_to, xyz_file,
+    AuxBasis, BASIS_CATEGORIES, COSMORS_SOLVENTS, ChargeScheme, DftGrid, Dispersion, FreqKind,
+    GOAT_ENSEMBLE_INPUT, IrcDirection, JobFile, JobFileSource, MAX_SCAN_COORDS, METHODS,
+    MdThermostat, MolTarget, NEB_PRODUCT, NebKind, OPT_THRESHOLDS, OrcaJob, OrcaParams, OrcaTask,
+    QmmmMm, Reference, RiApprox, SOLVENTS, ScanCoord, ScanKind, ScfAid, ScfConv, Solvation,
+    electron_count, geometry_atoms, geometry_elements, geometry_positions, referenced_files,
+    reorder_rows, round_to, xyz_file,
 };
 
 const DOCS: &str = "https://www.faccts.de/docs/orca/7.0/manual/";
@@ -1229,6 +1230,27 @@ fn system_sections_ui(
                 params.task.help(),
                 Some(params.task.docs_url())
             );
+
+            if params.task == OrcaTask::CosmoRs {
+                ui.horizontal(|ui| {
+                    ui.label("Solvent");
+                    choice_override(
+                        ui,
+                        "orca_cosmors_solvent",
+                        &COSMORS_SOLVENTS,
+                        &mut params.cosmors_solvent,
+                        &mut params.cosmors_solvent_custom,
+                    );
+                });
+                ui.small(format!(
+                    "ORCA uses {}/{} for openCOSMO-RS.",
+                    params.method(),
+                    params.basis()
+                ));
+
+                return;
+            }
+
             task_options_ui(params, origins, atoms, product, sources, event, ui);
 
             ui.horizontal(|ui| {
@@ -1310,6 +1332,10 @@ fn system_sections_ui(
         },
     );
 
+    if params.task == OrcaTask::CosmoRs {
+        return;
+    }
+
     heading(
         "orca",
         "Solvation",
@@ -1364,6 +1390,20 @@ pub(super) fn molecule_ui(
         })
         .inner;
 
+    let id = ui.make_persistent_id("qc_geometry");
+    // Auto-fill arrives on the next frame. Leave later manual resizes alone.
+    let was_empty = ui.data_mut(|data| {
+        let empty = data.get_temp_mut_or(id.with("empty"), true);
+
+        std::mem::replace(empty, rows.trim().is_empty())
+    });
+    let auto_filled = was_empty
+        && sources
+            .active
+            .as_ref()
+            .is_some_and(|mol| geometry.exact_name.as_ref() == Some(&mol.name));
+    let shrink = (use_geometry.is_some() || auto_filled).then(|| code_rows_height(2, ui));
+
     let editor = TextEdit::multiline(rows)
         .code_editor()
         .hint_text(
@@ -1373,8 +1413,6 @@ pub(super) fn molecule_ui(
         )
         .desired_rows(8)
         .desired_width(f32::INFINITY);
-    let id = ui.make_persistent_id("qc_geometry");
-    let shrink = use_geometry.map(|_| code_rows_height(2, ui));
     corner_resizable_text_edit(ui, id, editor, 200., shrink);
 
     let summary = match source {
@@ -1498,8 +1536,7 @@ pub(in crate::ui::popup) fn geometry_buttons(
     use_geometry
 }
 
-/// SCF and numerics, resources, plots, and anything else to add to the input.
-fn setup_sections_ui(params: &mut OrcaParams, ui: &mut Ui) {
+fn scf_section_ui(params: &mut OrcaParams, ui: &mut Ui) {
     heading(
         "orca",
         "SCF and numerics",
@@ -1567,6 +1604,13 @@ fn setup_sections_ui(params: &mut OrcaParams, ui: &mut Ui) {
             .on_hover_text(help);
         });
     });
+}
+
+/// SCF and numerics, resources, plots, and anything else to add to the input.
+fn setup_sections_ui(params: &mut OrcaParams, ui: &mut Ui) {
+    if params.task != OrcaTask::CosmoRs {
+        scf_section_ui(params, ui);
+    }
 
     heading("orca", "Resources", "", ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -1587,7 +1631,11 @@ fn setup_sections_ui(params: &mut OrcaParams, ui: &mut Ui) {
         });
     });
 
-    if params.task != OrcaTask::ConformerSearch {
+    if params.task == OrcaTask::CosmoRs {
+        return;
+    }
+
+    if params.supports_plots() {
         heading(
             "orca",
             "Plots",
@@ -1893,6 +1941,9 @@ fn task_options_ui(
                 });
                 if params.qmmm_calculation.optimizes() {
                     opt_convergence_ui(params, "QM/MM optimization convergence", ui);
+                }
+                if params.qmmm_calculation == OrcaTask::Optimize {
+                    ui.checkbox(&mut params.qmmm_opt, "Use Opt instead of L-Opt");
                 }
                 if params.qmmm_calculation == OrcaTask::Scan { scan_ui(params, atoms, ui); }
                 keyword_combo!(
@@ -2453,6 +2504,8 @@ pub(in crate::ui::popup) fn summary_ui(
     ui.horizontal_wrapped(|ui| {
         if let Some(task) = summary["task"].as_str() {
             ui.label(task);
+        } else if let Some(solvent) = details["cosmors_solvent"].as_str() {
+            ui.label(format!("COSMO-RS ({solvent})"));
         }
         if let Some(method) = summary["method"].as_str() {
             match summary["basis"].as_str().filter(|basis| !basis.is_empty()) {
@@ -2492,10 +2545,20 @@ pub(in crate::ui::popup) fn summary_ui(
             row("Gibbs free energy", format!("{g:.10} E_h"));
         }
         if let Some(g) = details["solvation_hartree"].as_f64() {
-            row(
-                "Solvation free energy",
-                format!("{g:.6} E_h · {:.2} kcal/mol", g * KCAL_PER_HARTREE),
-            );
+            if details["tool_slug"] == "orca" {
+                let kcal = details["solvation_kcal_mol"]
+                    .as_f64()
+                    .unwrap_or(g * KCAL_PER_HARTREE);
+                row(
+                    "Solvation free energy (ΔGsolv)",
+                    format!("{g:.12} E_h · {kcal:.6} kcal/mol"),
+                );
+            } else {
+                row(
+                    "Solvation free energy",
+                    format!("{g:.6} E_h · {:.2} kcal/mol", g * KCAL_PER_HARTREE),
+                );
+            }
         }
         if let (Some(homo), Some(lumo)) = (details["homo_ev"].as_f64(), details["lumo_ev"].as_f64())
         {

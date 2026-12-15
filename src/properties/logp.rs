@@ -1,304 +1,103 @@
-//! Creates a MD workflow to measure LogP or LogD by alchemically decoupling the
-//! solute in water and in water-saturated octanol, then comparing the free energies.
-//!
-//! This uses thermodynamic integration over a set of fixed lambda windows. For now
-//! we run the alchemical windows on the built-in `dynamics` backend and on CPU so
-//! that the lambda-dependent interaction scaling and `dH/dlambda` bookkeeping are
-//! consistent with the solvent templates in that crate.
+//! Estimate neutral LogP with GFN2-xTB and ALPB.
 
-use std::{collections::HashSet, f64::consts::LN_10};
-
-use bio_files::gromacs::OutputControl;
-use dynamics::{
-    FfMolType, Integrator, MdConfig, MdOverrides, ParamError, SimBoxInit, Solvent,
-    TAU_TEMP_DEFAULT,
-    alchemical::{AlchemicalError, LambdaWindow, collect_window, free_energy_ti_with_sem},
-    snapshot::SnapshotHandlers,
+use std::{
+    f64::consts::LN_10,
+    io,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
 };
-use graphics::{EngineUpdates, Scene};
+
+use bio_files::xtb::axtb::gfn2_alpb_energies;
+use lin_alg::f64::Vec3;
 use mol_defs::molecules::small::MoleculeSmall;
+use na_seq::Element;
 
-use crate::{
-    md::{MdBackend, build_dynamics, run_dynamics_blocking},
-    state::State,
-    util::handle_success,
-};
+use crate::quantum_chem::{KCAL_PER_HARTREE, orca::xyz_rows};
 
-// 46 is a good default, and is what we built the template for. Trying smaller to optimize.
-// const OCTANOL_BOX_SIZE: f32 = 46.; // 356 octanol + 132 water ≈ 97,230 Å³ ≈ 46³ Å³
-const OCTANOL_BOX_SIZE: f32 = 30.; // 356 octanol + 132 water ≈ 97,230 Å³ ≈ 46³ Å³
-const WATER_BOX_SIZE: f32 = 35.; // Å — 35 Å → ~1,400 water mols; > 2× the 12 Å NB cutoff.
+fn calculate(geometry: &str) -> io::Result<f32> {
+    const R: f64 = 0.001_987_204_1; // kcal/(mol K)
+    const T: f64 = 298.15;
 
-// Molecules per Å³
-const OCTANOL_PER_UNIT_VOL: f32 = 356. / (46. * 46. * 46.);
+    // The gas-phase reference cancels at the shared geometry.
+    let [water, octanol] = gfn2_alpb_energies(geometry, ["water", "woctanol"])?;
+    let log_p = (water - octanol) * KCAL_PER_HARTREE / (R * T * LN_10);
 
-// Note: We can probably depecate octanol count and water per octanol: These are now part
-// of a template. But useful when *building the template*
-
-// 27 mol% water in water-saturated 1-octanol (literature value).
-// water/(water+octanol) = 0.27  →  water = octanol × 0.27/0.73 ≈ octanol × 0.37.
-// const OCTANOL_COUNT: usize =
-//     (OCTANOL_BOX_SIZE * OCTANOL_BOX_SIZE * OCTANOL_BOX_SIZE * OCTANOL_PER_UNIT_VOL) as usize;
-
-// todo: or 0.26? I'm getting different values from different sources.
-const WATER_MOL_PER_OCTANOL: f32 = 0.38;
-// const OCTANOL_BOX_WATER_COUNT: usize = (OCTANOL_COUNT as f32 * WATER_MOL_PER_OCTANOL) as usize;
-
-fn alchemical_param_err(context: &str, err: AlchemicalError) -> ParamError {
-    ParamError::new(&format!("{context}: {err}"))
+    Ok(log_p as f32)
 }
 
-const DT: f32 = 0.002; // ps
-
-// Starter settings so the workflow is usable from the UI. Production-quality LogP
-// predictions should use much longer sampling and usually denser endpoint spacing.
-const EQUIL_STEPS_PER_WINDOW: usize = 500;
-const PROD_STEPS_PER_WINDOW: usize = 1_000;
-
-const SNAPSHOT_RATIO: usize = 1; // todo: For now
-
-const TEMP_TGT: f32 = 298.15; // 25 C
-const LAMBDAS: &[f64] = &[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
-
-#[derive(Clone, Copy)]
-enum Phase {
-    Water,
-    Octanol,
+fn atoms(mol: &MoleculeSmall) -> impl Iterator<Item = (Element, Vec3)> {
+    mol.common
+        .atoms
+        .iter()
+        .map(|a| a.element)
+        .zip(mol.common.atom_posits.iter().copied())
 }
 
-impl Phase {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Water => "water",
-            Self::Octanol => "octanol",
+pub struct LogPJob {
+    index: usize,
+    pub ident: String,
+    atoms: Vec<(Element, Vec3)>,
+    receiver: Receiver<io::Result<f32>>,
+}
+
+impl LogPJob {
+    pub fn start(index: usize, mol: &MoleculeSmall) -> io::Result<Self> {
+        if mol.common.atoms.is_empty() || mol.common.atoms.len() != mol.common.atom_posits.len() {
+            return Err(io::Error::other("LogP needs coordinates for every atom."));
         }
-    }
 
-    fn solvent(self) -> Solvent {
-        match self {
-            Self::Water => Solvent::WaterOpc,
-            Self::Octanol => Solvent::OctanolWithWater,
+        let charge: Option<f32> = mol.common.atoms.iter().map(|a| a.partial_charge).sum();
+        if charge.is_some_and(|q| q.round() != 0.) {
+            return Err(io::Error::other(
+                "Use the neutral form of the molecule for LogP.",
+            ));
         }
+
+        let atoms: Vec<_> = atoms(mol).collect();
+        let geometry = xyz_rows(&atoms);
+        let (tx, receiver) = mpsc::channel();
+        thread::Builder::new()
+            .name("axtb-logp".into())
+            .spawn(move || {
+                let _ = tx.send(calculate(&geometry));
+            })?;
+
+        Ok(Self {
+            index,
+            ident: mol.common.ident.clone(),
+            atoms,
+            receiver,
+        })
     }
 
-    fn box_size(self) -> f32 {
-        match self {
-            Self::Water => WATER_BOX_SIZE,
-            Self::Octanol => OCTANOL_BOX_SIZE,
-        }
-    }
-}
-
-struct FreeEnergyEstimate {
-    dg_kcal_mol: f64,
-    dg_sem_kcal_mol: f64,
-    windows: Vec<LambdaWindow>,
-}
-
-fn build_cfg(phase: Phase) -> MdConfig {
-    MdConfig {
-        integrator: Integrator::VerletVelocity {
-            thermostat: Some(TAU_TEMP_DEFAULT),
-        },
-        zero_com_drift: true,
-        temp_target: TEMP_TGT,
-        // Keep the cell fixed during TI so the free-energy estimator does not also
-        // depend on barostat fluctuations.
-        barostat_cfg: None,
-        snapshot_handlers: SnapshotHandlers {
-            memory: Some(SNAPSHOT_RATIO),
-            // ..Default::default()
-            // todo: For now at least
-            gromacs: OutputControl {
-                nstxout: Some(1),
-                nstfout: Some(1), // todo A/R
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        sim_box: SimBoxInit::new_cube(phase.box_size()),
-        solvent: phase.solvent(),
-        overrides: MdOverrides::default(),
-        ..Default::default()
-    }
-}
-
-fn run_alchemical_window(
-    mol: &MoleculeSmall,
-    state: &State,
-    phase: Phase,
-    lambda: f64,
-) -> Result<LambdaWindow, ParamError> {
-    let mut mol = mol.clone();
-    mol.common.selected_for_md = Some(1);
-
-    let mols = vec![(FfMolType::SmallOrganic, &mol.common, 1)];
-    let cfg = build_cfg(phase);
-    let mut pep_atom_set = HashSet::new();
-
-    let dev = &state.computation_device();
-    let (mut md, _) = build_dynamics(
-        &dev,
-        &mols,
-        &state.ff_param_set,
-        &state.mol_specific_params,
-        &cfg,
-        false,
-        None,
-        &mut pep_atom_set,
-    )?;
-
-    md.configure_alchemical_window(&dev, 0, lambda)
-        .map_err(|e| alchemical_param_err("Unable to configure alchemical window", e))?;
-
-    run_dynamics_blocking(&mut md, &dev, DT, EQUIL_STEPS_PER_WINDOW);
-    md.snapshots.clear();
-    run_dynamics_blocking(&mut md, &dev, DT, PROD_STEPS_PER_WINDOW);
-
-    if md.snapshots.is_empty() {
-        return Err(ParamError::new(
-            "Alchemical production run completed without recording any snapshots.",
-        ));
+    pub fn matches(&self, mol: &MoleculeSmall) -> bool {
+        self.ident == mol.common.ident
+            && self.atoms.len() == mol.common.atoms.len()
+            && atoms(mol).eq(self.atoms.iter().copied())
     }
 
-    let window = collect_window(lambda, &md.snapshots)
-        .map_err(|e| alchemical_param_err("Unable to collect alchemical samples", e))?;
+    /// Apply only to the original molecule and geometry, even if the selection changed.
+    pub fn poll(&self, ligands: &mut [MoleculeSmall]) -> Option<io::Result<f32>> {
+        let value = match self.receiver.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => {
+                return Some(Err(io::Error::other("axtb stopped unexpectedly.")));
+            }
+            Ok(Err(e)) => return Some(Err(e)),
+            Ok(Ok(value)) => value,
+        };
 
-    println!(
-        "Alchemical window complete: solvent={} lambda={lambda:.2} <dH/dlambda>={:.4} kcal/mol sem={}",
-        phase.name(),
-        window.mean_dh_dl,
-        format!("{:.4}", window.sem_dh_dl)
-    );
+        let index = if ligands.get(self.index).is_some_and(|mol| self.matches(mol)) {
+            Some(self.index)
+        } else {
+            ligands.iter().position(|mol| self.matches(mol))
+        };
+        let Some(properties) = index.and_then(|i| ligands[i].characterization.as_mut()) else {
+            return Some(Err(io::Error::other("The molecule changed or was closed.")));
+        };
 
-    Ok(window)
-}
+        properties.log_p_qchem = Some(value);
 
-fn run_phase_free_energy(
-    mol: &MoleculeSmall,
-    state: &State,
-    phase: Phase,
-) -> Result<FreeEnergyEstimate, ParamError> {
-    let mut windows = Vec::with_capacity(LAMBDAS.len());
-
-    for &lambda in LAMBDAS {
-        windows.push(run_alchemical_window(mol, state, phase, lambda)?);
+        Some(Ok(value))
     }
-
-    let ti = free_energy_ti_with_sem(&windows)
-        .map_err(|e| alchemical_param_err("Unable to integrate alchemical windows", e))?;
-
-    println!(
-        "TI complete for {}: dG={:.4} kcal/mol sem={:.4}",
-        phase.name(),
-        ti.free_energy,
-        ti.standard_error
-    );
-
-    Ok(FreeEnergyEstimate {
-        dg_kcal_mol: ti.free_energy,
-        dg_sem_kcal_mol: ti.standard_error,
-        windows,
-    })
-}
-
-/// Todo: Experimenting with different approachesl.
-pub fn run_alchemical(
-    mol: &MoleculeSmall,
-    state: &mut State,
-    _scene: &mut Scene,
-    _updates: &mut EngineUpdates,
-) -> Result<f32, ParamError> {
-    if state.to_save.md.backend != MdBackend::Dynamics {
-        println!(
-            "LogP alchemical free energy currently runs on the built-in dynamics backend (CPU),\
-             ignoring the active non-dynamics backend for this workflow."
-        );
-    }
-
-    // {
-    //     let phase_ = Phase::Octanol;
-    //
-    //     let sim_box_init = SimBoxInit::new_cube(OCTANOL_BOX_SIZE);
-    //     let cell = SimBox::from_solute_atoms(&[], &sim_box_init);
-    //     if pack_solvent_with_shrinking_box(
-    //         &state.dev,
-    //         &make_octanol(),
-    //         "octanol",
-    //         OCTANOL_BOX_WATER_COUNT,
-    //         cell,
-    //         &state.ff_param_set,
-    //         Path::new("./md_out"),
-    //     )
-    //     .is_err()
-    //     {
-    //         eprintln!("Error creating solvent box");
-    //     }
-    //     return Ok(0.);
-    // }
-
-    // todo: Temp: Building a new sim box
-
-    handle_success(
-        &mut state.ui,
-        "Running alchemical free-energy windows for water and octanol...".to_string(),
-    );
-
-    println!("Running LogP MD for water...");
-    let water = run_phase_free_energy(mol, state, Phase::Water)?;
-    println!("Running LogP MD for octanol...");
-    let octanol = run_phase_free_energy(mol, state, Phase::Octanol)?;
-
-    let logp_value = log_p(water.dg_kcal_mol, octanol.dg_kcal_mol, TEMP_TGT as f64) as f32;
-
-    let mut msg = format!(
-        "LogP complete. dG_water = {:.3} kcal/mol, dG_octanol = {:.3} kcal/mol, LogP = {:.3}",
-        water.dg_kcal_mol, octanol.dg_kcal_mol, logp_value
-    );
-
-    msg.push_str(&format!(
-        " (TI SEMs: water {:.3}, octanol {:.3} kcal/mol; {} windows each)",
-        water.dg_sem_kcal_mol,
-        octanol.dg_sem_kcal_mol,
-        water.windows.len()
-    ));
-
-    handle_success(&mut state.ui, msg);
-
-    Ok(logp_value)
-}
-
-/// Compute **LogP** from free energies in solvent and octanol.
-///
-/// Both `dg_water` and `dg_octanol` should be the decoupling free energies
-/// (ΔG for turning off solute–solvent interactions), in kcal/mol, obtained from
-/// [`dynamics::alchemical::free_energy_ti`] run in each solvent.
-///
-/// ```text
-/// LogP = (ΔG_octanol − ΔG_water) / (2.303 · R · T)
-/// ```
-///
-/// `temperature_k` is the simulation temperature in Kelvin (typically 298.15 K).
-///
-/// A positive LogP means the solute prefers octanol (lipophilic), i.e. the
-/// decoupling free energy is larger in octanol than in water.
-///
-/// # Panics
-pub fn log_p(dg_water: f64, dg_octanol: f64, temperature_k: f64) -> f64 {
-    const GAS_CONST_R_KCAL: f64 = 0.001_987_204_1; // kcal / (mol · K)
-
-    let rt = GAS_CONST_R_KCAL * temperature_k;
-    (dg_octanol - dg_water) / (LN_10 * rt)
-}
-
-/// We shall try different techniques. For example: Dragging a molecule across both boxes,
-/// and summing the forces in each.
-pub fn run(
-    mol: &MoleculeSmall,
-    state: &mut State,
-    scene: &mut Scene,
-    updates: &mut EngineUpdates,
-) -> Result<f32, ParamError> {
-    println!("Starting LogP alchemical free-energy simulation...");
-    run_alchemical(mol, state, scene, updates)
 }

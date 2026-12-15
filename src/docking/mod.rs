@@ -18,7 +18,7 @@ use lin_alg::{f32::Vec3 as Vec3F32, f64::Vec3};
 use mol_defs::molecules::{peptide::MoleculePeptide, small::MoleculeSmall};
 
 use crate::{
-    md::{PeptideMdResidues, filter_peptide_atoms, run_dynamics_blocking},
+    md::{PeptideMdResidues, filter_peptide_atoms},
     state::State,
 };
 
@@ -139,9 +139,6 @@ pub fn dock(
     // todo: We may need to interrupt periodically e.g. to relax once close.
 
     // todo: You need a binding energy computation each step.
-
-    // Blocking for now.
-    // run_dynamics_blocking(&mut md_state, &state.dev, dt, n_steps);
 
     // state.volatile.md_local.mol_dynamics = Some(md_state);
     // todo: Load output, as `md::poll_dynamics_run` does.

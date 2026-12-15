@@ -406,6 +406,18 @@ fn protein_tools(
         );
     });
 
+    if ui
+        .button("Assess a pocket reaction…")
+        .on_hover_text("Use a prepared complex in Quantum chemistry.")
+        .clicked()
+    {
+        let window = state.ui.tool_windows.quantum_chem();
+        if !window.busy() {
+            window.pocket.use_scene();
+        }
+        state.ui.popup.quantum_chem = true;
+    }
+
     if state.to_save.compute_target == ComputeTarget::Remote {
         remote_token_ui(ui, &mut state.to_save.athanor_api_token);
     }

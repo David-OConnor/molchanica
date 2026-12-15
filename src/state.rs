@@ -877,8 +877,8 @@ pub enum MolSort {
     Type,
     AtomCount,
     Weight,
-    // These are from small-molecule characterization. Other molecules sort last.
-    LogP,
+    // // These are from small-molecule characterization. Other molecules sort last.
+    // LogP,
     Tpsa,
     Rings,
     RotatableBonds,

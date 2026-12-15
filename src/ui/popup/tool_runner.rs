@@ -260,6 +260,7 @@ impl ToolWindows {
         };
 
         self.quantum_chem.load_saved_run(location.directory, tool);
+        self.quantum_chem.pocket.visible = false;
 
         Ok(Some(tool))
     }
@@ -274,6 +275,7 @@ impl ToolWindows {
         }
 
         window.orca.input_file = path.display().to_string();
+        window.pocket.visible = false;
         window.orca.edit_input_file()?;
         window.set_tool(Tool::Orca);
         window.results_heading = None;
@@ -1155,6 +1157,7 @@ enum SequenceTarget {
 
 enum JobResult {
     Run(Result<AdapterResult, String>),
+    Pocket(io::Result<Box<crate::quantum_chem::pocket::Report>>),
     Install(Result<(), String>),
     ProjectInput(io::Result<HashMap<String, String>>),
 }
@@ -1226,6 +1229,7 @@ pub(crate) struct ToolWindow {
     footer_height: f32,
     /// The ORCA backend's form, for the quantum chemistry window.
     pub(super) orca: OrcaForm,
+    pub(super) pocket: quantum_chem::pocket::Window,
     /// The xTB backend's form, for the quantum chemistry window.
     pub(super) xtb: XtbForm,
     /// The g-xTB program's form; the same as xTB's.
@@ -1291,6 +1295,7 @@ impl ToolWindow {
             boltz_outputs: HashMap::new(),
             footer_height: 0.,
             orca: OrcaForm::default(),
+            pocket: Default::default(),
             xtb: XtbForm::new(XtbProgram::Xtb),
             gxtb: XtbForm::new(XtbProgram::Gxtb),
             axtb: AxtbForm::default(),
@@ -1493,6 +1498,31 @@ impl ToolWindow {
         self.job_name = name;
     }
 
+    pub(super) fn start_pocket(
+        &mut self,
+        ui: &Ui,
+        computations: &Computations,
+        request: crate::quantum_chem::pocket::Request,
+    ) {
+        let guard = computations.start(
+            ComputationType::QuantumMechanics,
+            "ORCA",
+            Some("Pocket reaction".into()),
+        );
+        let control = RunControl::default();
+        self.control = Some(control.clone());
+        self.start_job(ui, JobAction::Run, guard, move || {
+            JobResult::Pocket(crate::quantum_chem::pocket::run(request, &control).map(Box::new))
+        });
+    }
+
+    pub(super) fn pocket_progress(&mut self, ui: &mut Ui) {
+        self.progress_ui(ui);
+        if let Some(error) = &self.error {
+            ui.colored_label(Color32::LIGHT_RED, error);
+        }
+    }
+
     /// The molecules the run that made this file was for.
     pub(crate) fn run_name(&self, path: &Path) -> Option<String> {
         self.run_names
@@ -1536,6 +1566,8 @@ impl ToolWindow {
 
         let job_name = self.job_name.take();
         match result {
+            JobResult::Pocket(Ok(report)) => self.pocket.finished(report),
+            JobResult::Pocket(Err(error)) => self.error = Some(error.to_string()),
             JobResult::Run(Ok(result)) => {
                 if let Some(name) = job_name {
                     self.run_names.push((result.files.clone(), name));

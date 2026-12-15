@@ -1,18 +1,22 @@
 //! Build the Amber MM parameters and region indices in the selected geometry's order.
 
-use std::{collections::BTreeMap, fmt::Write, sync::Arc};
+use std::{fmt::Write, sync::Arc};
 
+use crate::quantum_chem::{orca::qmmm::ranges, pocket::residues};
 use dynamics::{
     FfMolType, ForceFieldFamily, LjCombiningRule, MolDynamics, Scale14,
     params::{ChargePolicy, ParameterizationOptions},
 };
 use mol_defs::molecules::MolType;
-use na_seq::Element;
 
 use super::{GeometryFrom, MolRef, geometry_mols, mol_name, visible_indices};
 use crate::state::State;
 
 pub(super) fn prepare(state: &State, from: GeometryFrom) -> Result<Arc<str>, String> {
+    prepare_molecules(state, geometry_mols(state, from))
+}
+
+pub(super) fn prepare_molecules(state: &State, mols: Vec<MolRef<'_>>) -> Result<Arc<str>, String> {
     let set = state.selected_force_field();
     if set.family != ForceFieldFamily::Amber {
         return Err("Automatic ORCA force-field export requires Amber. You can also choose a matching ORCA force field.".into());
@@ -24,7 +28,7 @@ pub(super) fn prepare(state: &State, from: GeometryFrom) -> Result<Arc<str>, Str
     let mut torsions = String::new();
     let mut offset = 0;
 
-    for entry @ (kind, index, mol) in geometry_mols(state, from) {
+    for entry @ (kind, index, mol) in mols {
         let ff_mol_type = match kind {
             MolType::Peptide => FfMolType::Peptide,
             MolType::Ligand => FfMolType::SmallOrganic,
@@ -203,44 +207,23 @@ fn append_regions(
     }
 
     let protein = &state.peptides[index];
-    let mut groups = BTreeMap::<(usize, usize), (Vec<usize>, Vec<usize>)>::new();
-    for (j, &i) in ids.iter().enumerate() {
-        let atom = &mol.atoms[i];
-        let (Some(c), Some(r)) = (atom.chain, atom.residue) else {
-            continue;
-        };
-        let group = groups.entry((c, r)).or_default();
-        group.0.push(offset + j);
-        let backbone = atom.is_backbone()
-            || (atom.element == Element::Hydrogen
-                && mol.adjacency_list.get(i).is_some_and(|neighbors| {
-                    neighbors.iter().any(|&n| mol.atoms[n].is_backbone())
-                }));
-        if !backbone {
-            group.1.push(offset + j);
-        }
-    }
     let mut site_atoms = Vec::new();
     let mut site_residues = Vec::new();
-    for ((c, r), (whole, side)) in groups {
-        let residue = &protein.residues[r];
-        let code = match &residue.res_type {
-            bio_files::ResidueType::AminoAcid(aa) => aa.to_str(na_seq::AaIdent::ThreeLetters),
-            other => other.to_string(),
-        };
-        let res_label = format!("{}:{code}{}", protein.chains[c].id, residue.serial_number);
-        let label = format!("{name} {res_label}");
+    for residue in residues(protein, ids, &[]) {
+        let label = format!("{name} {}", residue.name);
+        let whole = residue.whole.iter().map(|i| offset + i);
 
-        if residue.active_site {
-            site_atoms.extend_from_slice(&whole);
-            site_residues.push(res_label);
+        if residue.marked {
+            site_atoms.extend(whole.clone());
+            site_residues.push(residue.name);
         }
 
-        regions.picks.push((label.clone(), ranges(&whole)));
-        if !side.is_empty() && side.len() != whole.len() {
+        regions.picks.push((label.clone(), ranges(whole)));
+        if !residue.side.is_empty() && residue.side.len() != residue.whole.len() {
+            let side = residue.side.iter().map(|i| offset + i);
             regions
                 .picks
-                .push((format!("{label} side chain"), ranges(&side)));
+                .push((format!("{label} side chain"), ranges(side)));
         }
     }
 
@@ -255,26 +238,6 @@ fn append_regions(
         button: format!("{}: Add {n} active site residue{plural}", mol.ident),
         name: format!("{}: {n} active site residue{plural}", mol.ident),
         hover: site_residues.join(", "),
-        atoms: ranges(&site_atoms),
+        atoms: ranges(site_atoms),
     });
-}
-
-fn ranges(ids: &[usize]) -> String {
-    let mut words = Vec::new();
-    let mut slice = ids;
-    while let Some((&start, rest)) = slice.split_first() {
-        let n = rest
-            .iter()
-            .enumerate()
-            .take_while(|(j, id)| **id == start + j + 1)
-            .count();
-        words.push(if n == 0 {
-            start.to_string()
-        } else {
-            format!("{start}:{}", start + n)
-        });
-        slice = &rest[n..];
-    }
-
-    words.join(" ")
 }

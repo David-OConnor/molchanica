@@ -3,9 +3,7 @@
 //! in this program. Uses the `bio_files` lib's `gromacs` functionality; this module interfaces
 //! Molchanica data structure's to its API.
 //!
-//! [`run_dynamics`] is the entry point. Its signature mirrors
-//! [`crate::md::build_dynamics`] + [`crate::md::run_dynamics_blocking`], but
-//! instead of running our own integrator it:
+//! [`launch_md`] runs the following steps.
 //!
 //! 1. Converts Molchanica molecules and `MdConfig` into a [`GromacsInput`].
 //! 2. Writes `.gro`, `.top`, `.mdp` files and executes `gmx grompp` + `gmx mdrun`.
@@ -576,69 +574,6 @@ fn molecule_input_from_dyn(name: String, mol: &MolDynamics) -> MoleculeInput {
         count: 1,
         copy_atom_posits: None,
     }
-}
-
-/// Build one GROMACS molecule topology with explicit coordinates for each packed copy.
-///
-/// GROMACS topology counts and coordinate-file copies are separate concerns. Keeping
-/// them separate avoids turning a packed collection into one disconnected molecule.
-pub(crate) fn molecule_input_from_packed_copies(
-    name: String,
-    placed_mols: &[MolDynamics],
-) -> io::Result<MoleculeInput> {
-    let Some(template) = placed_mols.first() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Cannot build a packed GROMACS molecule input without any copies.",
-        ));
-    };
-
-    let atom_count = template.atoms.len();
-    let bond_count = template.bonds.len();
-    let mut copy_atom_posits = Vec::with_capacity(placed_mols.len());
-
-    for (copy_i, mol) in placed_mols.iter().enumerate() {
-        if mol.atoms.len() != atom_count || mol.bonds.len() != bond_count {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Packed GROMACS molecule copy {} does not match the template topology.",
-                    copy_i + 1,
-                ),
-            ));
-        }
-
-        let posits = mol
-            .atom_posits
-            .clone()
-            .unwrap_or_else(|| mol.atoms.iter().map(|atom| atom.posit).collect());
-        if posits.len() != atom_count {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Packed GROMACS molecule copy {} has {} positions for {} atoms.",
-                    copy_i + 1,
-                    posits.len(),
-                    atom_count,
-                ),
-            ));
-        }
-        copy_atom_posits.push(posits);
-    }
-
-    let mut atoms = template.atoms.clone();
-    for (atom, posit) in atoms.iter_mut().zip(&copy_atom_posits[0]) {
-        atom.posit = *posit;
-    }
-
-    Ok(MoleculeInput {
-        name,
-        atoms,
-        bonds: template.bonds.clone(),
-        ff_params: template.mol_specific_params.clone(),
-        count: placed_mols.len(),
-        copy_atom_posits: Some(copy_atom_posits),
-    })
 }
 
 /// Sanitise a molecule ident for use as a GROMACS molecule name:

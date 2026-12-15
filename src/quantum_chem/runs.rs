@@ -60,6 +60,40 @@ fn root() -> Option<PathBuf> {
         .map(|dir| dir.join("results"))
 }
 
+pub(crate) fn recent_pockets() -> Vec<(PathBuf, String)> {
+    let Some(dirs) = root().and_then(|root| fs::read_dir(root.join("pocket")).ok()) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<_> = dirs
+        .flatten()
+        .filter_map(|entry| {
+            let dir = entry.path();
+
+            Some((run_stamp(&dir)?, dir))
+        })
+        .collect();
+    dirs.sort_by_key(|(stamp, _)| std::cmp::Reverse(*stamp));
+
+    dirs.into_iter()
+        .filter_map(|(stamp, dir)| {
+            let manifest = read_json(&dir.join("pocket.json"))?;
+            let name = text(&manifest["name"])?;
+            let start: DateTime<Local> = (UNIX_EPOCH + Duration::from_nanos(stamp)).into();
+            let model = if manifest["settings"]["water"] == true {
+                "Water"
+            } else {
+                "QM/MM"
+            };
+
+            Some((
+                dir,
+                format!("{} · {model} · {name}", start.format("%b %-d %H:%M")),
+            ))
+        })
+        .take(MAX_RUNS)
+        .collect()
+}
+
 /// The folder holding `tool`'s runs, or every backend's if it has none yet. `None` if neither
 /// exists.
 pub fn folder(tool: Tool) -> Option<PathBuf> {
@@ -433,6 +467,31 @@ pub fn load_result(dir: &Path) -> io::Result<AdapterResult> {
         }
     }
     files.sort();
+
+    if details["tool_slug"] == "orca"
+        && details["energy_hartree"].as_f64() == Some(0.)
+        && let Ok(text) = fs::read_to_string(dir.join("input.out"))
+        && let Some(total) = super::orca::qmmm_energy(&text)
+    {
+        details["energy_hartree"] = json!(total);
+        details["qmmm_energy_hartree"] = json!(total);
+        if let Some(first) = super::orca::initial_qmmm_energy(&text) {
+            details["initial_energy_hartree"] = json!(first);
+        }
+    }
+
+    // Reopen old COSMO-RS runs without rereading large, unrelated ORCA logs.
+    if details["tool_slug"] == "orca"
+        && details["solvation_hartree"].is_null()
+        && files.iter().any(|path| {
+            path.extension().is_some_and(|ext| ext == "orcacosmo")
+                || path.ends_with("input_opencosmors_out.json")
+        })
+        && let Some(output) = files.iter().find(|path| path.ends_with("input.out"))
+        && let Ok(text) = fs::read_to_string(output)
+    {
+        super::orca::read_cosmors(&text, &mut details);
+    }
 
     Ok(AdapterResult {
         archive: dir.join(ARCHIVE),

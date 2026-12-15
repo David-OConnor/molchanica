@@ -40,13 +40,13 @@ const PICKER_KINDS: [PickerKind; 6] = [
     PickerKind::Molecule(MolType::Pocket),
 ];
 
-const SORTS: [(MolSort, &str); 11] = [
+const SORTS: [(MolSort, &str); 10] = [
     (MolSort::Manual, "Manual"),
     (MolSort::Name, "Name"),
     (MolSort::Type, "Type"),
     (MolSort::AtomCount, "Atom count"),
     (MolSort::Weight, "Weight"),
-    (MolSort::LogP, "LogP"),
+    // (MolSort::LogP, "LogP"),
     (MolSort::Tpsa, "TPSA"),
     (MolSort::Rings, "Rings"),
     (MolSort::RotatableBonds, "Rot. bonds"),
@@ -904,7 +904,7 @@ fn sort_val(state: &State, (kind, i): (PickerKind, usize), sort: MolSort) -> Opt
     Some(match sort {
         MolSort::AtomCount => c.atoms.len() as f32,
         MolSort::Weight => c.atomic_weight(),
-        MolSort::LogP => char?.log_p,
+        // MolSort::LogP => char?.log_p,
         MolSort::Tpsa => char?.tpsa_ertl,
         MolSort::Rings => char?.rings.len() as f32,
         MolSort::RotatableBonds => char?.rotatable_bonds.len() as f32,
