@@ -1626,7 +1626,7 @@ pub fn cycle_selected(state: &mut State, scene: &mut Scene, reverse: bool) {
 /// something.
 ///
 /// Numbers are serial numbers; the view/select level determines of what. Also takes AA idents,
-/// hetero residue names, and e.g. "Arg90". Matching residues in several chains are selected together.
+/// hetero residue names, and e.g. "Ser42". Matching residues in several chains are selected together.
 /// Chains and residues hidden in Residue Management aren't searched.
 pub fn select_from_search(state: &mut State) -> bool {
     let query = state.ui.atom_res_search.trim().to_lowercase();
@@ -1731,7 +1731,7 @@ fn search_hit(state: &State, query: &str) -> Option<Selection> {
     // The rest are residue names, which only peptides have.
     let pep = pep?;
 
-    // E.g. "arg90" or "r90". This names a residue, so select it at either view/select level.
+    // E.g. "ser42" or "s42". This names a residue, so select it at either view/select level.
     if let Some((aa, sn)) = parse_aa_res(query)
         && let Some(hit) = residues_sel(residues(pep, &|res| aa_res_matches(res, aa, sn)))
     {
@@ -1769,7 +1769,7 @@ fn search_hit(state: &State, query: &str) -> Option<Selection> {
     residues_sel(hits)
 }
 
-/// Parses residue notation: "arg90", "arg 90" or "r90", case-insensitive. A 1-letter code takes no
+/// Parses residue notation such as "ser42", "ser 42" or "s42", case-insensitive. A 1-letter code takes no
 /// space, as "a 90" may mean chain A.
 pub fn parse_aa_res(query: &str) -> Option<(AminoAcid, u32)> {
     let digits_i = query.find(|c: char| c.is_ascii_digit())?;

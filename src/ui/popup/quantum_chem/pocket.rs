@@ -1,27 +1,52 @@
 //! Guided setup and review of a local pocket reaction.
 
+mod catalytic;
+mod complex;
 mod results;
 
 use std::{collections::BTreeSet, path::PathBuf};
 
-use egui::{ComboBox, DragValue, RichText, Ui};
+use egui::{
+    ComboBox, DragValue, Label, RichText, Sense, Ui,
+    collapsing_header::{CollapsingState, paint_default_icon},
+};
 use egui_file_dialog::FileDialog;
 use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::MolType;
 use na_seq::Element;
 
-use super::{MolRef, capture_geometry, mol_name, qmmm, visible_indices};
+use super::{MolRef, capture_geometry, mol_name, qmmm};
 use crate::{
     external_tools::Tool,
     quantum_chem::{
         atom_order,
         pocket::{self, Change, Model, Prepared, Report, Request, Settings, Shell, Site, Until},
     },
-    reactions::{Entry, McsaEntry, Query, mcsa_residue_matches},
     selection::Selection,
     state::State,
-    ui::{COLOR_ACTION, COLOR_AMBER},
+    ui::{COLOR_ACTION, COLOR_AMBER, ROW_SPACING},
+    util::RedrawFlags,
 };
+
+fn section_header(ui: &mut Ui, title: &str, row: impl FnOnce(&mut Ui, bool)) -> bool {
+    let id = ui.make_persistent_id(("pocket_section", title));
+    let mut section = CollapsingState::load_with_default_open(ui.ctx(), id, true);
+
+    ui.horizontal_wrapped(|ui| {
+        section.show_toggle_button(ui, paint_default_icon);
+
+        let label = Label::new(RichText::new(title).strong()).sense(Sense::click());
+        if ui.add(label).clicked() {
+            section.toggle(ui);
+        }
+
+        row(ui, section.is_open());
+    });
+
+    section.store(ui.ctx());
+
+    section.is_open()
+}
 
 struct Review {
     prepared: Prepared,
@@ -30,14 +55,81 @@ struct Review {
     mm_charge: Option<f64>,
 }
 
+/// Atom picks and distances can be incomplete until review.
+#[derive(Default)]
+struct ChangeDraft {
+    pair: [Option<Site>; 2],
+    forming: bool,
+    end: String,
+}
+
+impl From<Change> for ChangeDraft {
+    fn from(change: Change) -> Self {
+        Self {
+            pair: change.pair.map(Some),
+            forming: change.forming,
+            end: change.end.to_string(),
+        }
+    }
+}
+
+impl ChangeDraft {
+    fn estimate(&self, state: &State, ligands: &[usize]) -> Option<f64> {
+        let [Some(a), Some(b)] = self.pair else {
+            return None;
+        };
+
+        if a == b {
+            return None;
+        }
+
+        let radius = |site| {
+            let el = site_element(state, ligands, site)?;
+            let r = if self.forming {
+                el.covalent_radius()
+            } else {
+                f64::from(el.vdw_radius())
+            };
+
+            (r > 0.).then_some(r)
+        };
+
+        Some(crate::quantum_chem::orca::round_to(
+            radius(a)? + radius(b)?,
+            2,
+        ))
+    }
+
+    fn resolve(&self) -> Result<Change, String> {
+        let [Some(a), Some(b)] = self.pair else {
+            return Err("Choose both atoms for each bond change.".into());
+        };
+
+        let end = self
+            .end
+            .trim()
+            .parse()
+            .map_err(|_| "Enter a target distance in Å for each change.")?;
+
+        Ok(Change {
+            pair: [a, b],
+            forming: self.forming,
+            end,
+        })
+    }
+}
+
 #[derive(Default)]
 pub(in crate::ui::popup) struct Window {
     pub visible: bool,
     protein: usize,
     ligands: Vec<usize>,
     products: Vec<usize>,
+    placement: complex::Placement,
+    catalytic: catalytic::Controls,
     initialized: bool,
     settings: Settings,
+    changes: Vec<ChangeDraft>,
     seed: Option<PathBuf>,
     use_reference: bool,
     review: Option<Review>,
@@ -55,12 +147,26 @@ pub(in crate::ui::popup) struct Window {
 }
 
 impl Window {
+    fn clear_reaction(&mut self) {
+        self.settings = Settings {
+            cores: self.settings.cores,
+            water: self.settings.water,
+            ..Default::default()
+        };
+        self.changes.clear();
+        self.products.clear();
+        self.seed = None;
+        self.use_reference = false;
+        self.message.clear();
+    }
+
     pub fn use_scene(&mut self) {
+        self.placement = complex::Placement::default();
         self.visible = true;
         self.report = None;
         self.review = None;
         self.initialized = false;
-        self.message.clear();
+        self.clear_reaction();
     }
 
     pub fn finished(&mut self, report: Box<Report>) {
@@ -102,6 +208,10 @@ impl Window {
                 .peptides
                 .get(self.protein)
                 .ok_or("Choose a protein.")?;
+            if !complex::has_visible_protein(p) {
+                return Err("Show at least one protein chain.".into());
+            }
+
             mols.push((MolType::Peptide, self.protein, &p.common));
         }
 
@@ -115,7 +225,14 @@ impl Window {
                 .get(i)
                 .ok_or("Choose the reactants again.")?
                 .common;
-            if mol.is_2d || mol.atoms.is_empty() || mol.atom_posits.len() != mol.atoms.len() {
+            if mol.is_2d
+                || mol.atoms.is_empty()
+                || mol.atom_posits.len() != mol.atoms.len()
+                || mol
+                    .atom_posits
+                    .iter()
+                    .any(|p| !p.magnitude_squared().is_finite())
+            {
                 return Err(format!("{} needs a complete 3D pose.", mol.ident));
             }
 
@@ -127,12 +244,27 @@ impl Window {
 
     fn prepare(&self, state: &State) -> Result<Review, String> {
         let mols = self.mols(state)?;
-        let g = capture_geometry(state, mols.clone())?;
-        let model = Model::build(&g.inputs, &self.settings).map_err(|e| e.to_string())?;
+        let settings = Settings {
+            changes: self
+                .changes
+                .iter()
+                .map(ChangeDraft::resolve)
+                .collect::<Result<_, _>>()?,
+            ..self.settings.clone()
+        };
+        let mut g = capture_geometry(state, mols)?;
+        if !settings.water {
+            self.placement.omit_references(&mut g.inputs)?;
+        }
+
+        let model = Model::build(&g.inputs, &settings).map_err(|e| e.to_string())?;
         let force_field = if self.settings.water {
             None
         } else {
-            Some(qmmm::prepare_molecules(state, mols)?)
+            Some(qmmm::prepare_molecules(
+                state,
+                g.inputs.iter().map(|src| src.as_ref()),
+            )?)
         };
 
         let mm_charge = force_field
@@ -146,7 +278,7 @@ impl Window {
                 self.reference
                     .as_ref()
                     .ok_or("Select a reference first.")?
-                    .ligand_seed(&model, &self.settings)?,
+                    .ligand_seed(&model, &settings)?,
             )
         } else {
             self.seed.clone().map(pocket::Seed::Full)
@@ -154,7 +286,7 @@ impl Window {
 
         let prepared = Prepared {
             inputs: g.inputs,
-            settings: self.settings.clone(),
+            settings,
             force_field,
             name: g.name,
             seed,
@@ -170,108 +302,21 @@ impl Window {
         })
     }
 
-    fn participants(&mut self, state: &mut State, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("1   Complex");
-            ui.selectable_value(&mut self.settings.water, false, "Protein pocket");
-            ui.selectable_value(&mut self.settings.water, true, "Water control");
-        });
-        if !self.settings.water {
-            let name = |i: usize| {
-                state
-                    .peptides
-                    .get(i)
-                    .map(|p| mol_name(state, &(MolType::Peptide, i, &p.common)))
-                    .unwrap_or_else(|| "Choose protein".into())
-            };
-            ComboBox::from_label("Protein")
-                .selected_text(name(self.protein))
-                .show_ui(ui, |ui| {
-                    for i in 0..state.peptides.len() {
-                        ui.selectable_value(&mut self.protein, i, name(i));
-                    }
-                });
-            if let Some(p) = state.peptides.get(self.protein) {
-                let chains = p
-                    .chains
-                    .iter()
-                    .filter(|c| c.visible)
-                    .map(|c| c.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("Visible chains  {chains}"));
-                    if ui
-                        .button("Binding…")
-                        .on_hover_text("Place the reactants before preparing the model.")
-                        .clicked()
-                    {
-                        state.ui.popup.protein_tools_tab =
-                            crate::ui::popup::ProteinToolsTab::Binding;
-                        state.ui.popup.protein_tools = true;
-                    }
-
-                    if ui
-                        .button("Rhea / M-CSA…")
-                        .on_hover_text("Review catalytic residues and mark the relevant chains.")
-                        .clicked()
-                    {
-                        let prev = state.volatile.active_mol;
-                        state.volatile.active_mol = Some((MolType::Peptide, self.protein));
-                        crate::reactions::open_for_active(state);
-                        state.volatile.active_mol = prev;
-                    }
-                });
-            }
-        }
-
-        ui.label("Reactants in their starting poses");
-        ligand_list(ui, state, &mut self.ligands);
-        if self.settings.water {
-            ui.label("Implicit water. Multiple reactants start as one preassociated complex.");
-        }
-    }
-
     fn changes(&mut self, state: &State, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("2   Reaction");
-            if ui
-                .button("2CHT · Chorismate")
-                .on_hover_text("Dianion, B:Arg90 side chain and the seven 2CHT site residues.")
-                .clicked()
-            {
-                self.settings = Settings {
-                    cores: self.settings.cores,
-                    water: self.settings.water,
-                    ..pocket::chorismate()
-                };
-
-                self.seed = None;
-                self.use_reference = false;
-                self.message =
-                    "Verify ligand serials, both carboxylates, B:Arg90 and the seven A/B residues."
-                        .into();
+        if !section_header(ui, "3   Reaction", |ui, open| {
+            if open && ui.button("Clear").clicked() {
+                self.clear_reaction();
             }
-
-            if ui.button("Clear").clicked() {
-                self.settings = Settings {
-                    cores: self.settings.cores,
-                    water: self.settings.water,
-                    ..Default::default()
-                };
-
-                self.seed = None;
-                self.use_reference = false;
-                self.message.clear();
-            }
-        });
+        }) {
+            return;
+        }
 
         ui.collapsing("Suggest changes from product molecules", |ui| {
             ligand_list(ui, state, &mut self.products);
             if ui.button("Match atoms and compare bonds").clicked() {
                 match propose(state, &self.ligands, &self.products) {
                     Ok(changes) => {
-                        self.settings.changes = changes;
+                        self.changes = changes;
                         self.message = "Review equivalent atoms, H atoms and distances.".into();
                     }
                     Err(e) => self.message = e,
@@ -281,14 +326,18 @@ impl Window {
 
         let picked = selected_sites(state, &self.ligands);
         let mut remove = None;
-        for (i, c) in self.settings.changes.iter_mut().enumerate() {
+        for (i, c) in self.changes.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    let previous = (c.pair, c.forming);
                     ui.selectable_value(&mut c.forming, false, "Break");
                     ui.selectable_value(&mut c.forming, true, "Form");
                     for (j, site) in c.pair.iter_mut().enumerate() {
                         ui.push_id(j, |ui| {
-                            let text = site_name(state, &self.ligands, *site);
+                            let text = site.map_or_else(
+                                || "Choose atom".into(),
+                                |site| site_name(state, &self.ligands, site),
+                            );
                             ComboBox::from_id_salt("site")
                                 .width(94.)
                                 .selected_text(text)
@@ -306,7 +355,7 @@ impl Window {
 
                                             ui.selectable_value(
                                                 site,
-                                                candidate,
+                                                Some(candidate),
                                                 format!(
                                                     "{} · {}{}",
                                                     k + 1,
@@ -323,18 +372,39 @@ impl Window {
                                     .on_hover_text("Use the selected scene atom.")
                                     .clicked()
                             {
-                                *site = picked[0];
+                                *site = Some(picked[0]);
                             }
                         });
                     }
 
+                    if previous != (c.pair, c.forming) {
+                        c.end.clear();
+                    }
+
                     ui.label("to");
                     ui.add(
-                        DragValue::new(&mut c.end)
-                            .speed(0.01)
-                            .range(0.4..=10.)
-                            .suffix(" Å"),
+                        egui::TextEdit::singleline(&mut c.end)
+                            .desired_width(58.)
+                            .hint_text("Target"),
                     );
+                    ui.label("Å");
+                    if c.end.is_empty()
+                        && let Some(d) = c.estimate(state, &self.ligands)
+                    {
+                        let source = if c.forming {
+                            "Sum of covalent radii. Review the target."
+                        } else {
+                            "Sum of van der Waals radii. Review the target."
+                        };
+                        if ui
+                            .small_button(format!("Use {d:.2} Å"))
+                            .on_hover_text(source)
+                            .clicked()
+                        {
+                            c.end = d.to_string();
+                        }
+                    }
+
                     if ui.small_button("Remove").clicked() {
                         remove = Some(i);
                     }
@@ -343,25 +413,31 @@ impl Window {
         }
 
         if let Some(i) = remove {
-            self.settings.changes.remove(i);
+            self.changes.remove(i);
         }
 
-        ui.add_enabled_ui(self.settings.changes.len() < 3, |ui| {
+        ui.add_enabled_ui(self.changes.len() < 3, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (forming, label) in [(false, "+ Break bond"), (true, "+ Form bond")] {
                     if ui.button(label).clicked() {
-                        let mut c = Change::new(forming, 1, 2);
-                        if let [a, b] = picked.as_slice() {
-                            c.pair = [*a, *b];
-                        }
+                        let pair = match picked.as_slice() {
+                            [a, b] => [Some(*a), Some(*b)],
+                            [a] => [Some(*a), None],
+                            _ => [None, None],
+                        };
 
-                        self.settings.changes.push(c);
+                        self.changes.push(ChangeDraft {
+                            pair,
+                            forming,
+                            ..Default::default()
+                        });
                     }
                 }
 
                 ui.weak("Select a bond or two atoms first, or use the atom menus.");
             });
         });
+
         ui.horizontal_wrapped(|ui| {
             if self.reference.is_some()
                 && ui
@@ -399,29 +475,13 @@ impl Window {
         });
     }
 
-    fn regions(&mut self, state: &State, ui: &mut Ui) {
+    fn regions(&mut self, list: &[pocket::Residue], evidence: &BTreeSet<usize>, ui: &mut Ui) {
         let s = &mut self.settings;
-        if s.water {
-            return;
-        }
+        if !section_header(ui, "4   Moveable residues", |ui, open| {
+            if !open {
+                return;
+            }
 
-        let Some(p) = state.peptides.get(self.protein) else {
-            return;
-        };
-
-        let ligand_atoms = self
-            .ligands
-            .iter()
-            .filter_map(|&i| state.ligands.get(i))
-            .flat_map(|l| l.common.atoms.iter().zip(&l.common.atom_posits))
-            .filter_map(|(a, pos)| (a.element != Element::Hydrogen).then_some(*pos))
-            .collect::<Vec<_>>();
-        let ids =
-            visible_indices(state, (MolType::Peptide, self.protein, &p.common)).collect::<Vec<_>>();
-        let list = pocket::residues(p, &ids, &ligand_atoms);
-        let evidence = mcsa_sites(state, self.protein);
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("3   Movable residues");
             for (v, text) in [
                 (Shell::Union, "Marked + nearby"),
                 (Shell::Marked, "Marked"),
@@ -455,23 +515,35 @@ impl Window {
                 s.exclude.clear();
                 s.quantum = base.signature.quantum.iter().cloned().collect();
             }
-        });
-        if let Some((id, indices)) = &evidence {
-            let hits = list
-                .iter()
-                .filter(|r| indices.contains(&r.index))
-                .collect::<Vec<_>>();
-            let close = hits
-                .iter()
-                .filter(|r| r.distance <= s.radius)
-                .map(|r| r.name.as_str())
-                .collect::<Vec<_>>();
-            ui.weak(format!(
-                "M-CSA {id} · {} visible matches · within {:.1} Å   {}",
-                hits.len(),
-                s.radius,
-                close.join(", ")
-            ));
+        }) {
+            return;
+        }
+
+        let missing = s
+            .include
+            .iter()
+            .chain(&s.exclude)
+            .chain(&s.quantum)
+            .filter(|key| !list.iter().any(|r| &r.key == *key))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if !missing.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                let names = missing
+                    .iter()
+                    .map(|k| k.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ui.colored_label(
+                    COLOR_AMBER,
+                    format!("Hidden or missing residue overrides: {names}"),
+                );
+                if ui.button("Clear these overrides").clicked() {
+                    s.include.retain(|k| !missing.contains(k));
+                    s.exclude.retain(|k| !missing.contains(k));
+                    s.quantum.retain(|k| !missing.contains(k));
+                }
+            });
         }
 
         let selected = list.iter().filter(|r| s.movable(r)).count();
@@ -548,12 +620,10 @@ impl Window {
                                     ui.label("Marked");
                                 }
 
-                                if evidence
-                                    .as_ref()
-                                    .is_some_and(|(_, indices)| indices.contains(&r.index))
-                                {
-                                    ui.label("M-CSA")
-                                        .on_hover_text("Check the chain and residue.");
+                                if evidence.contains(&r.index) {
+                                    ui.label("M-CSA").on_hover_text(
+                                        "Matches the selected entry and distance cutoff.",
+                                    );
                                 }
                             });
                         });
@@ -562,13 +632,36 @@ impl Window {
         });
     }
 
-    fn setup(&mut self, state: &mut State, ui: &mut Ui) {
+    fn setup(
+        &mut self,
+        state: &mut State,
+        scene: &mut Scene,
+        updates: &mut EngineUpdates,
+        redraw: &mut RedrawFlags,
+        ui: &mut Ui,
+    ) {
         self.init(state);
-        self.participants(state, ui);
+        self.participants(state, scene, updates, redraw, ui);
+
+        let site = if self.settings.water {
+            None
+        } else {
+            ui.add_space(ROW_SPACING);
+            ui.separator();
+            Some(self.catalytic_residues(state, redraw, ui))
+        };
+
+        ui.add_space(ROW_SPACING);
         ui.separator();
         self.changes(state, ui);
+
+        if let Some((list, evidence)) = site {
+            ui.add_space(ROW_SPACING);
+            ui.separator();
+            self.regions(&list, &evidence, ui);
+        }
+
         ui.separator();
-        self.regions(state, ui);
         let s = &mut self.settings;
         ui.horizontal_wrapped(|ui| {
             ui.label("Local ORCA");
@@ -608,6 +701,9 @@ impl Window {
         let s = &p.settings;
         ui.heading("Review prepared coordinates");
         ui.label(&p.name);
+        if !s.water {
+            self.placement.review_omissions(ui);
+        }
         ui.label(format!(
             "{} total atoms  ·  {} movable  ·  {} QM  ·  {} link atoms",
             m.atoms.len(),
@@ -740,35 +836,6 @@ impl Window {
     }
 }
 
-fn mcsa_sites(state: &State, protein: usize) -> Option<(u32, BTreeSet<usize>)> {
-    let mol = state.peptides.get(protein)?;
-    let lookup = &state.ui.reactions;
-    if lookup.peptide_ident.as_ref() != Some(&mol.common.ident) {
-        return None;
-    }
-
-    let Entry::Ready(result) = lookup.cache.get(lookup.selected.as_ref()?)? else {
-        return None;
-    };
-
-    let Query::UniProt(accessions) = &result.query else {
-        return None;
-    };
-
-    let McsaEntry::Ready { hits, selected } = lookup.mcsa.get(&result.query)? else {
-        return None;
-    };
-
-    let hit = hits.get(*selected)?;
-    let indices = hit
-        .residues
-        .iter()
-        .flat_map(|r| mcsa_residue_matches(mol, r, accessions))
-        .collect();
-
-    Some((hit.id, indices))
-}
-
 fn ligand_list(ui: &mut Ui, state: &State, list: &mut Vec<usize>) {
     list.retain(|&i| i < state.ligands.len());
     ui.horizontal_wrapped(|ui| {
@@ -791,17 +858,19 @@ fn ligand_list(ui: &mut Ui, state: &State, list: &mut Vec<usize>) {
     });
 }
 
+fn site_element(state: &State, ligands: &[usize], site: Site) -> Option<Element> {
+    let mol = state.ligands.get(*ligands.get(site.ligand)?)?;
+
+    mol.common
+        .atoms
+        .iter()
+        .find(|a| a.serial_number == site.serial)
+        .map(|a| a.element)
+}
+
 fn site_name(state: &State, ligands: &[usize], site: Site) -> String {
-    let el = ligands
-        .get(site.ligand)
-        .and_then(|&i| state.ligands.get(i))
-        .and_then(|l| {
-            l.common
-                .atoms
-                .iter()
-                .find(|a| a.serial_number == site.serial)
-        })
-        .map(|a| a.element.to_letter().to_string())
+    let el = site_element(state, ligands, site)
+        .map(|el| el.to_letter())
         .unwrap_or_else(|| "?".into());
 
     format!("{} · {el}{}", site.ligand + 1, site.serial)
@@ -846,7 +915,11 @@ fn selected_sites(state: &State, ligands: &[usize]) -> Vec<Site> {
     sites
 }
 
-fn propose(state: &State, reactants: &[usize], products: &[usize]) -> Result<Vec<Change>, String> {
+fn propose(
+    state: &State,
+    reactants: &[usize],
+    products: &[usize],
+) -> Result<Vec<ChangeDraft>, String> {
     let collect = |indices: &[usize]| {
         let mut atoms = Vec::new();
         let mut sites = Vec::new();
@@ -890,15 +963,23 @@ fn propose(state: &State, reactants: &[usize], products: &[usize]) -> Result<Vec
                 continue;
             }
 
+            // Independent product coordinates and 2D drawings have no shared 3D distance.
+            let molecule = product_sites[i].ligand;
+            let product = &state.ligands[products[molecule]].common;
             let distance = (p[i].1 - p[j].1).magnitude();
-            changes.push(Change {
-                pair: [sites[a], sites[b]],
+            let end = if molecule == product_sites[j].ligand
+                && !product.is_2d
+                && (0.4..=10.).contains(&distance)
+            {
+                crate::quantum_chem::orca::round_to(distance, 3).to_string()
+            } else {
+                String::new()
+            };
+
+            changes.push(ChangeDraft {
+                pair: [Some(sites[a]), Some(sites[b])],
                 forming,
-                end: if product_sites[i].ligand != product_sites[j].ligand {
-                    2.85
-                } else {
-                    crate::quantum_chem::orca::round_to(distance, 3)
-                },
+                end,
             });
         }
     }
@@ -913,7 +994,13 @@ fn propose(state: &State, reactants: &[usize], products: &[usize]) -> Result<Vec
     Ok(changes)
 }
 
-pub(super) fn show(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates, ui: &mut Ui) {
+pub(super) fn show(
+    state: &mut State,
+    scene: &mut Scene,
+    updates: &mut EngineUpdates,
+    redraw: &mut RedrawFlags,
+    ui: &mut Ui,
+) {
     let qc = state.ui.tool_windows.quantum_chem();
     qc.pocket_progress(ui);
     if qc.busy() {
@@ -949,7 +1036,7 @@ pub(super) fn show(state: &mut State, scene: &mut Scene, updates: &mut EngineUpd
 
         if ui
             .button("Open workflow…")
-            .on_hover_text("Select a saved workflow folder or the original 2CHT in_pocket folder.")
+            .on_hover_text("Select a saved workflow folder containing pocket.json.")
             .clicked()
         {
             window.picking_seed = false;
@@ -961,9 +1048,7 @@ pub(super) fn show(state: &mut State, scene: &mut Scene, updates: &mut EngineUpd
 
         if (window.report.is_some() || window.review.is_some()) && ui.button("New setup").clicked()
         {
-            window.review = None;
-            window.report = None;
-            window.message.clear();
+            window.use_scene();
         }
 
         if let Some(reference) = &window.reference {
@@ -998,7 +1083,7 @@ pub(super) fn show(state: &mut State, scene: &mut Scene, updates: &mut EngineUpd
             } else if window.review.is_some() {
                 request = request.take().or_else(|| window.review(ui));
             } else {
-                window.setup(state, ui);
+                window.setup(state, scene, updates, redraw, ui);
             }
 
             if !window.message.is_empty() {

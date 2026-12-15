@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::{Atoms, validate};
 use crate::project::qc;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Site {
     pub ligand: usize,
     pub serial: u32,
@@ -22,16 +22,6 @@ pub(crate) struct Change {
     pub pair: [Site; 2],
     pub forming: bool,
     pub end: f64,
-}
-
-impl Change {
-    pub fn new(forming: bool, a: u32, b: u32) -> Self {
-        Self {
-            pair: [a, b].map(|serial| Site { ligand: 0, serial }),
-            forming,
-            end: if forming { 1.55 } else { 2.85 },
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +61,7 @@ impl Default for Settings {
             charge: 0,
             ligand_charge: 0,
             multiplicity: 1,
-            steps: 25,
+            steps: crate::quantum_chem::orca::ScanCoord::default().steps,
             cores: crate::quantum_chem::default_threads(),
             water: false,
             dft: false,
@@ -84,6 +74,7 @@ pub(crate) struct Residue {
     pub key: String,
     pub name: String,
     pub distance: f64,
+    pub side_distance: f64,
     pub marked: bool,
     pub whole: Vec<usize>,
     pub side: Vec<usize>,
@@ -138,6 +129,7 @@ pub(crate) fn residues(p: &MoleculePeptide, ids: &[usize], ligands: &[Vec3]) -> 
                 key: format!("{chain}:{num}"),
                 name: format!("{chain}:{code}{num}"),
                 distance: f64::INFINITY,
+                side_distance: f64::INFINITY,
                 marked: res.active_site,
                 whole: Vec::new(),
                 side: Vec::new(),
@@ -151,14 +143,19 @@ pub(crate) fn residues(p: &MoleculePeptide, ids: &[usize], ligands: &[Vec3]) -> 
                 .adjacency_list
                 .get(i)
                 .is_some_and(|ns| ns.iter().any(|&n| common.atoms[n].is_backbone()));
-        if !atom.is_backbone() && !backbone_h {
+        let side = !atom.is_backbone() && !backbone_h;
+        if side {
             group.side.push(j);
         }
 
         if !hydrogen {
             let pos = common.atom_posits.get(i).copied().unwrap_or(atom.posit);
             for &q in ligands {
-                group.distance = group.distance.min((pos - q).magnitude_squared());
+                let d2 = (pos - q).magnitude_squared();
+                group.distance = group.distance.min(d2);
+                if side {
+                    group.side_distance = group.side_distance.min(d2);
+                }
             }
         }
     }
@@ -166,6 +163,7 @@ pub(crate) fn residues(p: &MoleculePeptide, ids: &[usize], ligands: &[Vec3]) -> 
     let mut list: Vec<_> = groups.into_values().collect();
     for r in &mut list {
         r.distance = r.distance.sqrt();
+        r.side_distance = r.side_distance.sqrt();
     }
 
     list.sort_by(|a, b| a.distance.total_cmp(&b.distance));
@@ -310,6 +308,7 @@ impl Model {
         let mut movable = Vec::new();
         let mut quantum = Vec::new();
         let mut side_chains = Vec::new();
+
         if !s.water {
             let MoleculeGeneric::Peptide(p) = &inputs[0].molecule else {
                 return Err(io::Error::other("Choose a protein first."));

@@ -50,7 +50,7 @@ const MAX_RUNS: usize = 40;
 pub struct RecentRun {
     pub directory: PathBuf,
     pub tool: Tool,
-    /// E.g. "Dec 5 15:11 · ORCA · Chorismic acid · r2SCAN-3c, Single-point energy".
+    /// Start time, tool, molecule and calculation.
     pub label: String,
 }
 

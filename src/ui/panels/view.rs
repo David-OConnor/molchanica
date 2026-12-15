@@ -9,10 +9,10 @@ use crate::{
     drawing::{ActiveSiteView, MoleculeView, draw_water, has_visible_active_site},
     render::MESH_POCKET_START,
     sfc_mesh::{apply_mesh_colors, get_mesh_colors},
-    state::State,
+    state::{ResidueLabel, State},
     ui::{
-        COL_SPACING,
-        misc::{toggle_btn, toggle_btn_inv, wrap_together},
+        COL_SPACING, flag_btn,
+        misc::{selector, toggle_btn, toggle_btn_inv, wrap_together},
     },
     util::RedrawFlags,
 };
@@ -43,6 +43,50 @@ fn molecule_view_selector<T: Copy + PartialEq + Display>(
     });
 
     *view != prev_view
+}
+
+fn residue_label_controls(ui: &mut Ui, label: &mut Option<ResidueLabel>) -> bool {
+    let previous = *label;
+    let (mut one_letter, full) = match previous {
+        Some(ResidueLabel::OneLetter) => (true, None),
+        mode => (false, mode),
+    };
+
+    flag_btn(
+        &mut one_letter,
+        "Lbl AA",
+        "Show or hide one-letter amino-acid labels at each residue's backbone center",
+        ui,
+    );
+
+    let options = [
+        (
+            Some(ResidueLabel::PeptideResidues),
+            "All",
+            "Label all visible amino acids",
+        ),
+        (
+            Some(ResidueLabel::ActiveSite),
+            "Active site",
+            "Label only residues marked as part of the active site",
+        ),
+        (None, "None", "Hide full residue labels"),
+    ];
+
+    let selected = wrap_together(ui, "residue_labels", |ui| {
+        ui.label("Res")
+            .on_hover_text("Chain, amino acid, and residue number (e.g. C:Ser42)");
+
+        selector(ui, full, &options)
+    });
+
+    *label = match selected {
+        Some(mode) => mode,
+        None if one_letter => Some(ResidueLabel::OneLetter),
+        None => full,
+    };
+
+    *label != previous
 }
 
 pub fn view_settings(
@@ -284,13 +328,10 @@ pub fn view_settings(
             ui,
             redraw,
         );
-        toggle_btn(
-            &mut state.ui.visibility.labels.residue_letter,
-            "Lbl AA",
-            "Show or hide one-letter amino-acid labels at each residue's backbone center",
-            ui,
-            redraw,
-        );
+
+        if residue_label_controls(ui, &mut state.ui.visibility.labels.residue) {
+            redraw.peptide = true;
+        }
     }
 
     let has_non_int_bonds = state

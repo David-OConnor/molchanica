@@ -7,16 +7,25 @@ use dynamics::{
     FfMolType, ForceFieldFamily, LjCombiningRule, MolDynamics, Scale14,
     params::{ChargePolicy, ParameterizationOptions},
 };
-use mol_defs::molecules::MolType;
+use mol_defs::molecules::{MolGenericRef, MolType};
 
 use super::{GeometryFrom, MolRef, geometry_mols, mol_name, visible_indices};
 use crate::state::State;
 
 pub(super) fn prepare(state: &State, from: GeometryFrom) -> Result<Arc<str>, String> {
-    prepare_molecules(state, geometry_mols(state, from))
+    let mols = geometry_mols(state, from)
+        .into_iter()
+        .map(|(kind, i, _)| state.get_mol(kind, i))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("Missing input molecule.")?;
+
+    prepare_molecules(state, mols.into_iter())
 }
 
-pub(super) fn prepare_molecules(state: &State, mols: Vec<MolRef<'_>>) -> Result<Arc<str>, String> {
+pub(super) fn prepare_molecules<'a>(
+    state: &State,
+    mols: impl Iterator<Item = MolGenericRef<'a>>,
+) -> Result<Arc<str>, String> {
     let set = state.selected_force_field();
     if set.family != ForceFieldFamily::Amber {
         return Err("Automatic ORCA force-field export requires Amber. You can also choose a matching ORCA force field.".into());
@@ -28,17 +37,19 @@ pub(super) fn prepare_molecules(state: &State, mols: Vec<MolRef<'_>>) -> Result<
     let mut torsions = String::new();
     let mut offset = 0;
 
-    for entry @ (kind, index, mol) in mols {
-        let ff_mol_type = match kind {
-            MolType::Peptide => FfMolType::Peptide,
-            MolType::Ligand => FfMolType::SmallOrganic,
+    for entry in mols {
+        let (ff_mol_type, peptide) = match &entry {
+            MolGenericRef::Peptide(p) => (FfMolType::Peptide, Some(*p)),
+            MolGenericRef::Small(_) => (FfMolType::SmallOrganic, None),
             _ => {
                 return Err(
                     "Automatic QM/MM export currently supports proteins and ligands.".into(),
                 );
             }
         };
-        let ids: Vec<_> = visible_indices(state, entry).collect();
+
+        let mol = entry.common();
+        let ids: Vec<_> = crate::quantum_chem::orca::qmmm::visible_indices(mol, peptide).collect();
         if ids.is_empty() {
             continue;
         }
@@ -48,8 +59,7 @@ pub(super) fn prepare_molecules(state: &State, mols: Vec<MolRef<'_>>) -> Result<
             ff_mol_type,
             bonds: crate::md::filter_peptide_bonds(mol, &input_atoms),
             atoms: input_atoms,
-            residues: (kind == MolType::Peptide)
-                .then(|| crate::md::PeptideMdResidues::new(&state.peptides[index]).residues),
+            residues: peptide.map(|p| crate::md::PeptideMdResidues::new(p).residues),
             mol_specific_params: state.mol_specific_params.get(&mol.ident).cloned(),
             ..Default::default()
         };
@@ -155,11 +165,9 @@ pub(super) struct Regions {
 
 /// A common pick, with its own button.
 pub(super) struct Shortcut {
-    /// E.g. "2CHT: Add 5 active site residues".
     pub button: String,
-    /// Labels the region once added. E.g. "2CHT: 5 active site residues".
+    /// Labels the region once added.
     pub name: String,
-    /// E.g. "A:Arg7, A:Glu78".
     pub hover: String,
     pub atoms: String,
 }

@@ -6,10 +6,10 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-use graphics::{EngineUpdates, Entity, EntityUpdate, Mesh, Scene, UP_VEC};
+use graphics::{EngineUpdates, Entity, EntityUpdate, Mesh, Outline, Scene, UP_VEC};
 use lin_alg::f32::{Quaternion, Vec3};
 use mol_defs::{
-    molecules::{MolGenericRef, MolType},
+    molecules::{MolGenericRef, MolType, common::MoleculeCommon},
     sfc_mesh::{SOLVENT_RAD, make_sas_mesh},
 };
 use na_seq::Element;
@@ -66,7 +66,67 @@ impl Representation {
 /// Atoms and bonds picked for a pending measurement; distinct from `COLOR_SELECTED`.
 const COLOR_MEASURE_PICK: Color = (0.1, 0.45, 1.);
 /// Encloses drawn bonds, including double and triple ones.
-const MEASURE_PICK_BOND_RADIUS: f32 = 0.2;
+const HIGHLIGHT_BOND_RADIUS: f32 = 0.2;
+const COLOR_MOVE_TARGET: Color = (1., 0.23, 0.);
+
+/// Display-only geometry, independent of saved visibility and selection.
+#[derive(PartialEq)]
+pub(crate) struct MovePreview {
+    mesh: usize,
+    atoms: Vec<(Vec3, f32)>,
+    bonds: Vec<[Vec3; 2]>,
+}
+
+impl MovePreview {
+    pub(crate) fn new(mol: &MoleculeCommon, subset: Option<&[usize]>, space_fill: bool) -> Self {
+        let position = |i: usize| {
+            mol.atom_posits
+                .get(i)
+                .copied()
+                .unwrap_or(mol.atoms[i].posit)
+                .into()
+        };
+
+        let mesh = if space_fill {
+            MESH_SPACEFILL_SPHERE
+        } else {
+            MESH_BALL_STICK_SPHERE
+        };
+        let mut atoms = Vec::with_capacity(subset.map_or(mol.atoms.len(), |ids| ids.len()));
+        let mut bonds = Vec::new();
+
+        // For a residue, visit only its atoms and their neighbors.
+        let add_atom = |i: usize| {
+            let Some(atom) = mol.atoms.get(i) else {
+                return;
+            };
+
+            let radius = if space_fill {
+                atom.element.vdw_radius() + 0.04
+            } else if atom.element == Element::Hydrogen {
+                0.17
+            } else {
+                0.38
+            };
+            atoms.push((position(i), radius));
+
+            if !space_fill && let Some(neighbors) = mol.adjacency_list.get(i) {
+                for &j in neighbors {
+                    if j > i && j < mol.atoms.len() && subset.is_none_or(|ids| ids.contains(&j)) {
+                        bonds.push([position(i), position(j)]);
+                    }
+                }
+            }
+        };
+
+        match subset {
+            Some(ids) => ids.iter().copied().for_each(add_atom),
+            None => (0..mol.atoms.len()).for_each(add_atom),
+        }
+
+        Self { mesh, atoms, bonds }
+    }
+}
 
 #[derive(Default)]
 pub struct RepresentationCache {
@@ -75,6 +135,7 @@ pub struct RepresentationCache {
     selection: Selection,
     measure_picks: Vec<AtomRef>,
     measure_bonds: Vec<[AtomRef; 2]>,
+    move_preview: Option<MovePreview>,
     pub errors: Vec<String>,
 }
 
@@ -809,7 +870,12 @@ fn draw_layer(
 
 /// Called after normal drawing, including input-driven molecule transformations. Geometry is
 /// rebuilt only when definitions or molecule data change, not when the camera moves.
-pub fn update(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates) {
+pub(crate) fn update(
+    state: &mut State,
+    scene: &mut Scene,
+    updates: &mut EngineUpdates,
+    move_preview: Option<MovePreview>,
+) {
     let enabled = state.volatile.operating_mode == OperatingMode::Primary
         && !state.volatile.md_local.draw_md_mols;
     let has_content = enabled
@@ -830,11 +896,15 @@ pub fn update(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates)
         .unwrap_or(0)
         .max(state.pockets.len() + state.ligands.len());
     let mesh_start = MESH_POCKET_START + pocket_end;
-    let cache = &state.volatile.representations;
+    let cache = &mut state.volatile.representations;
+    let preview_changed = cache.move_preview != move_preview;
+    cache.move_preview = move_preview;
+
     let geometry_changed = cache.fingerprint != Some(fingerprint)
         || cache.mesh_slots.first().is_some_and(|&i| i != mesh_start);
     if !geometry_changed {
-        if cache.selection != state.ui.selection
+        if preview_changed
+            || cache.selection != state.ui.selection
             || cache.measure_picks != state.ui.inspection.pending
             || cache.measure_bonds != state.ui.inspection.pending_bonds
         {
@@ -890,6 +960,40 @@ pub fn update(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates)
     update_highlight(state, scene, updates, enabled);
 }
 
+fn highlight_atom(scene: &mut Scene, mesh: usize, position: Vec3, radius: f32, color: Color) {
+    let mut entity = Entity::new(
+        mesh,
+        position,
+        Quaternion::new_identity(),
+        radius,
+        color,
+        ATOM_SHININESS,
+    );
+    entity.class = EntityClass::SelectionHighlight as u32;
+    scene.entities.push(entity);
+}
+
+fn highlight_bond(scene: &mut Scene, [p0, p1]: [Vec3; 2], color: Color) {
+    let diff = p1 - p0;
+    let len = diff.magnitude();
+    if len < 1e-6 {
+        return;
+    }
+
+    let radius = HIGHLIGHT_BOND_RADIUS / BOND_RADIUS_BASE;
+    let mut entity = Entity::new(
+        MESH_BOND,
+        (p0 + p1) / 2.,
+        Quaternion::from_unit_vecs(UP_VEC, diff / len),
+        1.,
+        color,
+        ATOM_SHININESS,
+    );
+    entity.scale_partial = Some(Vec3::new(radius, len, radius));
+    entity.class = EntityClass::SelectionHighlight as u32;
+    scene.entities.push(entity);
+}
+
 fn update_highlight(
     state: &mut State,
     scene: &mut Scene,
@@ -907,20 +1011,19 @@ fn update_highlight(
             if !mol.common().visible() {
                 continue;
             }
+
             for &i in &selected.atoms {
                 let Some(point) = mol.common().atom_posits.get(i) else {
                     continue;
                 };
-                let mut entity = Entity::new(
+
+                highlight_atom(
+                    scene,
                     MESH_BALL_STICK_SPHERE,
                     (*point).into(),
-                    Quaternion::new_identity(),
                     0.35,
                     COLOR_SELECTED,
-                    ATOM_SHININESS,
                 );
-                entity.class = EntityClass::SelectionHighlight as u32;
-                scene.entities.push(entity);
             }
         }
     }
@@ -931,42 +1034,40 @@ fn update_highlight(
                 continue;
             };
 
-            let mut entity = Entity::new(
+            highlight_atom(
+                scene,
                 MESH_BALL_STICK_SPHERE,
                 point.into(),
-                Quaternion::new_identity(),
                 0.35,
                 COLOR_MEASURE_PICK,
-                ATOM_SHININESS,
             );
-            entity.class = EntityClass::SelectionHighlight as u32;
-            scene.entities.push(entity);
         }
 
         for [a, b] in &state.ui.inspection.pending_bonds {
             let (Some(p0), Some(p1)) = (a.position(state), b.position(state)) else {
                 continue;
             };
-            let (p0, p1): (Vec3, Vec3) = (p0.into(), p1.into());
-            let diff = p1 - p0;
-            let len = diff.magnitude();
-            if len < 1e-6 {
-                continue;
+
+            highlight_bond(scene, [p0.into(), p1.into()], COLOR_MEASURE_PICK);
+        }
+
+        if let Some(preview) = &state.volatile.representations.move_preview {
+            let start = scene.entities.len();
+            for &(position, radius) in &preview.atoms {
+                highlight_atom(scene, preview.mesh, position, radius, COLOR_MOVE_TARGET);
             }
 
-            // The cylinder mesh has unit length, and the base bond radius.
-            let radius = MEASURE_PICK_BOND_RADIUS / BOND_RADIUS_BASE;
-            let mut entity = Entity::new(
-                MESH_BOND,
-                (p0 + p1) / 2.,
-                Quaternion::from_unit_vecs(UP_VEC, diff / len),
-                1.,
-                COLOR_MEASURE_PICK,
-                ATOM_SHININESS,
-            );
-            entity.scale_partial = Some(Vec3::new(radius, len, radius));
-            entity.class = EntityClass::SelectionHighlight as u32;
-            scene.entities.push(entity);
+            for &bond in &preview.bonds {
+                highlight_bond(scene, bond, COLOR_MOVE_TARGET);
+            }
+
+            // Keep the silhouette visible through the surrounding protein.
+            for entity in &mut scene.entities[start..] {
+                entity.outline = Some(Outline {
+                    color: COLOR_MOVE_TARGET,
+                    thickness: 2.,
+                });
+            }
         }
     }
 

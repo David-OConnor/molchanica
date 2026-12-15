@@ -185,7 +185,7 @@ pub(super) fn window(
         });
     });
     if qc.pocket.visible {
-        pocket::show(state, scene, updates, ui);
+        pocket::show(state, scene, updates, redraw, ui);
         return;
     }
 

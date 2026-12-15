@@ -1872,8 +1872,7 @@ fn atom_mask(ranges: &str, count: usize) -> Vec<bool> {
     mask
 }
 
-/// Names the picks still wholly in the region, then counts its other atoms. E.g.
-/// "2CHT: 20 active site residues, Chorismic acid, and 12 other atoms".
+/// Name selections still wholly in the region and count its other atoms.
 fn origin_label(value: &str, origins: &[(String, String)], count: usize) -> Option<String> {
     let all = atom_mask(value, count);
     let mut rest = all.clone();

@@ -54,7 +54,7 @@ pub(in crate::ui) fn res_chain_id<'a>(mol: &'a MoleculePeptide, res: &Residue) -
 }
 
 /// Each whitespace-separated term must match the name, serial number, or chain ID. "chain" limits
-/// the next term to the chain ID. "arg90", "arg 90" or "r90" match that residue exactly. `query`
+/// the next term to the chain ID. "ser42", "ser 42" or "s42" match that residue exactly. `query`
 /// must be lowercase.
 fn res_matches_search(query: &str, res: &Residue, chain: &str) -> bool {
     let name = res.res_type.to_string().to_lowercase();
@@ -63,7 +63,7 @@ fn res_matches_search(query: &str, res: &Residue, chain: &str) -> bool {
 
     let mut terms = query.split_whitespace().peekable();
     while let Some(term) = terms.next() {
-        // "arg 90" spans two terms.
+        // "ser 42" spans two terms.
         let aa_res = parse_aa_res(term).or_else(|| {
             let pair = parse_aa_res(&format!("{term} {}", terms.peek()?))?;
             terms.next();
@@ -203,6 +203,38 @@ pub(super) fn chain_buttons<'a>(
     clicked
 }
 
+pub(super) fn apply_chain_visibility(
+    state: &mut State,
+    peptide_i: usize,
+    action: ChainAction,
+    mut indices: impl Iterator<Item = usize>,
+    redraw: &mut RedrawFlags,
+) {
+    let chains = &mut state.peptides[peptide_i].chains;
+    match action {
+        ChainAction::Toggle(button) => {
+            let Some(i) = indices.nth(button) else {
+                return;
+            };
+
+            chains[i].visible = !chains[i].visible;
+        }
+        ChainAction::SetAll(visible) => {
+            for i in indices {
+                chains[i].visible = visible;
+            }
+        }
+    }
+
+    if state.ui.mol_view_peptide == MoleculeView::Ribbon {
+        state.volatile.flags.update_ss_mesh = true;
+    } else {
+        state.volatile.flags.ss_mesh_dirty = true;
+    }
+
+    redraw.peptide = true;
+}
+
 pub(super) fn select_peptide_residue(state: &mut State, peptide_i: usize, res_i: usize) {
     if state.volatile.active_peptide != Some(peptide_i) {
         state.volatile.active_peptide = Some(peptide_i);
@@ -270,7 +302,7 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
         )
         .on_hover_text(
             "Space-separated terms; each must match the residue's name, number, or chain. \
-            \"chain B\" matches chain B only. \"Arg90\", \"Arg 90\" or \"R90\" match that residue.",
+            \"chain B\" matches chain B only. \"Ser42\", \"Ser 42\" or \"S42\" match that residue.",
         );
 
         ui.add_space(COL_SPACING / 2.);
@@ -502,24 +534,7 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
     }
 
     if let Some(action) = chain_vis_action {
-        let chains = &mut state.peptides[peptide_i].chains;
-        match action {
-            ChainAction::Toggle(chain_i) => {
-                chains[chain_i].visible = !chains[chain_i].visible;
-            }
-            ChainAction::SetAll(visible) => {
-                for chain in chains.iter_mut() {
-                    chain.visible = visible;
-                }
-            }
-        }
-
-        if state.ui.mol_view_peptide == MoleculeView::Ribbon {
-            state.volatile.flags.update_ss_mesh = true;
-        } else {
-            state.volatile.flags.ss_mesh_dirty = true;
-        }
-        redraw.peptide = true;
+        apply_chain_visibility(state, peptide_i, action, 0..mol.chains.len(), redraw);
     }
 
     if let Some(res_i) = res_to_select {

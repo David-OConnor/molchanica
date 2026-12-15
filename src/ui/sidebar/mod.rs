@@ -587,12 +587,7 @@ pub(in crate::ui) fn sidebar(
 
                     ui.separator();
 
-                    if ui.button("Open project").clicked() {
-                        state.volatile.dialogs.project_load.pick_file();
-                        ui.close();
-                    }
-
-                    if ui.button("Save project").clicked() {
+                    if ui.button("Save project as").clicked() {
                         state.volatile.dialogs.project_save.save_file();
                         ui.close();
                     }

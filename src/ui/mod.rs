@@ -90,6 +90,11 @@ fn use_compact_style(ctx: &egui::Context) {
     ctx.all_styles_mut(|style| {
         style.spacing.button_padding = egui::vec2(4., 1.);
         style.spacing.interact_size.y = 18.;
+        style.spacing.scroll = egui::style::ScrollStyle {
+            bar_width: 8.,
+            foreground_color: true,
+            ..egui::style::ScrollStyle::solid()
+        };
 
         let widgets = &mut style.visuals.widgets;
 
@@ -435,7 +440,7 @@ fn search_in_mol(state: &mut State, scene: &mut Scene, redraw: &mut RedrawFlags,
     let help_txt = "Search in the active molecule or sequence by position or residue letter; \
     for molecules, search by atom serial number, residue serial number, \
     amino acid identifier, hetero residue name, etc. In Atom/Bond mode, an atom serial number \
-    selects that atom. \"Arg90\", \"Arg 90\" or \"R90\" selects that residue in either mode. \
+    selects that atom. \"Ser42\", \"Ser 42\" or \"S42\" selects that residue in either mode. \
     Matching residues in all visible chains are selected together. Enter leaves the field.";
 
     let text_color = state.ui.atom_res_search_miss.then_some(COLOR_OUT_ERROR);
@@ -1255,7 +1260,8 @@ pub fn ui_handler(state: &mut State, ui: &mut Ui, scene: &mut Scene) -> EngineUp
     if scene_restored && state.volatile.md_local.draw_md_mols {
         crate::md::viewer::draw_mols(state, scene, &mut updates);
     }
-    crate::drawing::representations::update(state, scene, &mut updates);
+    let preview = popup::move_to::preview(state);
+    crate::drawing::representations::update(state, scene, &mut updates, preview);
     crate::drawing::floor::update(state, scene, &mut updates);
     crate::volume::sync_scene(state, scene, &mut updates, ui.ctx());
     crate::reflection::sync_scene(state, scene, &mut updates);
