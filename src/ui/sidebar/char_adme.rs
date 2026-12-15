@@ -17,11 +17,8 @@ use crate::{
 fn char_basics(
     char: &MolCharacterization,
     ui: &mut Ui,
-    run_logp_sim: &mut bool,
-    run_crystal_sim: &mut bool,
-    run_water_sol_sim: &mut bool,
-    run_water_sol_sim_layers: &mut bool,
-    run_shrinking_box: &mut bool,
+    log_p_running: bool,
+    calculate_log_p: &mut bool,
     new_crystal_mol: &mut Option<MoleculeSmall>,
 ) {
     // Basics
@@ -148,91 +145,25 @@ fn char_basics(
     // Computed properties
     ui.add_space(ROW_SPACING);
 
-    // let log_p = match char.log_p_pubchem {
-    //     Some(v) => v,
-    //     None => char.log_p,
-    // };
-    let log_p = char.log_p;
+    let qchem = char
+        .log_p_qchem
+        .map_or_else(|| "—".to_owned(), |v| format!("{v:.2}"));
+    let log_p_help = "Neutral singlet with explicit hydrogens. Optimize a copy in vacuum with \
+                      GFN2-xTB, then compare ALPB water and water-saturated 1-octanol at 298.15 K.";
+    char_item(
+        ui,
+        &[
+            ("LogP (Q chem)", &qchem, log_p_help),
+            ("Mol Refrac", &format!("{:.2}", char.molar_refractivity), ""),
+        ],
+    );
 
-    ui.horizontal(|ui| {
-        char_item(
-            ui,
-            &[
-                (
-                    "LogP",
-                    &format!("{:.2}", log_p),
-                    "Partition coefficient; a proxy for lipophilicity. The higher the value, the more lipophilic, generally.",
-                ),
-            ],
-        );
-
-        char_item(
-            ui,
-            &[
-                ("Mol Refrac", &format!("{:.2}", char.molar_refractivity), ""),
-            ],
-        );
-
-        ui.add_space(COL_SPACING / 2.);
-    });
-
-    // todo: This is temp in its form for solubility etc sims
     ui.horizontal_wrapped(|ui| {
-        if button!(
-            ui,
-            "LogP sim",
-            COLOR_ACTION,
-            "Estimate LogP by performing a simulation of the molecule \
-                        in water and "
-        )
-        .clicked()
-        {
-            *run_logp_sim = true;
-        }
-
-        if button!(
-            ui,
-            "Crystal sim",
-            COLOR_ACTION,
-            "Estimate solubility by performing a simulation of the molecule \
-                        as a crystal of itself, with no solvent. Display the results. "
-        )
-        .clicked()
-        {
-            *run_crystal_sim = true;
-        }
-
-        if button!(
-            ui,
-            "Water sol sim",
-            COLOR_ACTION,
-            "Estimate solubility in water. "
-        )
-        .clicked()
-        {
-            *run_water_sol_sim = true;
-        }
-
-        if button!(
-            ui,
-            "Layer sim",
-            COLOR_ACTION,
-            "Run a boundary-layer solute/water simulation. "
-        )
-        .clicked()
-        {
-            *run_water_sol_sim_layers = true;
-        }
-
-        if button!(
-            ui,
-            "Shrinking box sim",
-            COLOR_ACTION,
-            "Run a gradually compressed water/solute simulation. "
-        )
-        .clicked()
-        {
-            *run_shrinking_box = true;
+        if log_p_running {
+            ui.spinner();
+            ui.weak("Calculating LogP…");
+        } else if button!(ui, "Calc LogP (Q chem)", COLOR_ACTION, log_p_help).clicked() {
+            *calculate_log_p = true;
         }
 
         let dim = Vec3::new(6., 6., 6.);
@@ -292,7 +223,6 @@ fn char_basics(
             });
         }
     });
-    // todo end temp sol sim etc btns
 
     char_item(
         ui,
@@ -488,13 +418,9 @@ fn char_item(ui: &mut Ui, items: &[(&str, &str, &str)]) {
 pub(in crate::ui) fn mol_char_disp(
     mol: &MoleculeSmall,
     ui: &mut Ui,
-    run_logp_sim: &mut bool,
-    run_crystal_sim: &mut bool,
-    run_water_sol_sim: &mut bool,
-    run_water_sol_sim_layers: &mut bool,
-    run_shrinking_box: &mut bool,
+    log_p_running: bool,
+    calculate_log_p: &mut bool,
     new_crystal_mol: &mut Option<MoleculeSmall>,
-    // run_water_sol_sim_layers_middle: &mut bool,
 ) {
     let Some(char) = &mol.characterization else {
         return;
@@ -507,16 +433,7 @@ pub(in crate::ui) fn mol_char_disp(
             ui.separator();
             ui.add_space(ROW_SPACING);
 
-            char_basics(
-                char,
-                ui,
-                run_logp_sim,
-                run_crystal_sim,
-                run_water_sol_sim,
-                run_water_sol_sim_layers,
-                run_shrinking_box,
-                new_crystal_mol,
-            );
+            char_basics(char, ui, log_p_running, calculate_log_p, new_crystal_mol);
 
             ui.separator();
             ui.add_space(ROW_SPACING);

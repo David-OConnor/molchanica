@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use bio_apis::pubchem;
 use bio_files::md_params::ForceFieldParams;
-use dynamics::{FfMolType, merge_params};
+use dynamics::merge_params;
 use egui::{CollapsingHeader, Color32, Label, RichText, TextEdit, Ui};
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
@@ -18,16 +18,15 @@ use crate::{
     label,
     md::{
         trajectory::{
-            MAX_FRAMES_TO_ATTEMPT_LOADING, Trajectory, TrajectorySource, close_traj, format_bytes,
-            set_viewed, unload_traj, view_traj,
+            MAX_FRAMES_TO_ATTEMPT_LOADING, TrajectorySource, close_traj, format_bytes, set_viewed,
+            unload_traj, view_traj,
         },
         viewer,
-        viewer::ViewerMolSet,
     },
     mol_editor,
     mol_manip::{self, ManipMode, ManipTarget, active_target, set_manip},
     pocket_render::PocketRender,
-    properties::{crystal, logp, sol_shrinking_box, water_sol, water_sol_mix},
+    properties::logp::LogPJob,
     state::{MetadataTarget, OperatingMode, State},
     threads::start_safety_data_lookup,
     ui::{
@@ -756,25 +755,29 @@ pub(in crate::ui) fn sidebar(
                     ui.ctx().request_repaint();
                 }
 
-                // These vars are all to avoid a double borrow.
-                let mut run_logp_sim = false;
-                let mut run_crystal_sim = false;
-                let mut run_water_sol_sim_mix = false;
-                let mut run_water_sol_sim_layers = false;
-                let mut run_shrinking_box = false;
                 let mut new_crystal_mol = None;
-
-                if let Some(MolGenericRef::Small(mol)) = state.active_mol() {
+                if let Some((MolType::Ligand, i)) = state.volatile.active_mol
+                    && let Some(mol) = state.ligands.get(i)
+                {
+                    let jobs = &mut state.volatile.thread_receivers.log_p_jobs;
+                    let running = jobs.iter().any(|job| job.matches(mol));
+                    let mut calculate_log_p = false;
                     char_adme::mol_char_disp(
                         mol,
                         ui,
-                        &mut run_logp_sim,
-                        &mut run_crystal_sim,
-                        &mut run_water_sol_sim_mix,
-                        &mut run_water_sol_sim_layers,
-                        &mut run_shrinking_box,
+                        running,
+                        &mut calculate_log_p,
                         &mut new_crystal_mol,
                     );
+
+                    if calculate_log_p {
+                        match LogPJob::start(i, mol) {
+                            Ok(job) => jobs.push(job),
+                            Err(e) => handle_err(&mut state.ui, e.to_string()),
+                        }
+
+                        ui.ctx().request_repaint();
+                    }
                 }
 
                 if let Some(mol) = new_crystal_mol {
@@ -785,23 +788,6 @@ pub(in crate::ui) fn sidebar(
                     state.volatile.orbit_center = Some((MolType::Ligand, new_i));
                     redraw.ligand = true;
                 }
-
-                // Run triggers for experimental MD-based algorithms. Most of these will be changed
-                // or removed.
-                // ------
-                // todo: RM A/RE
-                md_property_runners(
-                    state,
-                    scene,
-                    updates,
-                    redraw,
-                    run_logp_sim,
-                    run_crystal_sim,
-                    run_water_sol_sim_mix,
-                    run_water_sol_sim_layers,
-                    run_shrinking_box,
-                    // run_water_sol_sim_layers_middle,
-                );
             }
 
             if show_reactions {
@@ -1186,297 +1172,5 @@ fn traj_items(
 
     if create_set {
         md_viewer::create_set_from_active_mol(state, scene, updates, redraw);
-    }
-}
-
-/// todo: These are WIP; most or all will change or be removed.
-fn md_property_runners(
-    state: &mut State,
-    scene: &mut Scene,
-    updates: &mut EngineUpdates,
-    redraw: &mut RedrawFlags,
-    run_logp_sim: bool,
-    run_crystal_sim: bool,
-    run_water_sol_sim_mix: bool,
-    run_water_sol_sim_layers: bool,
-    run_shrinking_box: bool,
-    // run_water_sol_sim_layers_middle: bool,
-) {
-    let Some(active_mol) = state.volatile.active_mol.as_ref() else {
-        return;
-    };
-    let Some(mut mol) = state.get_small(active_mol.1).cloned() else {
-        return;
-    };
-    mol.common = state.force_fields.amber_copy(&mol.common);
-
-    if run_logp_sim {
-        match logp::run(&mol, state, scene, updates) {
-            Ok(v) => println!("LogP: sim result: {v}"),
-            Err(e) => handle_err(
-                &mut state.ui,
-                format!("Error running the LogP simulation: {e:?}"),
-            ),
-        }
-    }
-
-    if run_crystal_sim {
-        // todo: for testing, let the UI control this.
-        match crystal::run_crystal_sim(
-            &mol,
-            state.to_save.md.backend,
-            &state.computation_device(),
-            &state.ff_param_set,
-        ) {
-            Ok((data, snaps)) => {
-                let snaps: Vec<_> = snaps.into_iter().map(std::sync::Arc::new).collect();
-                set_viewed(&mut state.trajectories, None);
-                state.trajectories.push(Trajectory::new_in_memory(
-                    snaps,
-                    "Crystal sim".to_string(),
-                    0.002, // todo?
-                ));
-
-                let mol_set = ViewerMolSet::from_mols(
-                    "Crystal sim".to_string(),
-                    &vec![(
-                        MolType::Ligand,
-                        mol.common.clone(),
-                        data.md_properties.as_ref().unwrap().copy_count,
-                    )],
-                );
-                state.volatile.md_local.viewer.mol_sets.push(mol_set);
-                state.volatile.md_local.viewer.mol_set_active =
-                    Some(state.volatile.md_local.viewer.mol_sets.len() - 1);
-
-                println!("Crystal sim result: {data:?}");
-            }
-            Err(e) => handle_err(
-                &mut state.ui,
-                format!("Error running the crystal simulation: {e:?}"),
-            ),
-        }
-    }
-
-    if run_water_sol_sim_mix {
-        match water_sol::run_sol_sim(
-            &mol,
-            state.to_save.md.backend, // todo: for testing, let the UI control this.
-            &state.computation_device(),
-            &state.ff_param_set,
-        ) {
-            Ok((data, snaps)) => {
-                let water_count = if data.water_molecule_count > 0 {
-                    data.water_molecule_count
-                } else {
-                    snaps
-                        .last()
-                        .map(|snap| snap.water_o_posits.len())
-                        .unwrap_or_default()
-                };
-
-                let snaps: Vec<_> = snaps.into_iter().map(std::sync::Arc::new).collect();
-                set_viewed(&mut state.trajectories, None);
-                state.trajectories.push(Trajectory::new_in_memory(
-                    snaps.clone(),
-                    "Water sol sim".to_string(),
-                    0.002, // todo?
-                ));
-
-                let viewer_mols = vec![(FfMolType::SmallOrganic, &mol.common, 1)];
-                state
-                    .volatile
-                    .md_local
-                    .viewer
-                    .add_mol_set(&viewer_mols, water_count);
-
-                let set_i = state
-                    .volatile
-                    .md_local
-                    .viewer
-                    .mol_sets
-                    .len()
-                    .saturating_sub(1);
-                if let Some(set) = state.volatile.md_local.viewer.mol_sets.get_mut(set_i) {
-                    set.name = "Water sol sim".to_string();
-                }
-                state.volatile.md_local.viewer.mol_set_active = Some(set_i);
-                state.volatile.md_local.replace_snaps(snaps);
-                state.trajectories.last_mut().unwrap().ui_active = true;
-                viewer::draw_mols(state, scene, updates);
-                redraw.set_all();
-
-                let hydration_text = format!("{:.3} kcal/mol", data.hyd_free_energy);
-
-                handle_success(
-                    &mut state.ui,
-                    format!(
-                        "Water solvation complete. Hydration dG: {hydration_text}; affinity score: {:.3}",
-                        data.md_water_affinity_score
-                    ),
-                );
-
-                println!("\n\nWater sol sim result: {data:?}\n---\n");
-                println!(
-                    "Free en: alch en: {:?}, al sem: {:?}, hyd free en: {:?}, hyd sem: {:?}",
-                    data.alch_decoupling_free_energy,
-                    data.alch_decoupling_free_energy_sem,
-                    data.hyd_free_energy,
-                    data.hyd_free_energy_sem
-                );
-            }
-            Err(e) => handle_err(
-                &mut state.ui,
-                format!("Error running the water solubility simulation: {e:?}"),
-            ),
-        }
-    }
-
-    if run_water_sol_sim_layers {
-        match water_sol_mix::run_boundary_layer_sol_sim(
-            &mol,
-            state.to_save.md.backend,
-            &state.computation_device(),
-            &state.ff_param_set,
-        ) {
-            Ok((data, snaps)) => {
-                let water_count = snaps
-                    .last()
-                    .map(|snap| snap.water_o_posits.len())
-                    .unwrap_or_default();
-
-                let snaps: Vec<_> = snaps.into_iter().map(std::sync::Arc::new).collect();
-                set_viewed(&mut state.trajectories, None);
-                state.trajectories.push(Trajectory::new_in_memory(
-                    snaps.clone(),
-                    "Water/solute layer sim".to_string(),
-                    0.002,
-                ));
-
-                let viewer_mols =
-                    vec![(FfMolType::SmallOrganic, &mol.common, data.solute_copy_count)];
-                state
-                    .volatile
-                    .md_local
-                    .viewer
-                    .add_mol_set(&viewer_mols, water_count);
-
-                let set_i = state
-                    .volatile
-                    .md_local
-                    .viewer
-                    .mol_sets
-                    .len()
-                    .saturating_sub(1);
-                if let Some(set) = state.volatile.md_local.viewer.mol_sets.get_mut(set_i) {
-                    set.name = "Water/solute layer sim".to_string();
-                }
-                state.volatile.md_local.viewer.mol_set_active = Some(set_i);
-                state.volatile.md_local.replace_snaps(snaps);
-                state.trajectories.last_mut().unwrap().ui_active = true;
-                viewer::draw_mols(state, scene, updates);
-                redraw.set_all();
-
-                handle_success(
-                    &mut state.ui,
-                    format!(
-                        "Boundary-layer simulation complete. {} solute copies, {} waters loaded, box {:.1} x {:.1} x {:.1} A, slabs {:.1}/{:.1} A over {:.0} A2.",
-                        data.solute_copy_count,
-                        water_count,
-                        data.box_extent_a.x,
-                        data.box_extent_a.y,
-                        data.box_extent_a.z,
-                        data.solute_layer_depth_a,
-                        data.water_layer_depth_a,
-                        data.interface_area_a2,
-                    ),
-                );
-
-                println!("\n\nWater/solute layer sim result: {data:?}\n---\n");
-            }
-            Err(e) => handle_err(
-                &mut state.ui,
-                format!("Error running the water/solute layer simulation: {e:?}"),
-            ),
-        }
-    }
-
-    if run_shrinking_box {
-        // sol_shrinking_box::runner::run_on_select_mols(&state.computation_device(), &state.ff_param_set);
-
-        match sol_shrinking_box::run_shrinking_box_sim(
-            &mol,
-            // sol_shrinking_box::ShrinkingBoxMode::HomogeneousMix,
-            sol_shrinking_box::ShrinkingBoxMode::WaterSoluteLayers,
-            state.to_save.md.backend,
-            &state.computation_device(),
-            &state.ff_param_set,
-        ) {
-            Ok((data, snaps, playback_mols)) => {
-                let water_count = snaps
-                    .last()
-                    .map(|snap| snap.water_o_posits.len())
-                    .unwrap_or(data.water_molecule_count);
-
-                let snaps: Vec<_> = snaps.into_iter().map(std::sync::Arc::new).collect();
-                set_viewed(&mut state.trajectories, None);
-                state.trajectories.push(Trajectory::new_in_memory(
-                    snaps.clone(),
-                    "Shrinking box sim".to_string(),
-                    0.002,
-                ));
-
-                let viewer_mols = playback_mols
-                    .iter()
-                    .map(|mol| (mol.mol_type, &mol.mol, mol.count))
-                    .collect::<Vec<_>>();
-
-                state
-                    .volatile
-                    .md_local
-                    .viewer
-                    .add_mol_set(&viewer_mols, water_count);
-
-                let set_i = state
-                    .volatile
-                    .md_local
-                    .viewer
-                    .mol_sets
-                    .len()
-                    .saturating_sub(1);
-
-                if let Some(set) = state.volatile.md_local.viewer.mol_sets.get_mut(set_i) {
-                    set.name = "Shrinking box sim".to_string();
-                }
-
-                state.volatile.md_local.viewer.mol_set_active = Some(set_i);
-                state.volatile.md_local.replace_snaps(snaps);
-                state.trajectories.last_mut().unwrap().ui_active = true;
-
-                viewer::draw_mols(state, scene, updates);
-                redraw.set_all();
-
-                handle_success(
-                    &mut state.ui,
-                    format!(
-                        "Shrinking-box simulation complete. | Sol est: {:.4} BH: {:.4} |, {} solute copies, {} waters, density {:.3} g/cm3, solubility {:.3}, box {:.1} -> {:.1} A.",
-                        data.solubility_estimate,
-                        data.solubility_estimate_barnes_hut,
-                        data.solute_copy_count,
-                        water_count,
-                        data.density_g_cm3,
-                        data.solubility_estimate,
-                        data.initial_box_extent_a.x,
-                        data.final_box_extent_a.x,
-                    ),
-                );
-
-                println!("\n\nShrinking box sim result: {data:?}\n---\n");
-            }
-            Err(e) => handle_err(
-                &mut state.ui,
-                format!("Error running the shrinking-box simulation: {e:?}"),
-            ),
-        }
     }
 }

@@ -31,6 +31,7 @@ use crate::{
     mol_db::{ParquetMolDb, download::MolDbDownload, load_chebi_mol_db, load_hmdb_mol_db},
     mol_editor,
     prefs::OpenType,
+    properties::logp::LogPJob,
     render::MESH_PEP_SOLVENT_SURFACE,
     sfc_mesh::apply_mesh_colors,
     split_join::{StructureLookup, on_structure_lookup},
@@ -70,6 +71,7 @@ pub struct ThreadReceivers {
     pub all_idents_avail: Option<(usize, String, Receiver<IdentLookupOutcome>)>,
     /// Safety lookups retain molecule identity and connectivity across selection changes.
     pub safety_data_avail: Vec<SafetyLookup>,
+    pub log_p_jobs: Vec<LogPJob>,
     /// PubChem lookups naming molecules produced by a split or join; one per molecule.
     pub structure_lookups: Vec<StructureLookup>,
     /// The molecule editor's "Check DBs" PubChem lookup. Carries the SMILES looked up, so a
@@ -111,6 +113,7 @@ impl ThreadReceivers {
             || self.pubchem_properties_avail.is_some()
             || self.all_idents_avail.is_some()
             || !self.safety_data_avail.is_empty()
+            || !self.log_p_jobs.is_empty()
             || !self.structure_lookups.is_empty()
             || self.editor_db_check.is_some()
             || self.therapeutic_properties_avail.is_some()
@@ -793,6 +796,23 @@ pub fn handle_thread_rx(
     updates: &mut EngineUpdates,
 ) {
     poll_safety_data(state);
+
+    state.volatile.thread_receivers.log_p_jobs.retain(|job| {
+        match job.poll(&mut state.ligands) {
+            None => return true,
+            Some(Ok(value)) => handle_success(
+                &mut state.ui,
+                format!("GFN2-xTB LogP for {} is {value:.2}", job.ident),
+            ),
+            Some(Err(e)) => handle_err(
+                &mut state.ui,
+                format!("Could not calculate LogP for {}. {e}", job.ident),
+            ),
+        }
+
+        false
+    });
+
     let query_result = state
         .volatile
         .thread_receivers

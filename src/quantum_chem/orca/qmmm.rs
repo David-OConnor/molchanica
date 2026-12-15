@@ -18,6 +18,24 @@ use crate::{
     state::State,
 };
 
+pub(crate) fn ranges(ids: impl IntoIterator<Item = usize>) -> String {
+    let mut words = Vec::new();
+    let mut it = ids.into_iter().peekable();
+    while let Some(start) = it.next() {
+        let mut last = start;
+        while it.peek() == Some(&(last + 1)) {
+            last = it.next().unwrap();
+        }
+        words.push(if last == start {
+            start.to_string()
+        } else {
+            format!("{start}:{last}")
+        });
+    }
+
+    words.join(" ")
+}
+
 pub(crate) enum Templates {
     Saved(usize),
     Open,
@@ -176,6 +194,16 @@ pub(crate) fn load(
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("Missing run folder"))?;
+
+    load_from(state, path, dir, templates)
+}
+
+pub(crate) fn load_from(
+    state: &State,
+    path: &Path,
+    dir: &Path,
+    templates: Templates,
+) -> io::Result<Vec<qc::Source>> {
     let name = match fs::read_to_string(dir.join("input.inp"))
         .ok()
         .and_then(|text| input_geometry::orca(&text).ok())

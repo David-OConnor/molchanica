@@ -974,37 +974,6 @@ fn build_dynamics_with_residues(
     Ok(res)
 }
 
-/// Run the dynamics in one go. Blocking.
-pub fn run_dynamics_blocking(
-    md_state: &mut MdState,
-    dev: &ComputationDevice,
-    dt: f32,
-    n_steps: usize,
-) {
-    if n_steps == 0 {
-        return;
-    }
-
-    let start = Instant::now();
-
-    let i_20_pc = n_steps / 5;
-    let mut disp_count = 0;
-    for i in 0..n_steps {
-        if i.is_multiple_of(i_20_pc) {
-            println!("{}% Complete", disp_count * 20);
-            disp_count += 1;
-        }
-
-        md_state.step(dev, dt, None);
-        if let Err(error) = md_state.check_force_error() {
-            eprintln!("MD stopped: {error}");
-            break;
-        }
-    }
-
-    println!("MD complete in {}", format_elapsed(start.elapsed()));
-}
-
 impl State {
     pub fn clear_md_frames(
         &mut self,
@@ -1434,24 +1403,6 @@ pub(crate) fn peptide_residue_map(state: &State) -> HashMap<String, PeptideMdRes
         .iter()
         .map(|p| (p.common.ident.clone(), PeptideMdResidues::new(p)))
         .collect()
-}
-
-pub(crate) fn setup_mols_dyn(
-    mols: &[(FfMolType, &MoleculeCommon, usize)],
-    mol_specific_params: &HashMap<String, ForceFieldParams>,
-    static_peptide: bool,
-    near_lig_thresh: Option<f64>,
-    box_dims: Option<(f32, f32, f32)>,
-) -> Result<(Vec<MolDynamics>, HashSet<(usize, usize)>), ParamError> {
-    setup_mols_dyn_with_residues(
-        mols,
-        mol_specific_params,
-        static_peptide,
-        near_lig_thresh,
-        MdPlacement::Pack(box_dims),
-        None,
-        ForceFieldFamily::Amber,
-    )
 }
 
 /// Molecules selected for MD, packed into the box, for an engine outside Dynamics.
