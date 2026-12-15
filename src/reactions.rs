@@ -28,6 +28,23 @@ pub enum Query {
 }
 
 impl Query {
+    pub fn protein(mol: &MoleculePeptide) -> Self {
+        let mut accessions: Vec<_> = mol
+            .sifts_mapping
+            .iter()
+            .flatten()
+            .map(|m| m.accession.clone())
+            .collect();
+        accessions.sort();
+        accessions.dedup();
+
+        if accessions.is_empty() {
+            Self::Pdb(mol.common.ident.clone())
+        } else {
+            Self::UniProt(accessions)
+        }
+    }
+
     pub fn search_links(&self) -> Vec<(String, String)> {
         match self {
             Self::Chebi(id) => vec![
@@ -104,6 +121,7 @@ pub struct Results {
     pub query: Query,
     pub reactions: Vec<Reaction>,
     pub warnings: Vec<String>,
+    pub mappings: Vec<pdbe::SiftsUniprotMapping>,
 }
 
 pub enum Entry {
@@ -296,11 +314,12 @@ impl ReactionsState {
 }
 
 fn load_reactions(query: Query) -> Result<Results, String> {
+    let mut mappings = Vec::new();
     let query = match query {
         Query::Pdb(ref pdb) => {
-            let mappings = pdbe::load_uniprot_mappings(pdb)
+            mappings = pdbe::load_uniprot_mappings(pdb)
                 .map_err(|e| format!("Unable to load UniProt mappings for {pdb}: {e:?}"))?;
-            let mut accessions: Vec<_> = mappings.into_iter().map(|m| m.accession).collect();
+            let mut accessions: Vec<_> = mappings.iter().map(|m| m.accession.clone()).collect();
             accessions.sort();
             accessions.dedup();
             if accessions.is_empty() {
@@ -315,6 +334,7 @@ fn load_reactions(query: Query) -> Result<Results, String> {
         query: query.clone(),
         reactions: Vec::new(),
         warnings: Vec::new(),
+        mappings,
     };
     match query {
         Query::Chebi(id) => {
@@ -416,62 +436,88 @@ fn load_mcsa(query: &Query, xref_ids: &[u32], ecs: &[String]) -> Result<Vec<Mcsa
     Ok(hits)
 }
 
-/// Indices of `mol`'s residues at an M-CSA catalytic residue. With SIFTS loaded, its UniProt
-/// position in each chain mapped to that accession. Otherwise, residues of the same amino acid,
-/// numbered as in UniProt, for the sequence from one of `accessions`.
+#[derive(Default)]
+pub struct McsaMapping {
+    pub matched: Vec<usize>,
+    pub mismatched: Vec<(usize, String)>,
+}
+
+/// Map positions first, then check the amino acid in the loaded structure.
 pub fn mcsa_residue_matches(
     mol: &MoleculePeptide,
     residue: &mcsa::CatalyticResidue,
-    accessions: &[String],
-) -> Vec<usize> {
-    let mut result = Vec::new();
+    results: &Results,
+) -> McsaMapping {
+    let mut result = McsaMapping::default();
+    let Query::UniProt(accessions) = &results.query else {
+        return result;
+    };
 
-    if let Some(sifts) = mol.sifts_mapping.as_ref().filter(|s| !s.is_empty()) {
-        for seq in &residue.residue_sequences {
-            let Some(unp_resid) = seq.resid.and_then(|r| u32::try_from(r).ok()) else {
+    let mappings = mol
+        .sifts_mapping
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&results.mappings);
+
+    for seq in &residue.residue_sequences {
+        let Some(position) = seq
+            .resid
+            .and_then(|r| u32::try_from(r).ok())
+            .filter(|&n| n > 0)
+        else {
+            continue;
+        };
+
+        if !accessions.contains(&seq.uniprot_id) {
+            continue;
+        }
+
+        let aa = seq.code.trim().parse::<AminoAcid>().ok();
+        let mut check = |i: usize, sn| {
+            let Some(res) = mol.residues.get(i).filter(|r| r.serial_number == sn) else {
+                return;
+            };
+
+            if aa.is_some_and(|aa| aa_res_matches(res, aa, sn)) {
+                result.matched.push(i);
+            } else {
+                result.mismatched.push((i, seq.code.clone()));
+            }
+        };
+
+        if mappings.is_empty() {
+            for i in 0..mol.residues.len() {
+                check(i, position);
+            }
+
+            continue;
+        }
+
+        let segments = mappings
+            .iter()
+            .filter(|m| m.accession == seq.uniprot_id)
+            .flat_map(|m| &m.mappings)
+            .filter(|seg| (seg.unp_start..=seg.unp_end).contains(&position));
+
+        for seg in segments {
+            // SIFTS residue numbers use mmCIF label_seq_id.
+            let sn = i64::from(seg.start.residue_number) + i64::from(position - seg.unp_start);
+            let Ok(sn) = u32::try_from(sn) else {
                 continue;
             };
 
-            let segments = sifts
-                .iter()
-                .filter(|m| m.accession == seq.uniprot_id)
-                .flat_map(|m| &m.mappings)
-                .filter(|seg| (seg.unp_start..=seg.unp_end).contains(&unp_resid));
-
-            for seg in segments {
-                // SIFTS' residue number is the mmCIF label_seq_id, as our residue serial numbers are.
-                let sn = seg.start.residue_number as i64 + (unp_resid - seg.unp_start) as i64;
-                let Ok(sn) = u32::try_from(sn) else {
-                    continue;
-                };
-
-                for chain in mol.chains.iter().filter(|c| c.id == seg.struct_asym_id) {
-                    result.extend(
-                        chain.residues.iter().copied().filter(|&i| {
-                            mol.residues.get(i).is_some_and(|r| r.serial_number == sn)
-                        }),
-                    );
+            for chain in mol.chains.iter().filter(|c| c.id == seg.struct_asym_id) {
+                for &i in &chain.residues {
+                    check(i, sn);
                 }
             }
         }
-    } else if let Some(seq) = residue
-        .residue_sequences
-        .iter()
-        .find(|s| accessions.contains(&s.uniprot_id))
-        && let Some(unp_resid) = seq.resid.and_then(|r| u32::try_from(r).ok())
-        && let Ok(aa) = seq.code.parse::<AminoAcid>()
-    {
-        result.extend(
-            mol.residues
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| aa_res_matches(r, aa, unp_resid))
-                .map(|(i, _)| i),
-        );
     }
 
-    result.sort_unstable();
-    result.dedup();
+    result.matched.sort_unstable();
+    result.matched.dedup();
+    result.mismatched.sort_unstable();
+    result.mismatched.dedup();
 
     result
 }
@@ -505,23 +551,7 @@ pub fn open_for_active(state: &mut State) {
                 }),
             ),
         },
-        MolGenericRef::Peptide(mol) => {
-            let mut accessions: Vec<_> = mol
-                .sifts_mapping
-                .as_ref()
-                .into_iter()
-                .flatten()
-                .map(|mapping| mapping.accession.clone())
-                .collect();
-            accessions.sort();
-            accessions.dedup();
-            let query = if accessions.is_empty() {
-                Query::Pdb(mol.common.ident.clone())
-            } else {
-                Query::UniProt(accessions)
-            };
-            (Some(query), None)
-        }
+        MolGenericRef::Peptide(mol) => (Some(Query::protein(mol)), None),
         _ => return,
     };
 

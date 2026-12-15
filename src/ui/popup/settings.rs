@@ -462,8 +462,7 @@ fn label_settings(state: &mut State, ui: &mut Ui, redraw: &mut RedrawFlags) {
         let resp = slider_row(
             ui,
             "Atom number:",
-            "Atom serial numbers, for all molecule types and in the molecule editor. \
-            Also pharmacophore feature numbers.",
+            "Atom serial numbers, full residue labels (Res), and pharmacophore feature numbers.",
             size_slider(&mut sizes.atom_sn),
         );
         redraw_small |= resp.changed();

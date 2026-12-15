@@ -8,7 +8,7 @@ use std::{
 
 use egui::{Color32, ComboBox, DragValue, TextEdit, Ui};
 use graphics::{EngineUpdates, Scene};
-use mol_defs::molecules::MolType;
+use mol_defs::molecules::{MolGenericRef, MolType};
 
 use super::{
     flex_lists::PageLists,
@@ -80,6 +80,45 @@ pub fn poll(state: &mut State, ui: &Ui) {
             }
         }
     }
+}
+
+pub(super) fn open_for_complex(
+    state: &mut State,
+    protein: usize,
+    ligand: usize,
+) -> Result<(), String> {
+    let p = state.peptides.get(protein).ok_or("Choose a protein.")?;
+    let l = state.ligands.get(ligand).ok_or("Choose a ligand.")?;
+    let chains = superposition::protein::chains(p);
+    let visible = |i: Option<usize>| i.is_none_or(|i| p.chains.get(i).is_some_and(|c| c.visible));
+    let protein_key = expression::object_key(&MolGenericRef::Peptide(p));
+    let ligand_key = expression::object_key(&MolGenericRef::Small(l));
+    let editor = &mut state.ui.binding;
+    if !editor.runner.busy() {
+        let chain = chains
+            .iter()
+            .filter(|(i, _)| visible(*i))
+            .min_by_key(|(i, _)| editor.protein != protein_key || *i != editor.chain)
+            .ok_or("Show a protein chain with Cα atoms before opening Binding.")?
+            .0;
+
+        if editor.protein != protein_key || editor.ligand != ligand_key || editor.chain != chain {
+            editor.pocket.clear();
+            editor.pocket_source = None;
+        }
+        if editor.ligand != ligand_key {
+            editor.smiles = l.get_smiles().unwrap_or("").into();
+        }
+
+        editor.protein = protein_key;
+        editor.ligand = ligand_key;
+        editor.chain = chain;
+    }
+
+    state.ui.popup.protein_tools_tab = super::ProteinToolsTab::Binding;
+    state.ui.popup.protein_tools = true;
+
+    Ok(())
 }
 
 fn object_picker(state: &State, key: &mut String, protein: bool, ui: &mut Ui) -> Option<usize> {

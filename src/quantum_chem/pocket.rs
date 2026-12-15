@@ -4,7 +4,6 @@ mod analysis;
 mod model;
 
 use std::{
-    collections::BTreeSet,
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     io,
@@ -17,24 +16,17 @@ use lin_alg::f64::Vec3;
 use na_seq::Element;
 use serde::{Deserialize, Serialize};
 
-use super::orca::qmmm::ranges;
 use super::{
     KCAL_PER_HARTREE,
-    orca::{self, OrcaJob, OrcaParams, OrcaTask, ScanCoord, Solvation},
+    orca::{self, OrcaJob, OrcaParams, OrcaTask, ScanCoord, Solvation, qmmm::ranges},
 };
 use crate::{external_tools::RunControl, project::qc};
-pub(crate) use model::{Change, Model, Settings, Shell, Signature, Site, residues};
+pub(crate) use model::{Change, Model, Residue, Settings, Shell, Signature, Site, residues};
 
 type Atoms = Vec<(Element, Vec3)>;
 const FF: &str = "system.ORCAFF.prms";
 const MANIFEST: &str = "pocket.json";
-const ARCHIVE: [&str; 5] = [
-    "part1_opt_in_pocket",
-    "part2_forced_rxn_scan",
-    "part3_ts_opt",
-    "part4_reactant_connectivity_val",
-    "part4_prod_connectivity_val",
-];
+
 pub(crate) const STAGES: [&str; 5] = [
     "Relax",
     "Scan",
@@ -49,20 +41,6 @@ fn validate(valid: bool, reason: &str) -> io::Result<()> {
     }
 
     Ok(())
-}
-
-pub(crate) fn chorismate() -> Settings {
-    Settings {
-        changes: vec![Change::new(false, 1, 7), Change::new(true, 11, 16)],
-        shell: Shell::Manual,
-        include: ["A:63", "A:75", "B:7", "B:78", "B:90", "B:108", "B:116"]
-            .map(str::to_owned)
-            .into(),
-        quantum: BTreeSet::from(["B:90".into()]),
-        charge: -1,
-        ligand_charge: -2,
-        ..Settings::default()
-    }
 }
 
 pub(crate) struct Prepared {
@@ -132,11 +110,9 @@ pub(crate) struct Report {
     pub name: String,
     pub settings: Settings,
     pub signature: Signature,
-    pub archived: bool,
     pub seeded: bool,
     pub mm_charge: Option<f64>,
     pub scan_dir: Option<PathBuf>,
-    pub corrected: usize,
     pub points: [Option<Point>; 5],
     pub energies: Vec<f64>,
     pub frame: Option<usize>,
@@ -221,14 +197,6 @@ impl Report {
 
         Ok(current - other)
     }
-
-    pub fn source_dir(&self) -> PathBuf {
-        if self.archived {
-            self.root.join(ARCHIVE[0])
-        } else {
-            self.root.clone()
-        }
-    }
 }
 
 fn fingerprint(root: &Path, manifest: &Manifest) -> io::Result<u64> {
@@ -311,28 +279,20 @@ fn create(prepared: Prepared) -> io::Result<(PathBuf, Manifest)> {
     Ok((root, manifest))
 }
 
-fn open(root: &Path) -> io::Result<(Manifest, bool)> {
-    if !root.join(MANIFEST).exists() && root.join(ARCHIVE[0]).is_dir() {
-        return Ok((
-            Manifest {
-                version: 1,
-                name: "2CHT · Chorismate (archived)".into(),
-                settings: chorismate(),
-                seed: false,
-                align_ligand: false,
-                frame: None,
-                stages: ARCHIVE.map(|name| Some(name.to_owned())),
-                results: Default::default(),
-                fingerprint: 0,
-            },
-            true,
-        ));
-    }
+fn open(root: &Path) -> io::Result<Manifest> {
+    let path = root.join(MANIFEST);
+    let bytes = fs::read(&path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            io::Error::new(
+                e.kind(),
+                format!("Select a workflow folder containing {MANIFEST}."),
+            )
+        } else {
+            e
+        }
+    })?;
+    let manifest: Manifest = serde_json::from_slice(&bytes)?;
 
-    let manifest: Manifest =
-        serde_json::from_slice(&fs::read(root.join(MANIFEST)).map_err(|_| {
-            io::Error::other("Choose a pocket workflow directory or the original in_pocket folder.")
-        })?)?;
     validate(
         manifest.version == 1
             && manifest
@@ -344,7 +304,7 @@ fn open(root: &Path) -> io::Result<(Manifest, bool)> {
         "Workflow model has changed or is incompatible. Prepare a new run.",
     )?;
 
-    Ok((manifest, false))
+    Ok(manifest)
 }
 
 fn params(
@@ -449,65 +409,6 @@ fn job(root: &Path, stage: usize, params: &OrcaParams, coords: &Atoms) -> io::Re
     Ok(job)
 }
 
-// The original five-run example predates workflow manifests.
-fn check_archive(
-    dir: &Path,
-    p: &OrcaParams,
-    x: &Atoms,
-    model: &Model,
-    stage: usize,
-) -> io::Result<()> {
-    fn region(line: &str, n: usize) -> io::Result<String> {
-        let mut ids = BTreeSet::new();
-        for word in line.split_whitespace() {
-            let (a, b) = word.split_once(':').unwrap_or((word, word));
-            let (Ok(a), Ok(b)) = (a.parse::<usize>(), b.parse::<usize>()) else {
-                return Err(io::Error::other("Invalid archived atom range."));
-            };
-
-            validate(a <= b && b < n, "Invalid atom index.")?;
-            ids.extend(a..=b);
-        }
-
-        Ok(ranges(ids))
-    }
-
-    let input = fs::read_to_string(dir.join("input.inp"))?;
-    validate(
-        input.contains("! XTB2")
-            && input.contains("! QMMM")
-            && input.contains("Coulomb14Scaling 0.833333333333"),
-        "Unexpected archived method or scaling.",
-    )?;
-    for (key, expected) in [("QMAtoms", &p.qm_atoms), ("ActiveAtoms", &p.active_atoms)] {
-        let list = input
-            .split_once(key)
-            .and_then(|(_, s)| s.split_once('{'))
-            .and_then(|(_, s)| s.split_once('}'))
-            .map(|(s, _)| s)
-            .unwrap_or_default();
-        validate(
-            region(list, x.len())? == *expected,
-            "Archived QM or active atoms differ from the prepared model.",
-        )?;
-    }
-
-    let file = input
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("* xyzfile -1 1 "))
-        .filter(|f| orca::is_bare_file_name(f))
-        .ok_or_else(|| {
-            io::Error::other("Check archived QM charge, multiplicity and coordinates.")
-        })?;
-    let supplied = analysis::geometry(&dir.join(file), model)?;
-    validate(
-        analysis::close(&supplied, x, if stage >= 3 { 0.00002 } else { 0.000002 }),
-        "Archived input does not match the preceding stage.",
-    )?;
-
-    Ok(())
-}
-
 struct Workflow<'a> {
     manifest: Manifest,
     report: Report,
@@ -565,9 +466,7 @@ impl Workflow<'_> {
             )?;
         }
 
-        if r.archived {
-            check_archive(&dir, &p, x, &self.model, index)?;
-        } else if done {
+        if done {
             validate(
                 fs::read_to_string(dir.join("input.inp"))? == p.make_input(STAGES[index]),
                 "Saved input does not match its parent. Retry this stage.",
@@ -597,14 +496,6 @@ impl Workflow<'_> {
             s.water,
             if index == 1 { s.steps as usize } else { 1 },
         )?;
-        if r.archived
-            && let Ok(file) = fs::read(dir.join("result.json"))
-            && let Ok(saved) = serde_json::from_slice::<serde_json::Value>(&file)
-            && let Some(cached) = saved["result"]["energy_hartree"].as_f64()
-            && (cached - energy).abs() > 1e-6
-        {
-            r.corrected += 1;
-        }
 
         let xyz = if index == 1 {
             let profile = analysis::scan(&dir, &text, &self.model, s, &self.model.distances(x))?;
@@ -774,16 +665,16 @@ impl Workflow<'_> {
 }
 
 pub(crate) fn run(request: Request, control: &RunControl) -> io::Result<Report> {
-    let (root, manifest, archived, until) = match request {
+    let (root, manifest, until) = match request {
         Request::Start(prepared, until) => {
             let (root, manifest) = create(prepared)?;
 
-            (root, manifest, false, Some(until))
+            (root, manifest, Some(until))
         }
         Request::Open(root) => {
-            let (manifest, archived) = open(&root)?;
+            let manifest = open(&root)?;
 
-            (root, manifest, archived, None)
+            (root, manifest, None)
         }
         Request::Continue {
             root,
@@ -791,8 +682,8 @@ pub(crate) fn run(request: Request, control: &RunControl) -> io::Result<Report> 
             retry,
             frame,
         } => {
-            let (mut manifest, archive) = open(&root)?;
-            validate(!archive, "The example archive is read-only.")?;
+            let mut manifest = open(&root)?;
+
             if let Some(i) = retry {
                 validate(i < 5, "Invalid stage.")?;
                 if i == 1 && manifest.seed {
@@ -811,22 +702,17 @@ pub(crate) fn run(request: Request, control: &RunControl) -> io::Result<Report> 
                 save(&root, &manifest)?;
             }
 
-            (root, manifest, false, Some(until))
+            (root, manifest, Some(until))
         }
     };
 
     control.set_directory(&root);
-    let base = if archived {
-        root.join(ARCHIVE[0])
-    } else {
-        root.clone()
-    };
 
-    let model = Model::build(&qc::load(&base)?, &manifest.settings)?;
+    let model = Model::build(&qc::load(&root)?, &manifest.settings)?;
     let ff: Option<Arc<str>> = if manifest.settings.water {
         None
     } else {
-        Some(Arc::from(fs::read_to_string(base.join(FF))?))
+        Some(Arc::from(fs::read_to_string(root.join(FF))?))
     };
 
     let mm_charge = ff
@@ -839,7 +725,6 @@ pub(crate) fn run(request: Request, control: &RunControl) -> io::Result<Report> 
         name: manifest.name.clone(),
         settings: manifest.settings.clone(),
         signature: model.signature.clone(),
-        archived,
         seeded: manifest.seed,
         points: Default::default(),
         energies: Vec::new(),
@@ -852,7 +737,6 @@ pub(crate) fn run(request: Request, control: &RunControl) -> io::Result<Report> 
         pairs: model.pairs.clone(),
         mm_charge,
         scan_dir: None,
-        corrected: 0,
     };
 
     let mut workflow = Workflow {

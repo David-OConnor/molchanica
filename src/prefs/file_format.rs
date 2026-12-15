@@ -50,8 +50,8 @@ use crate::{
     selection::{Selection, ViewSelLevel},
     state::{
         CamSnapshot, DistFilter, LABEL_MAX_DIST_DEFAULT, LABEL_MAX_DIST_MAX, LABEL_MAX_DIST_MIN,
-        LabelSizes, LabelVis, LipidUi, MsaaSetting, NucleicAcidUi, ResColoring, UiVisibility,
-        Visibility,
+        LabelSizes, LabelVis, LipidUi, MsaaSetting, NucleicAcidUi, ResColoring, ResidueLabel,
+        UiVisibility, Visibility,
     },
 };
 
@@ -522,7 +522,12 @@ impl LabelVis {
             self.atom_detailed as u8,
             self.bond as u8,
             self.chain as u8,
-            self.residue_letter as u8,
+            match self.residue {
+                None => 0,
+                Some(ResidueLabel::OneLetter) => 1,
+                Some(ResidueLabel::PeptideResidues) => 2,
+                Some(ResidueLabel::ActiveSite) => 3,
+            },
             self.bond_order as u8,
             self.measurements as u8,
         ]
@@ -535,7 +540,12 @@ impl LabelVis {
             atom_detailed: data[3] != 0,
             bond: data[4] != 0,
             chain: data[5] != 0,
-            residue_letter: data.get(6).is_some_and(|v| *v != 0),
+            residue: match data.get(6) {
+                Some(1) => Some(ResidueLabel::OneLetter),
+                Some(2) => Some(ResidueLabel::PeptideResidues),
+                Some(3) => Some(ResidueLabel::ActiveSite),
+                _ => None,
+            },
             bond_order: data.get(7).is_none_or(|v| *v != 0),
             measurements: data.get(8).is_none_or(|v| *v != 0),
         })

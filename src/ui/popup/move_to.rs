@@ -5,15 +5,16 @@ use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::{MolGenericRef, MolType, Residue, common::MoleculeCommon};
 use na_seq::Element;
 
-use super::protein_res_management::{ChainAction, chain_buttons, select_peptide_residue};
+use super::protein_res_management::{ChainAction, chain_buttons};
 use crate::ui::COLOR_ACTION;
 use crate::{
     cam,
+    drawing::{MoleculeView, representations::MovePreview},
     edit_history::Operation,
     mol_manip::{self, ManipMode, ManipTarget, Pose},
     mol_placement::place,
     selection::{
-        MoleculeAtoms, SelAtom, Selection,
+        SelAtom, Selection,
         expression::{object_key, objects},
     },
     state::{OperatingMode, State},
@@ -22,17 +23,36 @@ use crate::{
 
 type Object = (MolType, usize);
 
-#[derive(Debug, PartialEq)]
-struct Target {
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Target {
     object: Object,
-    residue: Option<usize>,
+    pub residue: Option<usize>,
     chain: Option<String>,
-    label: String,
-    heavy: usize,
+    pub label: String,
+    pub heavy: usize,
 }
 
 impl Target {
-    fn matches_search(&self, query: &str) -> bool {
+    fn resolve<'a>(
+        &self,
+        state: &'a State,
+    ) -> Result<(MolGenericRef<'a>, Option<&'a [usize]>), &'static str> {
+        let mol = state
+            .get_mol(self.object.0, self.object.1)
+            .ok_or("Choose a placement target.")?;
+        let subset = match self.residue {
+            Some(i) => {
+                let residue = residues(&mol).get(i).ok_or("Choose a residue again.")?;
+
+                Some(residue.atoms.as_slice())
+            }
+            None => None,
+        };
+
+        Ok((mol, subset))
+    }
+
+    pub(super) fn matches_search(&self, query: &str) -> bool {
         if query.is_empty() {
             return true;
         }
@@ -58,7 +78,7 @@ impl Target {
         true
     }
 
-    fn focus(&self, state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates) {
+    pub(super) fn focus(&self, state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates) {
         let Some(r) = self.residue else {
             cam::move_cam_to_mol_front(state, scene, self.object, updates);
             return;
@@ -78,31 +98,6 @@ impl Target {
             updates.camera = true;
             state.ui.cam_snapshot = None;
         }
-    }
-
-    fn select_residue(&self, state: &mut State, redraw: &mut RedrawFlags) {
-        let Some(r) = self.residue else {
-            return;
-        };
-
-        let (kind, i) = self.object;
-        redraw.set_from_sel(&state.ui.selection);
-        match kind {
-            MolType::Peptide => select_peptide_residue(state, i, r),
-            MolType::NucleicAcid => {
-                state.ui.selection = Selection::ResiduesNucleicAcid((i, vec![r]));
-            }
-            MolType::Lipid => {
-                state.ui.selection = Selection::Atoms(vec![MoleculeAtoms {
-                    mol_type: kind,
-                    mol_i: i,
-                    atoms: state.lipids[i].residues[r].atoms.clone(),
-                }]);
-            }
-            _ => return,
-        }
-
-        redraw.set_from_sel(&state.ui.selection);
     }
 }
 
@@ -144,7 +139,7 @@ impl MoveTo {
                     .desired_width(240.),
             )
             .on_hover_text(
-                "Search by residue or molecule name, number, or chain. Combine terms like \"TSA chain M\".",
+                "Search by name or number. Add \"chain B\" to limit matches to chain B.",
             );
         let query = self.search.trim().to_lowercase();
         choices.retain(|t| !excluded.contains(&t.chain) && t.matches_search(&query));
@@ -157,11 +152,10 @@ impl MoveTo {
         state: &mut State,
         scene: &mut Scene,
         ui: &mut Ui,
-        redraw: &mut RedrawFlags,
         updates: &mut EngineUpdates,
         heavy: usize,
     ) {
-        let mut choices = targets(state, self.source);
+        let mut choices = targets(state, |object| object != self.source);
         if choices.is_empty() {
             self.selected = None;
             ui.label("Open a target molecule or a structure with a hetero residue.");
@@ -209,7 +203,6 @@ impl MoveTo {
                         .clicked()
                     {
                         selected = i;
-                        t.select_residue(state, redraw);
                     }
                 });
             }
@@ -226,7 +219,7 @@ fn movable(kind: MolType) -> bool {
     )
 }
 
-fn heavy_count(mol: &MoleculeCommon) -> usize {
+pub(super) fn heavy_count(mol: &MoleculeCommon) -> usize {
     mol.atoms
         .iter()
         .filter(|a| a.element != Element::Hydrogen)
@@ -242,11 +235,19 @@ fn residues<'a>(mol: &MolGenericRef<'a>) -> &'a [Residue] {
     }
 }
 
-fn targets(state: &State, source: Object) -> Vec<Target> {
+pub(super) fn pocket_targets(state: &State, protein: usize, ligands: &[usize]) -> Vec<Target> {
+    targets(state, |(kind, i)| match kind {
+        MolType::Peptide => i == protein,
+        MolType::Ligand => !ligands.contains(&i),
+        _ => false,
+    })
+}
+
+fn targets(state: &State, include: impl Fn(Object) -> bool) -> Vec<Target> {
     let mut result = Vec::new();
     for (kind, i, mol) in objects(state) {
         let object = (kind, i);
-        if object == source {
+        if !include(object) {
             continue;
         }
 
@@ -272,11 +273,15 @@ fn targets(state: &State, source: Object) -> Vec<Target> {
                 continue;
             };
 
+            let mut label = res.res_type.to_string();
+            if label.to_ascii_lowercase().contains("water") {
+                continue;
+            }
+
             let chain = match (&mol, first.chain) {
                 (MolGenericRef::Peptide(p), Some(c)) => p.chains.get(c).map(|c| c.id.clone()),
                 (_, c) => c.map(|c| (c + 1).to_string()),
             };
-            let mut label = res.res_type.to_string();
             if res.serial_number != 0 {
                 label.push_str(&format!(" {}", res.serial_number));
             } else {
@@ -350,30 +355,25 @@ pub(super) fn show(
     let heavy = heavy_count(mobile.common());
     let heading = format!("Move {} · {heavy} heavy atoms", mobile.name());
     let mut apply = false;
-    let open =
-        super::show_popup(
-            super::popup("Move to").default_width(500.),
-            ui.ctx(),
-            |ui| {
-                ui.label(heading);
-                dialog.target_list(state, scene, ui, redraw, updates, heavy);
-                ui.separator();
+    let open = super::show_popup(
+        super::popup("Move to").default_width(500.),
+        ui.ctx(),
+        |ui| {
+            ui.label(heading);
+            dialog.target_list(state, scene, ui, updates, heavy);
+            ui.separator();
 
-                let ready = dialog.selected.as_ref().is_some_and(|t| t.heavy > 0)
-                    && heavy > 0
-                    && !state.volatile.md_local.running()
-                    && !state.volatile.md_local.draw_md_mols;
-                apply = ui
-                .add_enabled(ready, Button::new(RichText::new("Move").color(COLOR_ACTION)))
-                .on_hover_text(
-                    "Rotate bonds to fit the target conformation while preserving bond lengths.",
+            let ready = can_move(state, heavy, dialog.selected.as_ref());
+            apply = ui
+                .add_enabled(
+                    ready,
+                    Button::new(RichText::new("Move").color(COLOR_ACTION)),
                 )
-                .on_disabled_hover_text(
-                    "Select a target with heavy atoms in the main molecule view and pause MD.",
-                )
+                .on_hover_text("Rotate bonds to fit the target while preserving bond lengths.")
+                .on_disabled_hover_text("Choose a target with heavy atoms and pause MD.")
                 .clicked();
-            },
-        );
+        },
+    );
 
     if !open {
         return;
@@ -384,23 +384,86 @@ pub(super) fn show(
         return;
     }
 
-    let mobile = state.active_mol().unwrap();
     let target = dialog.selected.as_ref().unwrap();
-    let fixed = state.get_mol(target.object.0, target.object.1).unwrap();
-    let subset = target.residue.map(|r| residues(&fixed)[r].atoms.as_slice());
-    let placement = match place(mobile.common(), fixed.common(), subset) {
-        Ok(p) => p,
-        Err(e) => {
-            handle_err(&mut state.ui, e);
-            state.ui.popup.move_to = Some(dialog);
-            return;
+    if let Err(e) = move_to(state, scene, redraw, updates, source, target) {
+        handle_err(&mut state.ui, e);
+        state.ui.popup.move_to = Some(dialog);
+    }
+}
+
+/// The standalone picker takes precedence while both windows are open.
+pub(in crate::ui) fn preview(state: &mut State) -> Option<MovePreview> {
+    if state.volatile.operating_mode != OperatingMode::Primary
+        || state.volatile.md_local.draw_md_mols
+    {
+        return None;
+    }
+
+    let target = if let Some(dialog) = &state.ui.popup.move_to {
+        dialog.selected.clone()?
+    } else if state.ui.popup.quantum_chem {
+        let qc = state.ui.tool_windows.quantum_chem();
+        if qc.busy() {
+            return None;
         }
+
+        qc.pocket.move_target()?.clone()
+    } else {
+        return None;
     };
+
+    let (mol, subset) = target.resolve(state).ok()?;
+    let view = match (&mol, target.residue) {
+        (MolGenericRef::Peptide(p), Some(r)) if p.residues[r].active_site => state
+            .ui
+            .mol_view_active_site
+            .view()
+            .unwrap_or(state.ui.mol_view),
+        _ => state.ui.mol_view,
+    };
+
+    Some(MovePreview::new(
+        mol.common(),
+        subset,
+        view == MoleculeView::SpaceFill,
+    ))
+}
+
+pub(super) fn can_move(state: &State, heavy: usize, target: Option<&Target>) -> bool {
+    state.volatile.operating_mode == OperatingMode::Primary
+        && !state.volatile.md_local.running()
+        && !state.volatile.md_local.draw_md_mols
+        && heavy > 0
+        && target.is_some_and(|t| t.heavy > 0)
+}
+
+pub(super) fn move_to(
+    state: &mut State,
+    scene: &mut Scene,
+    redraw: &mut RedrawFlags,
+    updates: &mut EngineUpdates,
+    source: Object,
+    target: &Target,
+) -> Result<(), String> {
+    let mobile = state
+        .get_mol(source.0, source.1)
+        .ok_or("Choose a molecule to move.")?;
+    if !movable(source.0)
+        || source == target.object
+        || !can_move(state, heavy_count(mobile.common()), Some(target))
+    {
+        return Err("Choose a separate target in the main molecule view and pause MD.".into());
+    }
+
+    let (fixed, subset) = target.resolve(state)?;
+    let placement = place(mobile.common(), fixed.common(), subset)?;
 
     mol_manip::end_transform(state, scene, false, redraw, updates);
     let mode = ManipMode::Move(ManipTarget::Mol(source.0, source.1));
     let before = Pose::capture(state, mode);
-    let mut mobile = state.active_mol_mut().unwrap();
+    let mut mobile = state
+        .get_mol_mut(source.0, source.1)
+        .ok_or("The molecule was closed.")?;
     mobile.common_mut().atom_posits = placement.positions;
 
     if let (Some(before), Some(after)) = (before, Pose::capture(state, mode)) {
@@ -428,4 +491,6 @@ pub(super) fn show(
         &mut state.ui,
         format!("Moved to {} ({detail}).", target.label),
     );
+
+    Ok(())
 }

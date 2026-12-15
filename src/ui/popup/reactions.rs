@@ -1,6 +1,6 @@
 //! Paginated reaction cards shared by the ligand and protein sidebars.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use bio_apis::{
     chebi, pubchem,
@@ -19,12 +19,12 @@ use crate::{
     mol_diagrams::{DIAGRAM_SCALE_MAX, DIAGRAM_SCALE_MIN, DiagramRequest},
     prefs::ToSave,
     reactions::{
-        Entry, McsaEntry, McsaHit, McsaMatch, ParticipantAction, Query, ReactionsState,
-        mcsa_residue_matches, open_url,
+        Entry, McsaEntry, McsaHit, McsaMapping, McsaMatch, ParticipantAction, Query,
+        ReactionsState, Results, mcsa_residue_matches, open_url,
     },
     state::State,
     ui::{
-        COLOR_ACTION,
+        COLOR_ACTION, COLOR_AMBER,
         misc::selector,
         popup::protein_res_management::{active_site_btn, res_chain_id},
         util::open_chebi_download,
@@ -199,15 +199,17 @@ pub(super) fn reactions_window(
             ui,
         );
     });
-    search_mcsa |= mcsa_results(
-        &mut state.mcsa,
-        &mut state.mcsa_chains_excluded,
-        &state.title,
-        displayed_query,
-        peptide.as_deref_mut(),
-        redraw,
-        ui,
-    );
+    if let Entry::Ready(results) = entry {
+        search_mcsa |= mcsa_results(
+            &mut state.mcsa,
+            McsaFilter::Chains(&mut state.mcsa_chains_excluded),
+            &state.title,
+            results,
+            peptide.as_deref_mut(),
+            redraw,
+            ui,
+        );
+    }
     ui.separator();
 
     let mut retry = false;
@@ -345,17 +347,91 @@ fn mcsa_button(mcsa: Option<&McsaEntry>, rhea_ready: bool, ui: &mut Ui) -> bool 
     }
 }
 
-/// M-CSA lookup status, entries grouped by how they matched, and the selected entry's catalytic
-/// residues. Returns true to retry.
-fn mcsa_results(
+pub(super) enum McsaFilter<'a> {
+    Chains(&'a mut HashSet<String>),
+    Pocket {
+        distances: &'a [Option<f64>],
+        cutoff: f64,
+        eligible: &'a mut BTreeSet<usize>,
+    },
+}
+
+pub(super) fn nearest_copy(
+    mapping: &McsaMapping,
+    distances: &[Option<f64>],
+) -> Option<(usize, f64)> {
+    mapping
+        .matched
+        .iter()
+        .filter_map(|&i| {
+            let d = distances.get(i).copied().flatten()?;
+
+            d.is_finite().then_some((i, d))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// Keep the nearest visible copy of each catalytic residue.
+fn screen_mapping(
+    mol: &MoleculePeptide,
+    mapping: &mut McsaMapping,
+    distances: &[Option<f64>],
+    cutoff: f64,
+) -> String {
+    if mapping.matched.is_empty() && mapping.mismatched.is_empty() {
+        return "No corresponding position in this protein.".into();
+    }
+
+    let distance = |i: usize| distances.get(i).copied().flatten();
+    let nearest = nearest_copy(mapping, distances);
+    if let Some((i, d)) = nearest
+        && d <= cutoff
+    {
+        mapping.matched.retain(|&index| index == i);
+
+        return String::new();
+    }
+
+    let mut issues = Vec::new();
+    if let Some((i, d)) = nearest {
+        issues.push(format!(
+            "Closest match {} is {d:.1} Å away, beyond {cutoff:.1} Å",
+            res_desc(mol, i)
+        ));
+    } else if let Some(&i) = mapping.matched.iter().find(|&&i| distance(i).is_some()) {
+        issues.push(format!("No ligand distance for {}", res_desc(mol, i)));
+    }
+    mapping.matched.clear();
+
+    for (i, code) in &mapping.mismatched {
+        if distance(*i).is_some() {
+            let expected = if code.is_empty() {
+                "unknown amino acid"
+            } else {
+                code
+            };
+            issues.push(format!("Expected {expected}, found {}", res_desc(mol, *i)));
+        }
+    }
+
+    if issues.is_empty() {
+        return "No match on a visible protein chain.".into();
+    }
+
+    issues.join(" · ")
+}
+
+/// Display the selected entry and return whether to retry the search.
+pub(super) fn mcsa_results(
     mcsa: &mut HashMap<Query, McsaEntry>,
-    chains_excluded: &mut HashSet<String>,
+    filter: McsaFilter<'_>,
     title: &str,
-    query: &Query,
+    results: &Results,
     peptide: Option<&mut MoleculePeptide>,
     redraw: &mut RedrawFlags,
     ui: &mut Ui,
 ) -> bool {
+    let query = &results.query;
     let Some(entry) = mcsa.get_mut(query) else {
         return false;
     };
@@ -428,13 +504,8 @@ fn mcsa_results(
                 });
 
             if let Some(hit) = hits.get(*selected) {
-                let accessions = match query {
-                    Query::UniProt(a) => &a[..],
-                    _ => &[],
-                };
-
                 ui.add_space(4.0);
-                mcsa_residues(hit, peptide, accessions, chains_excluded, redraw, ui);
+                mcsa_residues(hit, peptide, results, filter, redraw, ui);
             }
         }
     }
@@ -450,7 +521,7 @@ fn role_color(function_type: &str) -> Color32 {
     }
 }
 
-/// E.g. "Arg7 (chain A)".
+/// E.g. "Ser42 (chain A)".
 fn res_desc(mol: &MoleculePeptide, res_i: usize) -> String {
     let Some(res) = mol.residues.get(res_i) else {
         return String::new();
@@ -467,14 +538,11 @@ fn res_desc(mol: &MoleculePeptide, res_i: usize) -> String {
     )
 }
 
-/// The entry's catalytic residues, with M-CSA's PDB and UniProt numbering, location, roles,
-/// and annotation. With `peptide`, toggles to mark its matching residues as the active site, and
-/// checkboxes limiting these to some of its chains.
 fn mcsa_residues(
     hit: &McsaHit,
     peptide: Option<&mut MoleculePeptide>,
-    accessions: &[String],
-    chains_excluded: &mut HashSet<String>,
+    results: &Results,
+    mut filter: McsaFilter<'_>,
     redraw: &mut RedrawFlags,
     ui: &mut Ui,
 ) {
@@ -510,53 +578,55 @@ fn mcsa_residues(
     uniprot_ids.sort_unstable();
     uniprot_ids.dedup();
 
-    // The protein's residues each catalytic residue maps to, in any chain.
-    let matches_any_chain: Vec<Vec<usize>> = hit
-        .residues
-        .iter()
-        .map(|r| match peptide.as_deref() {
-            Some(mol) => mcsa_residue_matches(mol, r, accessions),
-            None => Vec::new(),
-        })
-        .collect();
+    let mut rows = Vec::new();
+    let mut warnings = Vec::new();
+    let mut chain_ids = Vec::new();
+    if let Some(mol) = peptide.as_deref() {
+        let mut matched_chains = HashSet::new();
+        for residue in &hit.residues {
+            let mut mapping = mcsa_residue_matches(mol, residue, results);
+            let warning = match &mut filter {
+                McsaFilter::Chains(excluded) => {
+                    let missing = mapping.matched.is_empty();
+                    mapping.matched.retain(|&i| {
+                        let id = res_chain_id(mol, &mol.residues[i]);
+                        matched_chains.insert(id);
+                        !excluded.contains(id)
+                    });
 
-    // Chains with matching residues, in the protein's order.
-    let chain_ids: Vec<&str> = match peptide.as_deref() {
-        Some(mol) => {
-            let matched: HashSet<&str> = matches_any_chain
-                .iter()
-                .flatten()
-                .map(|&i| res_chain_id(mol, &mol.residues[i]))
-                .collect();
+                    if missing {
+                        format!("No matching residue in {}.", mol.common.ident)
+                    } else if mapping.matched.is_empty() {
+                        "Its matching residues are in unchecked chains.".to_owned()
+                    } else {
+                        String::new()
+                    }
+                }
+                McsaFilter::Pocket {
+                    distances,
+                    cutoff,
+                    eligible,
+                } => {
+                    let warning = screen_mapping(mol, &mut mapping, distances, *cutoff);
+                    eligible.extend(mapping.matched.iter().copied());
 
-            let mut ids: Vec<&str> = mol
-                .chains
-                .iter()
-                .map(|c| c.id.as_str())
-                .filter(|id| matched.contains(id))
-                .collect();
-            ids.dedup();
-            ids
+                    warning
+                }
+            };
+            warnings.push(warning);
+            rows.push(mapping.matched);
         }
-        None => Vec::new(),
-    };
 
-    // As above, in the checked chains only.
-    let matches: Vec<Vec<usize>> = matches_any_chain
-        .iter()
-        .map(|res_is| {
-            res_is
-                .iter()
-                .copied()
-                .filter(|&i| {
-                    peptide.as_deref().is_some_and(|mol| {
-                        !chains_excluded.contains(res_chain_id(mol, &mol.residues[i]))
-                    })
-                })
-                .collect()
-        })
-        .collect();
+        chain_ids = mol
+            .chains
+            .iter()
+            .map(|c| c.id.as_str())
+            .filter(|id| matched_chains.contains(id))
+            .collect();
+        chain_ids.dedup();
+    }
 
+    let pocket = matches!(filter, McsaFilter::Pocket { .. });
     let is_active = |res_is: &[usize]| {
         peptide.as_deref().is_some_and(|mol| {
             res_is
@@ -565,7 +635,9 @@ fn mcsa_residues(
         })
     };
 
-    let all_matched: Vec<usize> = matches.iter().flatten().copied().collect();
+    let mut all_matched: Vec<usize> = rows.iter().flatten().copied().collect();
+    all_matched.sort_unstable();
+    all_matched.dedup();
     // Residues to set, and whether to make them part of the active site.
     let mut to_set: Option<(Vec<usize>, bool)> = None;
 
@@ -595,22 +667,27 @@ fn mcsa_residues(
             ui.label(RichText::new(function_type).color(role_color(function_type)));
         }
 
-        if !chain_ids.is_empty() {
+        if pocket || !chain_ids.is_empty() {
             ui.add_space(12.0);
             if ui
                 .add_enabled(
-                    !is_active(&all_matched),
+                    !all_matched.is_empty() && !is_active(&all_matched),
                     Button::new(RichText::new("Add all to the active site").color(COLOR_ACTION)),
                 )
-                .on_hover_text(
-                    "Mark the protein's residues matching these, in the checked chains, as part \
-                    of its active site.",
-                )
+                .on_hover_text(if pocket {
+                    "Mark the closest visible match within the cutoff for each listed residue."
+                } else {
+                    "Mark matching residues in the checked chains."
+                })
                 .clicked()
             {
                 to_set = Some((all_matched.clone(), true));
             }
+        }
 
+        if let McsaFilter::Chains(chains_excluded) = &mut filter
+            && !chain_ids.is_empty()
+        {
             ui.weak("Chains:");
             for &id in &chain_ids {
                 let mut checked = !chains_excluded.contains(id);
@@ -631,6 +708,16 @@ fn mcsa_residues(
         }
     });
 
+    if pocket && warnings.iter().any(|w| !w.is_empty()) {
+        ui.colored_label(
+            COLOR_AMBER,
+            format!(
+                "Add all skips flagged matches ({} eligible).",
+                all_matched.len()
+            ),
+        );
+    }
+
     ScrollArea::vertical()
         .id_salt(("mcsa_residues", hit.id))
         .max_height(220.0)
@@ -638,16 +725,11 @@ fn mcsa_residues(
             for (i, residue) in hit.residues.iter().enumerate() {
                 ui.horizontal_wrapped(|ui| {
                     if let Some(mol) = peptide.as_deref() {
-                        let res_is = &matches[i];
+                        let res_is = &rows[i];
 
                         if res_is.is_empty() {
-                            let reason = if matches_any_chain[i].is_empty() {
-                                format!("No matching residue in {}.", mol.common.ident)
-                            } else {
-                                "Its matching residues are in unchecked chains.".to_owned()
-                            };
                             ui.add_enabled(false, Button::new("Active site"))
-                                .on_disabled_hover_text(reason);
+                                .on_disabled_hover_text(&warnings[i]);
                         } else {
                             let desc: Vec<_> = res_is.iter().map(|&r| res_desc(mol, r)).collect();
                             let verb = if res_is.len() == 1 { "is" } else { "are" };
@@ -693,6 +775,18 @@ fn mcsa_residues(
                 });
 
                 ui.indent(("mcsa_residue", hit.id, i), |ui| {
+                    if let McsaFilter::Pocket { distances, .. } = &filter
+                        && let Some(mol) = peptide.as_deref()
+                    {
+                        if let Some(&r) = rows[i].first()
+                            && let Some(distance) = distances[r]
+                        {
+                            ui.label(format!("{} · {distance:.1} Å", res_desc(mol, r)));
+                        } else {
+                            ui.colored_label(COLOR_AMBER, &warnings[i]);
+                        }
+                    }
+
                     ui.horizontal_wrapped(|ui| {
                         let roles = residue.distinct_roles();
                         for (j, role) in roles.iter().enumerate() {

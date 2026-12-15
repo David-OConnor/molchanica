@@ -63,13 +63,6 @@ impl Window {
             ui.colored_label(COLOR_AMBER, format!("Inconclusive · {problem}"));
         }
 
-        if r.corrected > 0 {
-            ui.weak(format!(
-                "Used ORCA totals for {} conflicting cached energies. The archive is unchanged.",
-                r.corrected
-            ));
-        }
-
         ui.collapsing("Model and energy sources", |ui| {
             ui.label(format!(
                 "Reactant charge {:+}  ·  multiplicity {}",
@@ -146,7 +139,7 @@ impl Window {
             pin = ui
                 .add_enabled(r.barrier().is_some(), egui::Button::new("Use as reference"))
                 .clicked();
-            if !r.archived && r.next < 5 && r.problem.is_none() {
+            if r.next < 5 && r.problem.is_none() {
                 if ui.button("Continue to end").clicked() {
                     request = Some(Request::Continue {
                         root: r.root.clone(),
@@ -166,8 +159,7 @@ impl Window {
                 }
             }
         });
-        if !r.archived
-            && r.problem.is_some()
+        if r.problem.is_some()
             && r.next < 5
             && ui
                 .button(format!("Retry {} and continue", STAGES[r.next]))
@@ -217,8 +209,7 @@ impl Window {
                     load = Some((dir.join(format!("input.{:03}.xyz", self.frame)), false));
                 }
 
-                if !r.archived
-                    && r.scan_dir.is_some()
+                if r.scan_dir.is_some()
                     && self.frame > 1
                     && self.frame < r.energies.len()
                     && ui.button("Refine from frame").clicked()
@@ -314,8 +305,7 @@ impl Window {
                     self.visible = false;
                 }
 
-                if !r.archived
-                    && ui
+                if ui
                         .small_button("Rerun")
                         .on_hover_text(
                             "Recompute this job and its dependents. Old directories are retained.",
@@ -352,14 +342,14 @@ impl Window {
         }
 
         if pin || reuse {
-            self.settings = r.settings.clone();
-            self.seed = None;
-            self.use_reference = false;
+            let mut settings = r.settings.clone();
             if pin {
                 self.reference = self.report.take();
             }
 
             self.use_scene();
+            self.changes = settings.changes.drain(..).map(Into::into).collect();
+            self.settings = settings;
         }
 
         request
@@ -377,7 +367,7 @@ fn open_pose(
     let mut sources = qmmm::load_from(
         state,
         path,
-        &r.source_dir(),
+        &r.root,
         qmmm::Templates::Saved(r.signature.ligands.len() + usize::from(!r.settings.water)),
     )?;
     let mut products = Vec::new();

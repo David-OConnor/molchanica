@@ -1,4 +1,4 @@
-//! Checks shared by new runs and archive replay.
+//! Check new and reopened pocket calculations.
 
 use std::{fs, io, path::Path};
 

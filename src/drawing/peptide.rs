@@ -34,7 +34,7 @@ use crate::{
     mol_manip::{ManipMode, ManipTarget, RigidTransform},
     render::{MESH_CUBE, MESH_OTHER_RIBBONS, MESH_PEP_SOLVENT_SURFACE, MESH_SECONDARY_STRUCTURE},
     selection::Selection,
-    state::{DistFilter, OperatingMode, ResColoring, State, StateUi, Visibility},
+    state::{DistFilter, OperatingMode, ResColoring, ResidueLabel, State, StateUi, Visibility},
     util::{aromatic_ring_centroid, clear_mol_entity_indices, find_neighbor_posit, orbit_center},
 };
 
@@ -198,6 +198,7 @@ fn ribbon_text_overlay_entities(
 fn residue_text_overlay_entities(
     mol: &MoleculePeptide,
     ui: &StateUi,
+    label: ResidueLabel,
     filtered_out: &[bool],
 ) -> Vec<Entity> {
     let mut result = Vec::new();
@@ -206,6 +207,17 @@ fn residue_text_overlay_entities(
         let ResidueType::AminoAcid(aa) = residue.res_type else {
             continue;
         };
+
+        if label == ResidueLabel::ActiveSite && !residue.active_site {
+            continue;
+        }
+
+        let separate_view = residue.active_site && ui.mol_view_active_site.view().is_some();
+        if ui.visibility.hide_protein && !separate_view {
+            continue;
+        }
+
+        let mut chain_id = "";
         let mut center = Vec3::new_zero();
         let mut count = 0;
         let mut visible = false;
@@ -214,26 +226,22 @@ fn residue_text_overlay_entities(
             let Some(atom) = mol.common.atoms.get(i) else {
                 continue;
             };
-            if !matches!(
-                atom.role,
-                Some(
-                    AtomRole::N_Backbone
-                        | AtomRole::C_Alpha
-                        | AtomRole::C_Prime
-                        | AtomRole::O_Backbone
-                )
-            ) {
-                continue;
-            }
-            if atom
-                .chain
-                .and_then(|c| mol.chains.get(c))
-                .is_some_and(|c| !c.visible)
-                || (atom.hetero && ui.visibility.hide_hetero)
+
+            if !atom.is_backbone()
+                || (atom.hetero && ui.visibility.hide_hetero && !separate_view)
                 || mol.atom_hidden(i)
             {
                 continue;
             }
+
+            if let Some(chain) = atom.chain.and_then(|c| mol.chains.get(c)) {
+                if !chain.visible {
+                    continue;
+                }
+
+                chain_id = chain.id.trim();
+            }
+
             if let Some(&position) = mol.common.atom_posits.get(i) {
                 center += Vec3::from(position);
                 count += 1;
@@ -245,6 +253,31 @@ fn residue_text_overlay_entities(
             continue;
         }
 
+        let (text, size, color, font_family) = match label {
+            ResidueLabel::OneLetter => (
+                aa.to_str(AaIdent::OneLetter),
+                ui.label_sizes.residue,
+                LABEL_COLOR_ATOM,
+                FontFamily::Monospace,
+            ),
+            ResidueLabel::PeptideResidues | ResidueLabel::ActiveSite => {
+                let name = aa.to_str(AaIdent::ThreeLetters);
+                let number = residue.serial_number;
+                let text = if chain_id.is_empty() {
+                    format!("{name}{number}")
+                } else {
+                    format!("{chain_id}:{name}{number}")
+                };
+
+                (
+                    text,
+                    ui.label_sizes.atom_sn,
+                    drawing::LABEL_COLOR_RESIDUE,
+                    FontFamily::Proportional,
+                )
+            }
+        };
+
         let mut entity = Entity::new(
             MESH_CUBE,
             center / count as f32,
@@ -254,10 +287,10 @@ fn residue_text_overlay_entities(
             ATOM_SHININESS,
         );
         entity.overlay_text = Some(TextOverlay {
-            text: aa.to_str(AaIdent::OneLetter),
-            size: ui.label_sizes.residue,
-            color: LABEL_COLOR_ATOM,
-            font_family: FontFamily::Monospace,
+            text,
+            size,
+            color,
+            font_family,
             max_dist: None,
             bold: false,
         });
@@ -302,14 +335,14 @@ pub const SFC_DIST_SCALE: f32 = 0.1;
 const SFC_MESH_PRECISION: f32 = 2.;
 
 /// Buckets points into cubic cells, for quickly checking if a point is near any of them.
-struct PointGrid {
+pub(crate) struct PointGrid {
     cell_size: f32,
     cells: HashMap<(i32, i32, i32), Vec<Vec3>>,
 }
 
 impl PointGrid {
     /// `cell_size` must be at least the largest distance passed to `any_within`.
-    fn new(pts: &[Vec3], cell_size: f32) -> Self {
+    pub(crate) fn new(pts: &[Vec3], cell_size: f32) -> Self {
         let mut result = Self {
             cell_size: cell_size.max(1.),
             cells: HashMap::new(),
@@ -332,7 +365,7 @@ impl PointGrid {
     }
 
     /// If any point is within `dist` of `pt`.
-    fn any_within(&self, pt: Vec3, dist: f32) -> bool {
+    pub(crate) fn any_within(&self, pt: Vec3, dist: f32) -> bool {
         let dist_sq = dist.powi(2);
         let (x, y, z) = self.key(pt);
 
@@ -1251,10 +1284,11 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
         }
     }
 
-    if ui.visibility.labels.residue_letter && !ui.visibility.hide_protein {
+    if let Some(label) = ui.visibility.labels.residue {
         entities.extend(residue_text_overlay_entities(
             mol,
             ui,
+            label,
             &filtered_out_by_dist,
         ));
     }

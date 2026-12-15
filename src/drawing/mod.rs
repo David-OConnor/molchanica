@@ -95,6 +95,7 @@ pub const LABEL_COLOR_ATOM: (u8, u8, u8, u8) = (255, 60, 160, 255);
 // pub const LABEL_COLOR_ATOM: (u8, u8, u8, u8) = (40, 220, 255, 255);
 
 const LABEL_COLOR_CHAIN: (u8, u8, u8, u8) = (200, 100, 160, 255);
+const LABEL_COLOR_RESIDUE: (u8, u8, u8, u8) = (48, 200, 255, 255);
 // const LABEL_COLOR_ATOM_SEL: (u8, u8, u8, u8) = (255, 20, 20, 255);
 const LABEL_COLOR_MOL: (u8, u8, u8, u8) = (255, 120, 150, 255);
 const LABEL_COLOR_MOL_SEL: (u8, u8, u8, u8) = (255, 10, 10, 255);

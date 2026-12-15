@@ -946,9 +946,18 @@ impl Default for AaSeqDisplayCache {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Encode, Decode)]
+pub enum ResidueLabel {
+    OneLetter,
+    /// Full labels on all residues.
+    PeptideResidues,
+    /// Full labels on active-site residues only.
+    ActiveSite,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LabelVis {
-    pub residue_letter: bool,
+    pub residue: Option<ResidueLabel>,
     pub mol: bool,
     pub atom_sn: bool,
     pub atom_q: bool,
@@ -964,7 +973,7 @@ pub struct LabelVis {
 impl Default for LabelVis {
     fn default() -> Self {
         Self {
-            residue_letter: false,
+            residue: None,
             mol: true,
             atom_sn: false,
             atom_q: false,
@@ -979,7 +988,7 @@ impl Default for LabelVis {
 
 /// Leads the versioned project encoding. Older projects start with a bool (0 or 1) instead.
 const LABEL_VIS_MARKER: u8 = u8::MAX;
-const LABEL_VIS_VERSION: u8 = 2;
+const LABEL_VIS_VERSION: u8 = 3;
 
 impl Encode for LabelVis {
     fn encode<E: bincode::enc::Encoder>(
@@ -989,7 +998,7 @@ impl Encode for LabelVis {
         LABEL_VIS_MARKER.encode(encoder)?;
         LABEL_VIS_VERSION.encode(encoder)?;
 
-        self.residue_letter.encode(encoder)?;
+        self.residue.encode(encoder)?;
         self.mol.encode(encoder)?;
         self.atom_sn.encode(encoder)?;
         self.atom_q.encode(encoder)?;
@@ -997,6 +1006,7 @@ impl Encode for LabelVis {
         self.bond.encode(encoder)?;
         self.chain.encode(encoder)?;
         self.bond_order.encode(encoder)?;
+
         self.measurements.encode(encoder)
     }
 }
@@ -1006,27 +1016,31 @@ impl<Context> Decode<Context> for LabelVis {
         decoder: &mut D,
     ) -> Result<Self, bincode::error::DecodeError> {
         let first = u8::decode(decoder)?;
-        let versioned = first == LABEL_VIS_MARKER;
         let mut version = 0;
 
-        let residue_letter = if versioned {
+        let residue = if first == LABEL_VIS_MARKER {
             version = u8::decode(decoder)?;
             if !(1..=LABEL_VIS_VERSION).contains(&version) {
                 return Err(bincode::error::DecodeError::Other(
                     "Unsupported label visibility version",
                 ));
             }
-            bool::decode(decoder)?
+
+            if version >= 3 {
+                Option::<ResidueLabel>::decode(decoder)?
+            } else {
+                bool::decode(decoder)?.then_some(ResidueLabel::OneLetter)
+            }
         } else {
             match first {
-                0 => false,
-                1 => true,
+                0 => None,
+                1 => Some(ResidueLabel::OneLetter),
                 v => return Err(bincode::error::DecodeError::InvalidBooleanValue(v)),
             }
         };
 
         let mut result = Self {
-            residue_letter,
+            residue,
             mol: bool::decode(decoder)?,
             atom_sn: bool::decode(decoder)?,
             atom_q: bool::decode(decoder)?,
@@ -1067,7 +1081,7 @@ pub struct LabelSizes {
     pub chain: f32,
     /// One-letter amino acid codes.
     pub residue: f32,
-    /// Atom serial numbers, including in the molecule editor, and pharmacophore feature numbers.
+    /// Atom serial numbers, full residue labels, and pharmacophore feature numbers.
     pub atom_sn: f32,
 }
 
@@ -1153,9 +1167,9 @@ pub struct MolDbTableView {
 /// Which residues the residue management popup lists.
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
 pub enum ResMgmtFilter {
-    #[default]
     Hetero,
     AminoAcid,
+    #[default]
     Both,
 }
 
