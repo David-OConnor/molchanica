@@ -18,14 +18,27 @@ use crate::{
 #[derive(Default)]
 pub(super) struct RegionData {
     pub list: Vec<Residue>,
-    pub protein_atoms: usize,
+    pub indices: Vec<usize>,
     pub evidence: BTreeSet<usize>,
 }
 
 impl Window {
     pub(super) fn regions(&mut self, state: &State, data: &RegionData, ui: &mut Ui) {
         let s = &mut self.settings;
-        if !section_header(ui, "4   Moveable residues", |ui, open| {
+        let list = &data.list;
+        let mut ligand_count = 0;
+        let mut names = Vec::new();
+        for &i in &self.ligands {
+            let Some(m) = state.ligands.get(i) else {
+                continue;
+            };
+
+            ligand_count += m.common.atoms.len();
+            names.push(mol_name(state, &(MolType::Ligand, i, &m.common)));
+        }
+
+        let valid = names.len() == self.ligands.len();
+        let open = section_header(ui, "4   Moveable residues", |ui, open| {
             if open
                 && let Some(base) = &self.reference
                 && !base.settings.water
@@ -39,7 +52,24 @@ impl Window {
                 s.exclude.clear();
                 s.quantum = base.signature.quantum.iter().cloned().collect();
             }
-        }) {
+
+            if !valid {
+                ui.colored_label(COLOR_AMBER, "Choose the reactants again in Complex.");
+            } else if !list.is_empty() && ligand_count > 0 {
+                let ligands = names.join(" + ");
+                ui.vertical(|ui| {
+                    let qm: Vec<_> = list.iter().filter(|r| s.quantum.contains(&r.key)).collect();
+                    let atoms = ligand_count + qm.iter().map(|r| r.side.len()).sum::<usize>();
+                    summary("QM", &ligands, &qm, atoms, "side chain", ui);
+
+                    let active: Vec<_> = list.iter().filter(|r| s.movable(r)).collect();
+                    let atoms = ligand_count + active.iter().map(|r| r.whole.len()).sum::<usize>();
+                    summary("Active", &ligands, &active, atoms, "residue", ui);
+                });
+            }
+        });
+
+        if !open || !valid {
             return;
         }
 
@@ -47,19 +77,6 @@ impl Window {
             "All reactant ligands are in both regions. Active atoms can move during optimization. \
              A QM side chain keeps its whole residue active.",
         );
-
-        let list = &data.list;
-        let mut ligand_count = 0;
-        let mut names = Vec::new();
-        for &i in &self.ligands {
-            let Some(m) = state.ligands.get(i) else {
-                ui.colored_label(COLOR_AMBER, "Choose the reactants again in Complex.");
-                return;
-            };
-
-            ligand_count += m.common.atoms.len();
-            names.push(mol_name(state, &(MolType::Ligand, i, &m.common)));
-        }
 
         let missing = s
             .include
@@ -90,7 +107,6 @@ impl Window {
             return;
         }
 
-        let ligands = names.join(" + ");
         let catalytic = list.iter().filter(|r| r.catalytic()).count();
 
         Frame::group(ui.style()).show(ui, |ui| {
@@ -116,20 +132,12 @@ impl Window {
                     }
                 }
             });
-
-            let qm: Vec<_> = list.iter().filter(|r| s.quantum.contains(&r.key)).collect();
-            let atoms = ligand_count + qm.iter().map(|r| r.side.len()).sum::<usize>();
-            summary(&ligands, &qm, atoms, "side chain", ui);
         });
 
         let mut show_editor = false;
         Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             show_editor = active_controls(s, catalytic, ui);
-
-            let active: Vec<_> = list.iter().filter(|r| s.movable(r)).collect();
-            let atoms = ligand_count + active.iter().map(|r| r.whole.len()).sum::<usize>();
-            summary(&ligands, &active, atoms, "residue", ui);
         });
 
         CollapsingHeader::new("Edit individual residues")
@@ -145,7 +153,7 @@ impl Window {
                 return;
             }
 
-            let first = data.protein_atoms;
+            let first = data.indices.len();
             let (qm, active) = s.region_atoms(list, first..first + ligand_count);
             ui.weak("Indices start at 0 in the prepared geometry.");
             ui.monospace(format!("QMAtoms {{{}}} end", ranges(qm)));
@@ -227,9 +235,16 @@ fn active_controls(s: &mut Settings, catalytic: usize, ui: &mut Ui) -> bool {
     show_editor
 }
 
-fn summary(ligands: &str, residues: &[&Residue], atoms: usize, unit: &str, ui: &mut Ui) {
+fn summary(
+    region: &str,
+    ligands: &str,
+    residues: &[&Residue],
+    atoms: usize,
+    unit: &str,
+    ui: &mut Ui,
+) {
     let count = residues.len();
-    let mut text = format!("{atoms} atoms · {ligands}");
+    let mut text = format!("{region}: {atoms} atoms · {ligands}");
     if count > 0 {
         let plural = if count == 1 { "" } else { "s" };
         text.push_str(&format!(" + {count} {unit}{plural}"));

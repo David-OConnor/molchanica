@@ -61,7 +61,7 @@ impl Default for Settings {
             charge: 0,
             ligand_charge: 0,
             multiplicity: 1,
-            steps: crate::quantum_chem::orca::ScanCoord::default().steps,
+            steps: 25,
             cores: crate::quantum_chem::default_threads(),
             water: false,
             dft: false,

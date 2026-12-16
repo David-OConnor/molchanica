@@ -15,7 +15,7 @@ use crate::{
     quantum_chem::orca::qmmm,
     state::State,
     ui::{
-        COLOR_ACTION, COLOR_AMBER,
+        COLOR_ACTION, COLOR_ACTIVE, COLOR_AMBER,
         popup::{
             binding,
             move_to::{self, Target},
@@ -246,15 +246,44 @@ impl Window {
         redraw: &mut RedrawFlags,
         ui: &mut Ui,
     ) {
+        let previous = self.ligands.clone();
+        self.ligands.retain(|&i| i < state.ligands.len());
+
         let open = section_header(ui, "1   Complex", |ui, open| {
             if open {
                 ui.selectable_value(&mut self.settings.water, false, "Protein pocket");
                 ui.selectable_value(&mut self.settings.water, true, "Water / free");
             }
+
+            let mut parts = Vec::new();
+            if self.settings.water {
+                if !open {
+                    parts.push("Water / free".into());
+                }
+            } else if let Some(p) = state.peptides.get(self.protein) {
+                let name = mol_name(state, &(MolType::Peptide, self.protein, &p.common));
+                parts.push(format!("Enzyme: {name}"));
+            }
+
+            if !self.ligands.is_empty() {
+                let label = if self.ligands.len() == 1 {
+                    "Ligand"
+                } else {
+                    "Ligands"
+                };
+                let names = self
+                    .ligands
+                    .iter()
+                    .map(|&i| ligand_name(state, i))
+                    .collect::<Vec<_>>();
+                parts.push(format!("{label}: {}", names.join(" + ")));
+            }
+
+            if !parts.is_empty() {
+                ui.colored_label(COLOR_ACTIVE, parts.join(". "));
+            }
         });
 
-        let previous = self.ligands.clone();
-        self.ligands.retain(|&i| i < state.ligands.len());
         if open {
             if !self.settings.water {
                 ui.label("Selects the enzyme and ligand, and positions the ligand in the catalytic site.");
@@ -283,6 +312,7 @@ impl Window {
                         } else {
                             *entry = None;
                             change.end.clear();
+                            change.product_distance = None;
                         }
                     }
                 }
