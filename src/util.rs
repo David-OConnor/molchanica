@@ -751,6 +751,7 @@ pub fn close_mol(
     }
 
     state.ui.mol_picker.on_close(mol_type, i);
+    state.ui.binding.on_close(mol_type, i);
     redraw.set(mol_type);
 
     if let Some((orbit_mol_type, orbit_i)) = &state.volatile.orbit_center

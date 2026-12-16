@@ -256,10 +256,15 @@ impl Window {
         let previous = self.ligands.clone();
         self.ligands.retain(|&i| i < state.ligands.len());
         if open {
+            if !self.settings.water {
+                ui.label("Selects the enzyme and ligand, and positions the ligand in the catalytic site.");
+            }
+
             self.molecule_pickers(state, ui);
         }
 
         if previous != self.ligands {
+            self.comparison = None;
             self.placement.placed = false;
             self.placement.slot = self
                 .placement
@@ -341,7 +346,7 @@ impl Window {
                     visible && ligand.is_some(),
                     Button::new("Find a binding site with Boltz-2"),
                 )
-                .on_hover_text("Open Binding with this ligand and one visible protein chain.")
+                .on_hover_text("Open Binding with this ligand and the visible protein chains.")
                 .on_disabled_hover_text("Choose a ligand and show a protein chain.")
                 .clicked()
                 && let Some(i) = ligand

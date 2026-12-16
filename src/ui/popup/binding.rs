@@ -1,6 +1,7 @@
 //! Practical binding workflows over loaded structures, with a prepared Boltz-2 runner.
 
 use std::{
+    collections::{BTreeSet, HashMap},
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::Duration,
@@ -12,22 +13,42 @@ use mol_defs::molecules::{MolGenericRef, MolType};
 
 use super::{
     flex_lists::PageLists,
+    protein_res_management::{ChainAction, chain_buttons},
     tool_runner::{Compute, ToolWindow},
 };
 use crate::{
     drug_design::binding::{self, PoseReport, PredictionOptions, PredictionRequest},
     external_tools::remote::ComputeTarget,
-    selection::{MoleculeAtoms, Selection, expression},
+    selection::{MoleculeAtoms, Selection},
     state::State,
     superposition,
     util::{RedrawFlags, handle_err},
 };
 
+// Only a new picker may default to the first object.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Choice {
+    #[default]
+    Initial,
+    Selected(usize),
+    Closed,
+}
+
+impl Choice {
+    fn index(self, count: usize) -> Option<usize> {
+        match self {
+            Self::Initial if count > 0 => Some(0),
+            Self::Selected(i) if i < count => Some(i),
+            _ => None,
+        }
+    }
+}
+
 pub struct BindingUi {
-    protein: String,
-    ligand: String,
-    chain: Option<usize>,
-    smiles: String,
+    protein: Choice,
+    ligand: Choice,
+    chains: BTreeSet<Option<usize>>,
+    ligand_input: String,
     residue_filter: String,
     pocket: Vec<usize>,
     pocket_source: Option<u64>,
@@ -41,10 +62,10 @@ pub struct BindingUi {
 impl Default for BindingUi {
     fn default() -> Self {
         Self {
-            protein: String::new(),
-            ligand: String::new(),
-            chain: None,
-            smiles: String::new(),
+            protein: Choice::Initial,
+            ligand: Choice::Initial,
+            chains: BTreeSet::new(),
+            ligand_input: String::new(),
             residue_filter: String::new(),
             pocket: Vec::new(),
             pocket_source: None,
@@ -54,6 +75,48 @@ impl Default for BindingUi {
             message: String::new(),
             runner: ToolWindow::for_binding(),
         }
+    }
+}
+
+impl BindingUi {
+    pub(super) fn pair(&self, state: &State) -> Option<(usize, usize)> {
+        Some((
+            self.protein.index(state.peptides.len())?,
+            self.ligand.index(state.ligands.len())?,
+        ))
+    }
+
+    fn clear_site(&mut self) {
+        self.pocket.clear();
+        self.pocket_source = None;
+        self.message.clear();
+        self.pending = None;
+        self.report = None;
+    }
+
+    pub(crate) fn on_close(&mut self, kind: MolType, i: usize) {
+        let choice = match kind {
+            MolType::Peptide => &mut self.protein,
+            MolType::Ligand => &mut self.ligand,
+            _ => return,
+        };
+
+        if let Choice::Selected(selected) = choice {
+            if *selected == i {
+                *choice = Choice::Closed;
+                self.clear_site();
+            } else if *selected > i {
+                *selected -= 1;
+            }
+        }
+    }
+
+    pub(crate) fn reset_inputs(&mut self) {
+        self.protein = Choice::Initial;
+        self.ligand = Choice::Initial;
+        self.chains.clear();
+        self.ligand_input.clear();
+        self.clear_site();
     }
 }
 
@@ -89,86 +152,146 @@ pub(super) fn open_for_complex(
 ) -> Result<(), String> {
     let p = state.peptides.get(protein).ok_or("Choose a protein.")?;
     let l = state.ligands.get(ligand).ok_or("Choose a ligand.")?;
-    let chains = superposition::protein::chains(p);
-    let visible = |i: Option<usize>| i.is_none_or(|i| p.chains.get(i).is_some_and(|c| c.visible));
-    let protein_key = expression::object_key(&MolGenericRef::Peptide(p));
-    let ligand_key = expression::object_key(&MolGenericRef::Small(l));
     let editor = &mut state.ui.binding;
-    if !editor.runner.busy() {
-        let chain = chains
-            .iter()
-            .filter(|(i, _)| visible(*i))
-            .min_by_key(|(i, _)| editor.protein != protein_key || *i != editor.chain)
-            .ok_or("Show a protein chain with Cα atoms before opening Binding.")?
-            .0;
-
-        if editor.protein != protein_key || editor.ligand != ligand_key || editor.chain != chain {
-            editor.pocket.clear();
-            editor.pocket_source = None;
-        }
-        if editor.ligand != ligand_key {
-            editor.smiles = l.get_smiles().unwrap_or("").into();
-        }
-
-        editor.protein = protein_key;
-        editor.ligand = ligand_key;
-        editor.chain = chain;
+    if editor.runner.busy() {
+        return Err("Wait for the current Binding job to finish.".into());
     }
 
+    let visible: BTreeSet<_> = superposition::protein::chains(p)
+        .into_iter()
+        .map(|(i, _)| i)
+        .filter(|i| i.is_none_or(|i| p.chains.get(i).is_some_and(|c| c.visible)))
+        .collect();
+    if visible.is_empty() {
+        return Err("Show a protein chain with Cα atoms before opening Binding.".into());
+    }
+
+    if editor.protein != Choice::Selected(protein)
+        || editor.chains != visible
+        || editor.ligand != Choice::Selected(ligand)
+    {
+        editor.clear_site();
+    }
+
+    if editor.ligand != Choice::Selected(ligand) {
+        editor.ligand_input = l.get_smiles().unwrap_or("").into();
+    }
+
+    editor.protein = Choice::Selected(protein);
+    editor.ligand = Choice::Selected(ligand);
+    editor.chains = visible;
     state.ui.popup.protein_tools_tab = super::ProteinToolsTab::Binding;
     state.ui.popup.protein_tools = true;
+    state.ui.popup.focus_window = Some(egui::Id::unique("protein_tools"));
 
     Ok(())
 }
 
-fn object_picker(state: &State, key: &mut String, protein: bool, ui: &mut Ui) -> Option<usize> {
-    let objects: Vec<_> = expression::objects(state)
-        .into_iter()
-        .filter(|(kind, _, _)| {
-            *kind
-                == if protein {
-                    MolType::Peptide
-                } else {
-                    MolType::Ligand
-                }
-        })
-        .collect();
-    let label = if protein { "Protein" } else { "Ligand" };
-    // Only initialize an empty picker; never retarget a selection whose object was closed.
-    if key.is_empty()
-        && let Some((_, _, mol)) = objects.first()
-    {
-        *key = expression::object_key(mol);
+fn object_picker<'a>(
+    ui: &mut Ui,
+    label: &str,
+    choice: &mut Choice,
+    objects: impl Iterator<Item = MolGenericRef<'a>>,
+) -> Option<usize> {
+    let names: Vec<_> = objects.map(|mol| mol.name().into_owned()).collect();
+    let mut counts = HashMap::new();
+    for name in &names {
+        *counts.entry(name).or_insert(0) += 1;
     }
-    let matches: Vec<_> = objects
-        .iter()
-        .filter(|(_, _, mol)| expression::object_key(mol) == *key)
-        .collect();
-    let selected = if matches.len() == 1 {
-        matches[0].2.name().into_owned()
-    } else {
-        format!("Choose {label}…")
+
+    let name = |i: usize| {
+        if counts[&names[i]] > 1 || names[i].is_empty() {
+            format!("{} (#{})", names[i], i + 1)
+        } else {
+            names[i].clone()
+        }
     };
+
+    let mut current = choice.index(names.len());
+    let selected = current
+        .map(name)
+        .unwrap_or_else(|| format!("Choose {label}…"));
+
     ui.horizontal(|ui| {
         ui.label(label);
         ComboBox::from_id_salt(label)
             .selected_text(selected)
             .show_ui(ui, |ui| {
-                for (_, _, mol) in &objects {
-                    ui.selectable_value(key, expression::object_key(mol), mol.name().as_ref());
+                for i in 0..names.len() {
+                    ui.selectable_value(&mut current, Some(i), name(i));
                 }
             });
     });
-    let mut indices = objects
-        .iter()
-        .filter(|(_, _, mol)| expression::object_key(mol) == *key)
-        .map(|(_, index, _)| *index);
-    let index = indices.next();
-    if indices.next().is_some() {
-        ui.colored_label(Color32::ORANGE, "These objects have the same identifier. Give them distinct source paths or identifiers.");
-        return None;
+
+    if let Some(i) = current {
+        *choice = Choice::Selected(i);
     }
-    index
+
+    current
+}
+
+fn inputs(editor: &mut BindingUi, state: &State, ui: &mut Ui) -> Option<(usize, usize)> {
+    let old_protein = editor.protein;
+    let old_ligand = editor.ligand;
+    let old_chains = editor.chains.clone();
+
+    let protein = object_picker(
+        ui,
+        "Protein",
+        &mut editor.protein,
+        state.peptides.iter().map(MolGenericRef::Peptide),
+    );
+    let ligand = object_picker(
+        ui,
+        "Ligand",
+        &mut editor.ligand,
+        state.ligands.iter().map(MolGenericRef::Small),
+    );
+
+    if old_ligand != editor.ligand {
+        editor.ligand_input = ligand
+            .and_then(|i| state.ligands[i].get_smiles())
+            .unwrap_or("")
+            .into();
+    }
+
+    if let Some(i) = protein {
+        let p = &state.peptides[i];
+        let chains = superposition::protein::chains(p);
+        let selected = &mut editor.chains;
+        if old_protein != editor.protein {
+            selected.clear();
+            if let Some((chain, _)) = chains
+                .iter()
+                .find(|(i, _)| i.is_none_or(|i| p.chains.get(i).is_some_and(|c| c.visible)))
+                .or_else(|| chains.first())
+            {
+                selected.insert(*chain);
+            }
+        }
+
+        selected.retain(|i| chains.iter().any(|(id, _)| id == i));
+        let buttons = chains
+            .iter()
+            .map(|(id, name)| (name.as_str(), selected.contains(id)));
+        match chain_buttons(ui, "Protein chains", buttons) {
+            Some(ChainAction::SetAll(true)) => selected.extend(chains.iter().map(|c| c.0)),
+            Some(ChainAction::SetAll(false)) => selected.clear(),
+            Some(ChainAction::Toggle(i)) => {
+                let id = chains[i].0;
+                if !selected.remove(&id) {
+                    selected.insert(id);
+                }
+            }
+            None => (),
+        }
+    }
+
+    if old_protein != editor.protein || old_ligand != editor.ligand || old_chains != editor.chains {
+        editor.clear_site();
+    }
+
+    protein.zip(ligand)
 }
 
 fn select_atoms(
@@ -208,6 +331,7 @@ fn select_atoms(
             }
         }
     }
+
     protein_atoms.sort_unstable();
     protein_atoms.dedup();
     ligand_atoms.sort_unstable();
@@ -236,67 +360,28 @@ pub(super) fn editor(
     updates: &mut EngineUpdates,
 ) {
     let mut editor = std::mem::take(&mut state.ui.binding);
+
     ui.heading("Protein–ligand binding");
     ui.label("Assess a displayed pose, or predict a new complex and its affinity.");
-    let old_protein = editor.protein.clone();
-    let old_ligand = editor.ligand.clone();
-    let old_chain = editor.chain;
-    let mut protein_i = None;
-    let mut ligand_i = None;
-    ui.add_enabled_ui(!editor.runner.busy(), |ui| {
-        protein_i = object_picker(state, &mut editor.protein, true, ui);
-        ligand_i = object_picker(state, &mut editor.ligand, false, ui);
-        if old_protein != editor.protein {
-            editor.chain = protein_i
-                .and_then(|i| {
-                    superposition::protein::chains(&state.peptides[i])
-                        .first()
-                        .map(|c| c.0)
-                })
-                .flatten();
-        }
-        if old_ligand != editor.ligand {
-            editor.smiles = ligand_i
-                .and_then(|i| state.ligands[i].get_smiles())
-                .unwrap_or("")
-                .into();
-        }
-        if let Some(i) = protein_i {
-            let chains = superposition::protein::chains(&state.peptides[i]);
-            if editor.chain.is_none() && !chains.iter().any(|c| c.0.is_none()) {
-                editor.chain = chains.first().and_then(|c| c.0);
-            }
-            let selected = chains
-                .iter()
-                .find(|c| c.0 == editor.chain)
-                .map(|c| c.1.as_str())
-                .unwrap_or("Choose chain…");
-            ComboBox::from_id_salt("binding_chain")
-                .selected_text(selected)
-                .show_ui(ui, |ui| {
-                    for (chain, label) in chains {
-                        ui.selectable_value(&mut editor.chain, chain, label);
-                    }
-                });
-        }
-    });
-    if old_protein != editor.protein || old_chain != editor.chain || old_ligand != editor.ligand {
-        editor.pocket.clear();
-        editor.pocket_source = None;
-    }
+    let pair = ui
+        .add_enabled_ui(!editor.runner.busy(), |ui| inputs(&mut editor, state, ui))
+        .inner;
 
-    let load;
-    if let (Some(protein_i), Some(ligand_i)) = (protein_i, ligand_i) {
+    let selected = pair.filter(|_| !editor.chains.is_empty());
+    let mut report_current = false;
+    let mut ready = false;
+    if let Some((protein_i, ligand_i)) = selected {
         let protein = &state.peptides[protein_i];
         let ligand = &state.ligands[ligand_i];
-        let current = binding::fingerprint(protein, &ligand.common, editor.chain);
-        let report_current = editor
+        let current = binding::fingerprint(protein, &ligand.common, &editor.chains);
+        report_current = editor
             .report
             .as_ref()
             .is_some_and(|r| r.fingerprint == current);
+
         ui.separator();
         ui.strong("1. Is the displayed pose geometrically plausible?");
-        ui.small("Selected chain only. Heavy-atom contacts ≤4 Å; clashes have >0.8 Å van der Waals overlap. Waters, cofactors, and other chains are excluded.");
+        ui.small("Selected chains only. Heavy-atom contacts ≤4 Å. Clashes have >0.8 Å van der Waals overlap. Waters and cofactors are excluded.");
         if ui
             .add_enabled(
                 editor.pending.is_none(),
@@ -306,14 +391,14 @@ pub(super) fn editor(
         {
             let protein = protein.clone();
             let ligand = ligand.common.clone();
-            let chain = editor.chain;
+            let chains = editor.chains.clone();
             let context = ui.ctx().clone();
             let (tx, rx) = mpsc::channel();
             editor.pending = Some(rx);
             editor.report = None;
             editor.message.clear();
             thread::spawn(move || {
-                let _ = tx.send(binding::assess_pose(&protein, &ligand, chain));
+                let _ = tx.send(binding::assess_pose(&protein, &ligand, &chains));
                 context.request_repaint();
             });
         }
@@ -402,41 +487,50 @@ pub(super) fn editor(
 
         ui.separator();
         ui.strong("2. Where could it bind, and how strongly?");
-        ui.label("Boltz-2 generates a new complex from the selected chain and ligand SMILES. Its affinity estimate belongs to that generated complex.");
+        ui.label("Boltz-2 predicts a new complex and estimates affinity for its highest-ranked structure.");
         ui.add_enabled_ui(!editor.runner.busy(), |ui| {
-            ui.label("Ligand SMILES (review stereochemistry and protonation)");
-            ui.add(TextEdit::singleline(&mut editor.smiles).desired_width(f32::INFINITY));
-            ui.small("The prediction uses this SMILES. The pose check uses the loaded ligand's coordinates.");
-            ui.small("Boltz affinity supports small molecules up to 128 atoms after RDKit RemoveHs; its training domain mainly covers ligands up to 56 atoms.");
-            ui.horizontal(|ui| {
-                if ui.button("Use ligand's stored SMILES").clicked() {
-                    editor.smiles = ligand.get_smiles().unwrap_or("").into();
+            ui.label("Ligand SMILES or CCD code");
+            ui.add(TextEdit::singleline(&mut editor.ligand_input).desired_width(f32::INFINITY)
+                .hint_text("Enter SMILES or a code such as CCD_ATP"));
+            ui.small("Check stereochemistry and protonation. Only the pose check uses the displayed ligand coordinates.");
+            ui.small("Boltz allows up to 128 atoms after RDKit RemoveHs. Ligands over 56 atoms exceed its training range.");
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(ligand.get_smiles().is_some(), egui::Button::new("Use ligand's stored SMILES"))
+                    .on_disabled_hover_text("This ligand has no stored SMILES.").clicked() {
+                    editor.ligand_input = ligand.get_smiles().unwrap_or("").into();
                 }
+
                 ui.label("Job name");
                 ui.text_edit_singleline(&mut editor.options.job_name);
             });
-            ui.checkbox(&mut editor.options.use_template, "Use displayed protein chain as a structural template");
-            if editor.options.use_template && state.to_save.compute_target == ComputeTarget::Remote {
-                ui.colored_label(Color32::ORANGE, "Remote runs don't send the template; Boltz-2 predicts the chain from its sequence.");
+
+            let remote = state.to_save.compute_target == ComputeTarget::Remote;
+            if remote {
+                ui.small("Remote runs use sequences only. The displayed protein coordinates stay local.");
+            } else {
+                ui.checkbox(&mut editor.options.use_template, "Use displayed protein coordinates as a template");
             }
-            ui.small("Only observed amino-acid residues are included. Missing residues are omitted; other chains and cofactors require the advanced structure-prediction form.");
-            egui::CollapsingHeader::new("Review protein sequence and residue mapping").show(ui, |ui| {
-                let residues = binding::chain_residues(protein, editor.chain);
-                ui.label(format!("{} observed residues → Boltz chain A; ligand → Boltz chain B", residues.len()));
-                let sequence: String = residues.iter().filter_map(|&r| {
-                    match protein.residues[r].res_type {
-                        bio_files::ResidueType::AminoAcid(aa) => Some(aa.to_str(na_seq::AaIdent::OneLetter)),
-                        _ => None,
-                    }
-                }).collect();
-                ui.add(TextEdit::multiline(&mut sequence.as_str()).desired_rows(3).desired_width(f32::INFINITY));
+            ui.small("Only observed amino acids in the selected chains are included. Missing residues and cofactors are omitted.");
+
+            egui::CollapsingHeader::new("Review protein sequences and residue mapping").show(ui, |ui| {
+                let chains = binding::receptor_chains(protein, &editor.chains);
+                ui.label(format!("Ligand → Boltz chain {}", binding::chain_id(chains.len())));
+                for chain in &chains {
+                    ui.label(format!("{} → Boltz chain {} · {} residues",
+                        binding::chain_label(protein, chain.source), chain.id, chain.residues.len()));
+                    ui.add(TextEdit::multiline(&mut chain.sequence.as_str()).desired_rows(3).desired_width(f32::INFINITY));
+                }
+
                 lists.show(ui, "binding_residue_mapping", 120., |ui| {
-                    for (position, &r) in residues.iter().enumerate() {
-                        ui.label(format!("{} → A:{}", binding::residue_label(protein, r), position + 1));
+                    for chain in &chains {
+                        for (position, &r) in chain.residues.iter().enumerate() {
+                            ui.label(format!("{} → {}:{}", binding::residue_label(protein, r), chain.id, position + 1));
+                        }
                     }
                 });
             });
-            ui.checkbox(&mut editor.options.use_msa_server, "Generate an MSA using the public ColabFold server (sends this protein sequence)");
+
+            ui.checkbox(&mut editor.options.use_msa_server, "Generate an MSA using the public ColabFold server (sends protein sequences)");
             if !editor.options.use_msa_server {
                 ui.small("Single-sequence mode: no sequence is sent to an MSA server; prediction accuracy may be lower.");
             }
@@ -449,7 +543,16 @@ pub(super) fn editor(
                 ui.label("Seed");
                 ui.add(DragValue::new(&mut editor.options.seed));
             });
-            egui::CollapsingHeader::new(format!("Optional binding-site guidance · {} residues", editor.pocket.len())).show(ui, |ui| {
+
+            egui::CollapsingHeader::new("Affinity options").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Sampling steps");
+                    ui.add(DragValue::new(&mut editor.options.affinity_steps).range(1..=1000));
+                });
+                ui.checkbox(&mut editor.options.affinity_mw_correction, "Apply molecular-weight correction to affinity");
+            });
+
+            egui::CollapsingHeader::new(format!("Optional binding-site guidance · {} residues", editor.pocket.len())).id_salt("binding_site").show(ui, |ui| {
                 ui.label("Leave empty to predict without a specified site, or choose residues to guide the ligand toward a site.");
                 ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(report_current, egui::Button::new("Use current-pose contacts")).clicked() {
@@ -463,14 +566,18 @@ pub(super) fn editor(
                     ui.label("Pocket distance (Å)");
                     ui.add(DragValue::new(&mut editor.options.pocket_distance).range(4.0..=20.0));
                 });
-                ui.add(TextEdit::singleline(&mut editor.residue_filter).hint_text("Filter residue name or number"));
+
+                ui.checkbox(&mut editor.options.force_pocket, "Enforce pocket distances with a potential");
+                ui.add(TextEdit::singleline(&mut editor.residue_filter).hint_text("Filter chain, residue name or number"));
                 let filter = editor.residue_filter.to_ascii_lowercase();
                 lists.show(ui, "binding_residues", 150., |ui| {
-                    for r in binding::chain_residues(protein, editor.chain) {
+                    let chains = binding::receptor_chains(protein, &editor.chains);
+                    for r in chains.into_iter().flat_map(|chain| chain.residues) {
                         let label = binding::residue_label(protein, r);
                         if !label.to_ascii_lowercase().contains(&filter) {
                             continue;
                         }
+
                         let mut selected = editor.pocket.contains(&r);
                         if ui.checkbox(&mut selected, label).changed() {
                             if selected { editor.pocket.push(r); } else { editor.pocket.retain(|&i| i != r); }
@@ -480,46 +587,22 @@ pub(super) fn editor(
                 });
             });
         });
+
         let stale_site = !editor.pocket.is_empty() && editor.pocket_source != Some(current);
         if stale_site {
             ui.colored_label(Color32::ORANGE, "Site guidance is stale. Clear it or choose residues again after changing the inputs.");
         }
+
         ui.hyperlink_to(
             "Boltz-2 input and output definitions",
             "https://github.com/jwohlwend/boltz/blob/main/docs/prediction.md",
         );
-        let compute = Compute {
-            target: state.to_save.compute_target,
-            token: &state.to_save.athanor_api_token,
-            adapter: scene.adapter_info.as_ref(),
-        };
-        load = editor.runner.binding_controls(
-            &state.volatile.ongoing_computations,
-            &compute,
-            lists,
-            ui,
-            || {
-                if stale_site {
-                    return Err(
-                        "Refresh or clear the stale binding-site guidance before predicting."
-                            .into(),
-                    );
-                }
-                let mut request = PredictionRequest::new(
-                    protein,
-                    &ligand.common,
-                    editor.chain,
-                    &editor.smiles,
-                    &editor.pocket,
-                    &editor.options,
-                )?;
-                if report_current {
-                    request.provenance["pose_report"] =
-                        serde_json::to_value(&editor.report).map_err(|e| e.to_string())?;
-                }
-                Ok(request)
-            },
-        );
+
+        if editor.ligand_input.trim().is_empty() {
+            ui.label("Enter ligand SMILES or a CCD code to enable prediction.");
+        }
+
+        ready = !editor.ligand_input.trim().is_empty() && !stale_site;
 
         if let Some(report) = &editor.report {
             if let Some(residues) = select_residues {
@@ -536,25 +619,50 @@ pub(super) fn editor(
                 redraw.ligand = true;
             }
         }
-    } else {
+    } else if pair.is_some() {
+        ui.label("Select at least one protein chain with Cα atoms.");
+    } else if state.peptides.is_empty() || state.ligands.is_empty() {
         ui.label("Open a protein and a small molecule to start a binding workflow.");
-        // Saved results remain accessible even after input objects have been closed.
-        let compute = Compute {
-            target: state.to_save.compute_target,
-            token: &state.to_save.athanor_api_token,
-            adapter: scene.adapter_info.as_ref(),
-        };
-        load = editor.runner.binding_controls(
-            &state.volatile.ongoing_computations,
-            &compute,
-            lists,
-            ui,
-            || Err("Choose an open protein and ligand before predicting.".into()),
-        );
+    } else {
+        ui.label("Choose a protein and a ligand.");
     }
+
+    // Saved runs remain accessible when their inputs are closed.
+    let compute = Compute {
+        target: state.to_save.compute_target,
+        token: &state.to_save.athanor_api_token,
+        adapter: scene.adapter_info.as_ref(),
+    };
+    let load = editor.runner.binding_controls(
+        &state.volatile.ongoing_computations,
+        &compute,
+        lists,
+        ui,
+        ready,
+        || {
+            let (protein, ligand) = selected.ok_or("Choose a protein, chain and ligand.")?;
+            let mut request = PredictionRequest::new(
+                &state.peptides[protein],
+                &state.ligands[ligand].common,
+                &editor.chains,
+                &editor.ligand_input,
+                &editor.pocket,
+                &editor.options,
+                compute.target,
+            )?;
+            if report_current {
+                request.provenance["pose_report"] =
+                    serde_json::to_value(&editor.report).map_err(|e| e.to_string())?;
+            }
+
+            Ok(request)
+        },
+    );
+
     if !editor.message.is_empty() {
         ui.colored_label(Color32::ORANGE, &editor.message);
     }
+
     state.ui.binding = editor;
     if let Some(path) = load
         && let Err(error) = state.open_file(&path, scene, updates)

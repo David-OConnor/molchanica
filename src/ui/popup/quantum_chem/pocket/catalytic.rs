@@ -6,7 +6,7 @@ use egui::{Button, DragValue, RichText, ScrollArea, TextWrapMode, Ui};
 use mol_defs::molecules::{MolType, peptide::MoleculePeptide};
 use na_seq::Element;
 
-use super::{Window, complex::protein_atom, section_header};
+use super::{Window, regions::RegionData, section_header};
 use crate::{
     quantum_chem::pocket::{self, Residue},
     reactions::{Entry, McsaEntry, Query, ReactionsState, mcsa_residue_matches},
@@ -41,14 +41,13 @@ impl Default for Controls {
 }
 
 fn catalytic_header(marked: &[&Residue], ui: &mut Ui) -> bool {
-    section_header(ui, "2   Catalytic residues", |ui, _| {
+    let open = section_header(ui, "2   Catalytic residues", |ui, _| {
         if marked.is_empty() {
             ui.colored_label(COLOR_AMBER, "0 catalytic residues selected");
             return;
         }
 
         let count = marked.len();
-        let noun = if count == 1 { "residue" } else { "residues" };
         let names = marked
             .iter()
             .map(|r| r.name.as_str())
@@ -56,7 +55,16 @@ fn catalytic_header(marked: &[&Residue], ui: &mut Ui) -> bool {
             .join(", ");
 
         ui.colored_label(COLOR_ACTIVE, format!("{count} selected: {names}"));
-    })
+    });
+
+    if open {
+        ui.label(
+            "Marks the residues involved in catalysis. In section 4, you can let them move \
+             and choose individual side chains for the QM region.",
+        );
+    }
+
+    open
 }
 
 impl Window {
@@ -65,14 +73,13 @@ impl Window {
         state: &mut State,
         redraw: &mut RedrawFlags,
         ui: &mut Ui,
-    ) -> (Vec<Residue>, BTreeSet<usize>) {
-        let mut evidence = BTreeSet::new();
+    ) -> RegionData {
         let Some(p) = state.peptides.get(self.protein) else {
             if catalytic_header(&[], ui) {
                 ui.weak("Select a protein in Complex.");
             }
 
-            return (Vec::new(), evidence);
+            return RegionData::default();
         };
 
         let mut ligand_atoms = Vec::new();
@@ -101,31 +108,40 @@ impl Window {
             ligand_atoms.clear();
         }
 
-        let ids =
-            visible_indices(state, (MolType::Peptide, self.protein, &p.common)).collect::<Vec<_>>();
-        let mut list = pocket::residues(p, &ids, &ligand_atoms);
-        list.retain(|r| !self.placement.omits(r.index));
+        // Omit before numbering so the ORCA preview uses the prepared atom order.
+        let ids = visible_indices(state, (MolType::Peptide, self.protein, &p.common))
+            .filter(|&i| {
+                !p.common.atoms[i]
+                    .residue
+                    .is_some_and(|r| self.placement.omits(r))
+            })
+            .collect::<Vec<_>>();
+        let mut data = RegionData {
+            list: pocket::residues(p, &ids, &ligand_atoms),
+            protein_atoms: ids.len(),
+            evidence: BTreeSet::new(),
+        };
+        let list = &mut data.list;
 
         let mut distances = vec![None; p.residues.len()];
-        for r in &list {
-            if p.residues[r.index]
-                .atoms
-                .iter()
-                .any(|&i| protein_atom(p, &p.common.atoms[i]))
-            {
+        for r in list.iter() {
+            if r.protein {
                 distances[r.index] = Some(r.distance);
             }
         }
 
-        let marked: Vec<_> = list
-            .iter()
-            .filter(|r| distances[r.index].is_some() && r.marked)
-            .collect();
+        let marked: Vec<_> = list.iter().filter(|r| r.catalytic()).collect();
         let controls = &mut self.catalytic;
         if !catalytic_header(&marked, ui) {
-            controls.folded_matches(p, &mut state.ui.reactions, &distances, &mut evidence, ui);
+            controls.folded_matches(
+                p,
+                &mut state.ui.reactions,
+                &distances,
+                &mut data.evidence,
+                ui,
+            );
 
-            return (list, evidence);
+            return data;
         }
 
         if let Err(message) = &pose
@@ -173,13 +189,13 @@ impl Window {
             p,
             &mut state.ui.reactions,
             &distances,
-            &mut evidence,
+            &mut data.evidence,
             redraw,
             ui,
         );
 
         if !marked.is_empty() {
-            ui.collapsing("Review marked residues on visible chains", |ui| {
+            ui.collapsing("Review catalytic residues on visible chains", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for r in marked {
                         if ui
@@ -195,11 +211,11 @@ impl Window {
             });
         }
 
-        for r in &mut list {
+        for r in list {
             r.marked = p.residues[r.index].active_site;
         }
 
-        (list, evidence)
+        data
     }
 }
 

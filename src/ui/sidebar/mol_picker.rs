@@ -636,6 +636,7 @@ fn convert_molecule(
 
     if old_type == MolType::Ligand {
         state.ui.mol_picker.remove_ligand_link(old_i);
+        state.ui.binding.on_close(old_type, old_i);
         for mol in &mut state.ligands {
             mol.common.copy_for_md = mol
                 .common

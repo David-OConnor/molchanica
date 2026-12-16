@@ -2,23 +2,26 @@
 //! Geometry, model confidence, and affinity remain separate results.
 
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::DefaultHasher},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::DefaultHasher},
     fs,
     hash::{Hash, Hasher},
     io,
+    path::Path,
 };
 
 use bio_files::ResidueType;
 use lin_alg::f64::Vec3;
-use mol_defs::molecules::{Chain, common::MoleculeCommon, peptide::MoleculePeptide};
+use mol_defs::{
+    mmcif_edit::{CifCategory, CifDoc, CifRow},
+    molecules::{common::MoleculeCommon, peptide::MoleculePeptide},
+};
 use na_seq::{AaIdent, Element};
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::external_tools::{
     RunControl, Tool,
-    pdb_write::{PdbWriteOptions, peptide_to_pdb},
-    remote,
+    remote::{self, ComputeTarget},
     shared_adapter::{self, AdapterResult},
     tool_form::FormContract,
 };
@@ -27,24 +30,67 @@ pub const CONTACT_DISTANCE: f64 = 4.;
 /// Conservative heavy-atom overlap screen, in Å.
 pub const CLASH_OVERLAP: f64 = 0.8;
 
-/// The same observed residues define the sequence, template, and pocket numbering.
-pub fn chain_residues(protein: &MoleculePeptide, chain: Option<usize>) -> Vec<usize> {
-    protein
-        .residues
+pub type Chains = BTreeSet<Option<usize>>;
+
+pub struct ReceptorChain {
+    pub source: Option<usize>,
+    pub id: String,
+    pub residues: Vec<usize>,
+    pub sequence: String,
+}
+
+pub fn chain_id(i: usize) -> String {
+    if i < 26 {
+        char::from(b'A' + i as u8).to_string()
+    } else {
+        format!("P{}", i + 1)
+    }
+}
+
+pub fn chain_label(protein: &MoleculePeptide, chain: Option<usize>) -> &str {
+    chain
+        .and_then(|i| protein.chains.get(i))
+        .map(|c| c.id.as_str())
+        .unwrap_or("Unassigned")
+}
+
+/// The preview, template and pocket constraints share this numbering.
+pub fn receptor_chains(protein: &MoleculePeptide, selected: &Chains) -> Vec<ReceptorChain> {
+    let mut chains: BTreeMap<_, _> = selected
         .iter()
         .enumerate()
-        .filter_map(|(i, residue)| {
-            (matches!(residue.res_type, ResidueType::AminoAcid(_))
-                && residue.atoms.iter().any(|&a| {
-                    protein
-                        .common
-                        .atoms
-                        .get(a)
-                        .is_some_and(|a| a.chain == chain)
-                }))
-            .then_some(i)
+        .map(|(i, &source)| {
+            (
+                source,
+                ReceptorChain {
+                    source,
+                    id: chain_id(i),
+                    residues: Vec::new(),
+                    sequence: String::new(),
+                },
+            )
         })
-        .collect()
+        .collect();
+
+    for (r, residue) in protein.residues.iter().enumerate() {
+        let ResidueType::AminoAcid(aa) = residue.res_type else {
+            continue;
+        };
+        let Some(atom) = residue
+            .atoms
+            .first()
+            .and_then(|&i| protein.common.atoms.get(i))
+        else {
+            continue;
+        };
+
+        if let Some(chain) = chains.get_mut(&atom.chain) {
+            chain.residues.push(r);
+            chain.sequence.push_str(&aa.to_str(AaIdent::OneLetter));
+        }
+    }
+
+    chains.into_values().collect()
 }
 
 pub fn residue_label(protein: &MoleculePeptide, residue: usize) -> String {
@@ -53,27 +99,44 @@ pub fn residue_label(protein: &MoleculePeptide, residue: usize) -> String {
         ResidueType::AminoAcid(aa) => aa.to_str(AaIdent::ThreeLetters).to_ascii_uppercase(),
         other => other.to_string(),
     };
-    format!("{name} {}", res.serial_number)
+    let chain = res
+        .atoms
+        .first()
+        .and_then(|&i| protein.common.atoms.get(i))
+        .and_then(|a| a.chain);
+
+    format!(
+        "{} {name} {}",
+        chain_label(protein, chain),
+        res.serial_number
+    )
 }
 
-fn validate_coordinates(mol: &MoleculeCommon) -> Result<(), String> {
+fn validate_coordinates(mol: &MoleculeCommon, selected: Option<&Chains>) -> Result<(), String> {
     if mol.is_2d {
         return Err("Generate or load a 3D conformer before assessing this pose.".into());
     }
     if mol.atoms.is_empty() || mol.atoms.len() != mol.atom_posits.len() {
         return Err("The molecule has missing atom coordinates.".into());
     }
+
+    let included = |i: usize| selected.is_none_or(|chains| chains.contains(&mol.atoms[i].chain));
+
     if mol
         .atom_posits
         .iter()
-        .any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite())
+        .enumerate()
+        .any(|(i, p)| included(i) && (!p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite()))
     {
         return Err("The molecule contains nonfinite atom coordinates.".into());
     }
+
     let mut alternatives = mol
         .atoms
         .iter()
-        .filter_map(|a| a.alt_conformation_id.as_deref())
+        .enumerate()
+        .filter(|(i, _)| included(*i))
+        .filter_map(|(_, a)| a.alt_conformation_id.as_deref())
         .filter(|id| !id.is_empty() && *id != "." && *id != "?")
         .collect::<Vec<_>>();
     alternatives.sort_unstable();
@@ -88,13 +151,9 @@ fn validate_coordinates(mol: &MoleculeCommon) -> Result<(), String> {
 }
 
 /// Track displayed coordinates and chemistry, including edits and rigid transforms.
-pub fn fingerprint(
-    protein: &MoleculePeptide,
-    ligand: &MoleculeCommon,
-    chain: Option<usize>,
-) -> u64 {
+pub fn fingerprint(protein: &MoleculePeptide, ligand: &MoleculeCommon, chains: &Chains) -> u64 {
     let mut hash = DefaultHasher::new();
-    chain.hash(&mut hash);
+    chains.hash(&mut hash);
     for mol in [&protein.common, ligand] {
         mol.ident.hash(&mut hash);
         mol.path.hash(&mut hash);
@@ -122,6 +181,7 @@ pub fn fingerprint(
         residue.res_type.to_string().hash(&mut hash);
         residue.atoms.hash(&mut hash);
     }
+
     hash.finish()
 }
 
@@ -145,7 +205,7 @@ pub struct Clash {
 pub struct PoseReport {
     pub protein_identifier: String,
     pub ligand_identifier: String,
-    pub chain_index: Option<usize>,
+    pub chain_indices: Chains,
     pub fingerprint: u64,
     pub contact_distance_a: f64,
     pub clash_overlap_a: f64,
@@ -162,19 +222,20 @@ pub struct PoseReport {
 pub fn assess_pose(
     protein: &MoleculePeptide,
     ligand: &MoleculeCommon,
-    chain: Option<usize>,
+    chains: &Chains,
 ) -> Result<PoseReport, String> {
-    validate_coordinates(&protein.common)?;
-    validate_coordinates(ligand)?;
-    let residues = chain_residues(protein, chain);
-    if residues.is_empty() {
-        return Err("Choose a chain with observed amino-acid residues.".into());
+    validate_coordinates(&protein.common, Some(chains))?;
+    validate_coordinates(ligand, None)?;
+    let receptor = receptor_chains(protein, chains);
+    if receptor.is_empty() || receptor.iter().any(|c| c.residues.is_empty()) {
+        return Err("Choose protein chains with observed amino-acid residues.".into());
     }
+
     let mut report = PoseReport {
         protein_identifier: protein.common.ident.clone(),
         ligand_identifier: ligand.ident.clone(),
-        chain_index: chain,
-        fingerprint: fingerprint(protein, ligand, chain),
+        chain_indices: chains.clone(),
+        fingerprint: fingerprint(protein, ligand, chains),
         contact_distance_a: CONTACT_DISTANCE,
         clash_overlap_a: CLASH_OVERLAP,
         ligand_heavy_atoms: 0,
@@ -191,14 +252,15 @@ pub fn assess_pose(
             (p.z / CONTACT_DISTANCE).floor() as i64,
         )
     };
+
     let mut grid: HashMap<_, Vec<(usize, usize)>> = HashMap::new();
     let mut receptor_radius = 0_f64;
-    for &r in &residues {
+    for r in receptor.into_iter().flat_map(|chain| chain.residues) {
         for &a in &protein.residues[r].atoms {
             let Some(atom) = protein.common.atoms.get(a) else {
                 return Err("Protein residue references a missing atom.".into());
             };
-            if atom.chain == chain && atom.element != Element::Hydrogen {
+            if chains.contains(&atom.chain) && atom.element != Element::Hydrogen {
                 receptor_radius = receptor_radius.max(atom.element.vdw_radius() as f64);
                 grid.entry(cell(protein.common.atom_posits[a]))
                     .or_default()
@@ -206,6 +268,7 @@ pub fn assess_pose(
             }
         }
     }
+
     let mut contacts: BTreeMap<usize, ResidueContact> = BTreeMap::new();
     for (l, atom) in ligand.atoms.iter().enumerate() {
         if atom.element == Element::Hydrogen {
@@ -292,6 +355,7 @@ pub fn assess_pose(
             ));
         }
     }
+
     Ok(report)
 }
 
@@ -302,6 +366,9 @@ pub struct PredictionOptions {
     pub use_potentials: bool,
     pub structure_samples: u32,
     pub affinity_samples: u32,
+    pub affinity_steps: u32,
+    pub affinity_mw_correction: bool,
+    pub force_pocket: bool,
     pub seed: u32,
     pub pocket_distance: f64,
 }
@@ -315,16 +382,115 @@ impl Default for PredictionOptions {
             use_potentials: true,
             structure_samples: 1,
             affinity_samples: 5,
+            affinity_steps: 200,
+            affinity_mw_correction: false,
+            force_pocket: false,
             seed: 0,
             pocket_distance: 6.,
         }
     }
 }
 
-/// The model receives SMILES and regenerates the ligand pose.
+// Boltz's PDB converter reopens a locked temporary file on Windows.
+fn template_cif(protein: &MoleculePeptide, chains: &[ReceptorChain]) -> Result<String, String> {
+    fn category(name: &str, fields: &str) -> CifCategory {
+        CifCategory::new_loop(name, fields.split_whitespace().map(str::to_owned).collect())
+    }
+
+    let mut doc = CifDoc::new("data_receptor\n#\n").map_err(|e| e.to_string())?;
+    let mut entities = category("_entity", "id type");
+    let mut polymers = category("_entity_poly", "entity_id type");
+    let mut sequence = category("_entity_poly_seq", "entity_id num mon_id hetero");
+    let mut asym = category("_struct_asym", "id entity_id");
+    let mut sites = category(
+        "_atom_site",
+        "group_PDB id type_symbol label_atom_id label_alt_id label_comp_id label_asym_id \
+         label_entity_id label_seq_id Cartn_x Cartn_y Cartn_z occupancy B_iso_or_equiv \
+         auth_seq_id auth_asym_id pdbx_PDB_model_num",
+    );
+    let mut entity_ids = HashMap::new();
+
+    for chain in chains {
+        let new = !entity_ids.contains_key(&chain.sequence);
+        let entity = entity_ids
+            .entry(&chain.sequence)
+            .or_insert_with(|| (entities.len() + 1).to_string());
+        if new {
+            entities.push_row(CifRow::new(vec![entity.clone(), "polymer".into()]));
+            polymers.push_row(CifRow::new(vec![entity.clone(), "polypeptide(L)".into()]));
+        }
+
+        asym.push_row(CifRow::new(vec![chain.id.clone(), entity.clone()]));
+        for (i, &r) in chain.residues.iter().enumerate() {
+            let residue = &protein.residues[r];
+            let ResidueType::AminoAcid(aa) = residue.res_type else {
+                unreachable!()
+            };
+            let monomer = aa.to_str(AaIdent::ThreeLetters).to_ascii_uppercase();
+            let number = (i + 1).to_string();
+            if new {
+                sequence.push_row(CifRow::new(vec![
+                    entity.clone(),
+                    number.clone(),
+                    monomer.clone(),
+                    "n".into(),
+                ]));
+            }
+
+            for &a in &residue.atoms {
+                let atom = protein
+                    .common
+                    .atoms
+                    .get(a)
+                    .ok_or("Missing template atom.")?;
+                if atom.element == Element::Hydrogen || atom.chain != chain.source {
+                    continue;
+                }
+
+                let p = protein.common.atom_posits[a];
+                let name = atom
+                    .type_in_res
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .or_else(|| atom.type_in_res_general.clone())
+                    .ok_or_else(|| {
+                        format!("Missing atom name in {}.", residue_label(protein, r))
+                    })?;
+
+                sites.push_row(CifRow::new(vec![
+                    "ATOM".into(),
+                    (sites.len() + 1).to_string(),
+                    atom.element.to_letter(),
+                    name,
+                    ".".into(),
+                    monomer.clone(),
+                    chain.id.clone(),
+                    entity.clone(),
+                    number.clone(),
+                    format!("{:.6}", p.x),
+                    format!("{:.6}", p.y),
+                    format!("{:.6}", p.z),
+                    atom.occupancy.unwrap_or(1.).to_string(),
+                    "0".into(),
+                    number.clone(),
+                    chain.id.clone(),
+                    "1".into(),
+                ]));
+            }
+        }
+    }
+
+    for category in [entities, polymers, sequence, asym, sites] {
+        doc.insert_category(None, category);
+    }
+
+    Ok(doc.to_text())
+}
+
+/// Boltz regenerates the ligand pose from the submitted chemical identity.
 pub struct PredictionRequest {
     pub payload: Value,
-    pub template: Option<String>,
+    template: Option<(String, Vec<String>)>,
     pub provenance: Value,
 }
 
@@ -332,73 +498,111 @@ impl PredictionRequest {
     pub fn new(
         protein: &MoleculePeptide,
         ligand: &MoleculeCommon,
-        chain: Option<usize>,
-        smiles: &str,
+        selected: &Chains,
+        ligand_input: &str,
         pocket_residues: &[usize],
         options: &PredictionOptions,
+        target: ComputeTarget,
     ) -> Result<Self, String> {
-        let smiles = smiles.trim();
-        if smiles.is_empty() || smiles.contains(char::is_whitespace) || smiles.len() > 100_000 {
-            return Err("Supply one ligand as SMILES without whitespace.".into());
+        let ligand_input = ligand_input.trim();
+        if ligand_input.is_empty()
+            || ligand_input.contains(char::is_whitespace)
+            || ligand_input.len() > 100_000
+        {
+            return Err("Supply one ligand as SMILES or a CCD_ code.".into());
         }
+
+        let ccd = ligand_input
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("CCD_"))
+            .then(|| ligand_input[4..].to_ascii_uppercase());
+        if ccd
+            .as_ref()
+            .is_some_and(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            return Err("Enter a component ID after CCD_.".into());
+        }
+
         if !(1..=50).contains(&options.structure_samples)
             || !(1..=50).contains(&options.affinity_samples)
+            || !(1..=1000).contains(&options.affinity_steps)
             || !(4.0..=20.).contains(&options.pocket_distance)
         {
-            return Err("Invalid prediction sample count or pocket distance.".into());
+            return Err("Invalid prediction sample count, step count or pocket distance.".into());
         }
-        let residues = chain_residues(protein, chain);
-        if residues.is_empty() {
-            return Err("Choose a protein chain with observed amino-acid residues.".into());
+
+        let chains = receptor_chains(protein, selected);
+        if chains.is_empty() || chains.iter().any(|c| c.residues.is_empty()) {
+            return Err("Choose protein chains with observed amino-acid residues.".into());
         }
-        let mut sequence = String::new();
-        for &r in &residues {
-            let ResidueType::AminoAcid(aa) = protein.residues[r].res_type else {
-                unreachable!();
-            };
-            let letter = aa.to_str(AaIdent::OneLetter);
-            if !"ACDEFGHIKLMNPQRSTVWY".contains(&letter) {
+
+        let binder = chain_id(chains.len());
+        let mut molecules = Vec::new();
+        let mut mapping = Vec::new();
+        let mut contacts = Vec::new();
+        let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+        for chain in &chains {
+            if chain.sequence.len() != chain.residues.len()
+                || !chain
+                    .sequence
+                    .chars()
+                    .all(|aa| "ACDEFGHIKLMNPQRSTVWY".contains(aa))
+            {
                 return Err(format!(
-                    "{} needs a modified-residue input in the advanced Boltz form.",
-                    residue_label(protein, r)
+                    "Chain {} needs modified-residue input in Predict structure.",
+                    chain_label(protein, chain.source)
                 ));
             }
-            sequence.push_str(&letter);
+
+            if let Some((_, ids)) = groups.iter_mut().find(|(seq, _)| *seq == chain.sequence) {
+                ids.push(&chain.id);
+            } else {
+                groups.push((&chain.sequence, vec![&chain.id]));
+            }
+
+            for (i, &r) in chain.residues.iter().enumerate() {
+                mapping.push(json!({
+                    "boltz_chain": chain.id, "boltz_position": i + 1,
+                    "source_residue_index": r, "source_label": residue_label(protein, r)
+                }));
+                if pocket_residues.contains(&r) {
+                    contacts.push(json!([chain.id, i + 1]));
+                }
+            }
         }
-        let mut contacts = Vec::new();
-        for r in pocket_residues {
-            let position = residues
-                .iter()
-                .position(|candidate| candidate == r)
-                .ok_or_else(|| {
-                    "A pocket residue is outside the selected protein chain.".to_owned()
-                })?;
-            contacts.push(json!(["A", position + 1]));
+
+        if contacts.len() != pocket_residues.len() {
+            return Err("Check the pocket residues against the selected protein chains.".into());
         }
+        if groups.len() > 25 || groups.iter().any(|(_, ids)| ids.len() > 64) {
+            return Err(
+                "Select up to 25 distinct protein sequences with up to 64 copies each.".into(),
+            );
+        }
+
+        for (sequence, ids) in groups {
+            molecules.push(json!({"type": "protein", "id": ids.join(","), "sequence": sequence, "modifications": []}));
+        }
+        molecules.push(json!({"type": "ligand", "id": binder, "ligand": ligand_input}));
+
         let mut values = FormContract::load("boltz2")?.defaults();
         values.insert("job_name".into(), options.job_name.clone());
-        values.insert(
-            "sequence_molecules".into(),
-            json!([
-                {"type": "protein", "id": "A", "sequence": sequence, "modifications": []},
-                {"type": "ligand", "id": "B", "ligand": smiles}
-            ])
-            .to_string(),
-        );
+        values.insert("sequence_molecules".into(), json!(molecules).to_string());
         values.insert(
             "properties".into(),
-            json!([{"affinity": {"binder": "B"}}]).to_string(),
+            json!([{"affinity": {"binder": binder}}]).to_string(),
         );
         if !contacts.is_empty() {
             values.insert(
                 "constraints".into(),
                 json!([{"pocket": {
-                    "binder": "B", "contacts": contacts,
-                    "max_distance": options.pocket_distance, "force": false
+                    "binder": binder, "contacts": contacts,
+                    "max_distance": options.pocket_distance, "force": options.force_pocket
                 }}])
                 .to_string(),
             );
         }
+
         for (name, value) in [
             ("use_msa_server", options.use_msa_server.to_string()),
             ("use_potentials", options.use_potentials.to_string()),
@@ -407,62 +611,33 @@ impl PredictionRequest {
                 "diffusion_samples_affinity",
                 options.affinity_samples.to_string(),
             ),
+            (
+                "sampling_steps_affinity",
+                options.affinity_steps.to_string(),
+            ),
+            (
+                "affinity_mw_correction",
+                options.affinity_mw_correction.to_string(),
+            ),
             ("seed", options.seed.to_string()),
         ] {
             values.insert(name.into(), value);
         }
+
         let payload = shared_adapter::payload(Tool::Boltz2, &values, "parameters", &HashMap::new())
             .map_err(|e| e.to_string())?;
-        let template = if options.use_template {
-            validate_coordinates(&protein.common)?;
-            if residues.len() > 9_999 {
-                return Err("This chain is too large for the PDB template format.".into());
-            }
-            let mut atom_count = 0;
-            for &r in &residues {
-                for &a in &protein.residues[r].atoms {
-                    let position = protein.common.atom_posits.get(a).ok_or_else(|| {
-                        "A template residue references a missing atom.".to_owned()
-                    })?;
-                    if [position.x, position.y, position.z]
-                        .iter()
-                        .any(|&v| !(-999.999..=9999.999).contains(&v))
-                    {
-                        return Err("Template coordinates exceed PDB field limits. Recenter the protein first.".into());
-                    }
-                    atom_count += 1;
-                }
-            }
-            if atom_count > 99_999 {
-                return Err("This chain has too many atoms for a PDB template.".into());
-            }
-            let mut protein = protein.clone();
-            for (atom, &position) in protein
-                .common
-                .atoms
-                .iter_mut()
-                .zip(&protein.common.atom_posits)
-            {
-                atom.posit = position;
-            }
-            for (position, &r) in residues.iter().enumerate() {
-                protein.residues[r].serial_number = position as u32 + 1;
-            }
-            protein.chains = vec![Chain {
-                id: "A".into(),
-                residues: residues.clone(),
-                residue_sns: Vec::new(),
-                atoms: Vec::new(),
-                atom_sns: Vec::new(),
-                visible: true,
-            }];
-            Some(peptide_to_pdb(&protein, &PdbWriteOptions::default()).map_err(|e| e.to_string())?)
+        let template = if options.use_template && target == ComputeTarget::Local {
+            validate_coordinates(&protein.common, Some(selected))?;
+            let ids = chains.iter().map(|c| c.id.clone()).collect();
+
+            Some((template_cif(protein, &chains)?, ids))
         } else {
             None
         };
+
         let snapshot = |mol: &MoleculeCommon| {
             json!({
-                "identifier": mol.ident, "path": mol.path,
+                "identifier": mol.ident, "name": mol.name, "path": mol.path,
                 "atoms": mol.atoms.iter().enumerate().map(|(i, a)| json!({
                     "serial": a.serial_number, "element": a.element.to_letter(),
                     "residue_index": a.residue, "chain_index": a.chain,
@@ -473,60 +648,176 @@ impl PredictionRequest {
                 })).collect::<Vec<_>>()
             })
         };
+
         Ok(Self {
             payload,
-            template,
             provenance: json!({
                 "molchanica_version": crate::VERSION,
                 "job_name": options.job_name,
                 "backend": "boltz2", "coordinates_regenerated": true,
-                "protein_chain_index": chain, "ligand_smiles": smiles,
+                "protein_chain_indices": selected, "ligand_chain": binder,
+                "ligand_smiles": ccd.is_none().then_some(ligand_input), "ligand_ccd": ccd,
                 "protein": snapshot(&protein.common), "displayed_ligand": snapshot(ligand),
-                "residue_mapping": residues.iter().enumerate().map(|(position, &r)| json!({
-                    "boltz_chain": "A", "boltz_position": position + 1,
-                    "source_residue_index": r, "source_label": residue_label(protein, r)
-                })).collect::<Vec<_>>(),
+                "residue_mapping": mapping,
                 "pocket_residue_indices": pocket_residues,
-                "scope": "One protein chain and one small molecule; waters, cofactors, and other chains excluded."
+                "uses_template": template.is_some(),
+                "scope": "Selected protein chains and one small molecule. Waters and cofactors excluded."
             }),
+            template,
         })
     }
 
-    pub fn run(mut self, control: &RunControl) -> io::Result<AdapterResult> {
-        shared_adapter::run_prepared(Tool::Boltz2, control, |directory| {
-            fs::write(
-                directory.join("binding-input.json"),
-                serde_json::to_vec_pretty(&self.provenance)?,
-            )?;
-            if let Some(template) = self.template {
-                let path = directory.join("receptor.pdb");
-                fs::write(&path, template)?;
-                self.payload["templates"] = Value::String(
-                    json!([
-                        {"pdb": path, "chain_id": "A", "force": false}
-                    ])
+    fn prepare(mut self, directory: &Path) -> io::Result<Value> {
+        fs::write(
+            directory.join("binding-input.json"),
+            serde_json::to_vec_pretty(&self.provenance)?,
+        )?;
+        if let Some((template, ids)) = self.template {
+            let path = directory.join("receptor.cif");
+            fs::write(&path, template)?;
+            self.payload["templates"] = Value::String(
+                json!([{"cif": std::path::absolute(path)?, "chain_id": ids, "template_id": ids}])
                     .to_string(),
-                );
-            }
-            Ok(self.payload)
-        })
+            );
+        }
+
+        Ok(self.payload)
     }
 
-    /// As [`Self::run`], on athanortools.com. The template is a local file path, so it is not sent;
-    /// Boltz-2 predicts the chain from its sequence.
+    pub fn run(self, control: &RunControl) -> io::Result<AdapterResult> {
+        shared_adapter::run_prepared(Tool::Boltz2, control, |directory| self.prepare(directory))
+    }
+
+    /// Remote jobs use sequences only.
     pub fn run_remote(
-        self,
+        mut self,
         token: Option<String>,
         control: &RunControl,
     ) -> io::Result<AdapterResult> {
-        remote::run_prepared(Tool::Boltz2, token, control, |directory| {
-            fs::write(
-                directory.join("binding-input.json"),
-                serde_json::to_vec_pretty(&self.provenance)?,
-            )?;
+        self.template = None;
+        self.provenance["uses_template"] = json!(false);
 
-            Ok(self.payload)
+        remote::run_prepared(Tool::Boltz2, token, control, |directory| {
+            self.prepare(directory)
         })
+    }
+}
+
+/// Read just the mapping and labels, even for large saved coordinate snapshots.
+#[derive(serde::Deserialize)]
+pub struct SavedBinding {
+    pub job_name: String,
+    pub ligand_smiles: Option<String>,
+    pub ligand_ccd: Option<String>,
+    ligand_chain: Option<String>,
+    protein: SavedProtein,
+    residue_mapping: Vec<MappedResidue>,
+}
+
+#[derive(serde::Deserialize)]
+struct SavedProtein {
+    identifier: String,
+    name: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct MappedResidue {
+    boltz_chain: String,
+    boltz_position: usize,
+    source_residue_index: usize,
+    source_label: String,
+}
+
+impl SavedBinding {
+    pub fn protein_name(&self) -> &str {
+        self.protein
+            .name
+            .as_deref()
+            .unwrap_or(&self.protein.identifier)
+    }
+
+    /// Geometric contacts in the generated model, labelled in the source numbering.
+    pub fn contacts(&self, path: &Path) -> Result<Vec<ResidueContact>, String> {
+        let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let doc = CifDoc::new(&text).map_err(|e| e.to_string())?;
+        let sites = doc
+            .category("_atom_site")
+            .ok_or("Missing atom sites in the model.")?;
+        let col = |tag| {
+            sites
+                .col(tag)
+                .ok_or_else(|| format!("Missing atom field {tag}."))
+        };
+        let chain = col("label_asym_id")?;
+        let seq = col("label_seq_id")?;
+        let element = col("type_symbol")?;
+        let (x, y, z) = (col("Cartn_x")?, col("Cartn_y")?, col("Cartn_z")?);
+        let position = |row: &CifRow| -> Result<Vec3, String> {
+            let coord = |i| {
+                row.get(i)
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or("Invalid model coordinates.")
+            };
+
+            Ok(Vec3::new(coord(x)?, coord(y)?, coord(z)?))
+        };
+
+        let binder = self.ligand_chain.as_deref().unwrap_or("B");
+        let heavy = || {
+            sites
+                .rows()
+                .iter()
+                .filter(|row| !matches!(row.get(element), "H" | "D"))
+        };
+        let ligand = heavy()
+            .filter(|row| row.get(chain) == binder)
+            .map(position)
+            .collect::<Result<Vec<_>, _>>()?;
+        if ligand.is_empty() {
+            return Err("No ligand coordinates in this model.".into());
+        }
+
+        let mapping: HashMap<_, _> = self
+            .residue_mapping
+            .iter()
+            .map(|r| ((r.boltz_chain.as_str(), r.boltz_position), r))
+            .collect();
+        let mut contacts = BTreeMap::new();
+        for row in heavy().filter(|row| row.get(chain) != binder) {
+            let number = row
+                .get(seq)
+                .parse::<usize>()
+                .map_err(|_| "Missing model residue number.")?;
+            let res = mapping
+                .get(&(row.get(chain), number))
+                .ok_or("The model does not match the saved residue mapping.")?;
+            let p = position(row)?;
+            for &q in &ligand {
+                let distance = (p - q).magnitude();
+                if distance > CONTACT_DISTANCE {
+                    continue;
+                }
+
+                let contact =
+                    contacts
+                        .entry(res.source_residue_index)
+                        .or_insert_with(|| ResidueContact {
+                            residue: res.source_residue_index,
+                            label: res.source_label.clone(),
+                            closest_distance_a: distance,
+                            atom_pairs: 0,
+                        });
+                contact.atom_pairs += 1;
+                contact.closest_distance_a = contact.closest_distance_a.min(distance);
+            }
+        }
+
+        let mut contacts: Vec<_> = contacts.into_values().collect();
+        contacts.sort_by(|a, b| a.closest_distance_a.total_cmp(&b.closest_distance_a));
+
+        Ok(contacts)
     }
 }
 
@@ -539,8 +830,14 @@ pub struct AffinityPrediction {
 
 impl AffinityPrediction {
     pub fn parse(value: &Value) -> Result<Self, String> {
-        let number = |key: &str| -> Result<Option<f64>, String> {
-            match value.get(key) {
+        Self::parse_head(value, "")
+    }
+
+    pub fn parse_head(value: &Value, suffix: &str) -> Result<Self, String> {
+        let number = |field: &str| -> Result<Option<f64>, String> {
+            let key = format!("{field}{suffix}");
+
+            match value.get(&key) {
                 None | Some(Value::Null) => Ok(None),
                 Some(v) => v
                     .as_f64()
@@ -549,6 +846,7 @@ impl AffinityPrediction {
                     .ok_or_else(|| format!("Invalid Boltz output: {key}")),
             }
         };
+
         let log_ic50_um = number("affinity_pred_value")?;
         let binder_probability = number("affinity_probability_binary")?;
         if binder_probability.is_some_and(|p| !(0.0..=1.).contains(&p)) {
@@ -557,6 +855,7 @@ impl AffinityPrediction {
         if log_ic50_um.is_none() && binder_probability.is_none() {
             return Err("The affinity file contains neither affinity prediction head.".into());
         }
+
         Ok(Self {
             log_ic50_um,
             binder_probability,

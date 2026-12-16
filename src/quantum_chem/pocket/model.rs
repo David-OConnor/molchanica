@@ -1,6 +1,6 @@
 //! Resolve a reaction on the captured molecules, before writing any jobs.
 
-use std::{collections::BTreeSet, io};
+use std::{collections::BTreeSet, io, ops::Range};
 
 use bio_files::ResidueType;
 use lin_alg::f64::Vec3;
@@ -76,23 +76,58 @@ pub(crate) struct Residue {
     pub distance: f64,
     pub side_distance: f64,
     pub marked: bool,
+    pub protein: bool,
     pub whole: Vec<usize>,
     pub side: Vec<usize>,
 }
 
-impl Settings {
-    pub fn movable(&self, r: &Residue) -> bool {
-        let near = r.distance <= self.radius;
-        let default = match self.shell {
-            Shell::Marked => r.marked,
-            Shell::Nearby => near,
-            Shell::Union => near || r.marked,
-            Shell::Manual => false,
-        };
+impl Residue {
+    pub fn catalytic(&self) -> bool {
+        self.protein && self.marked
+    }
 
+    pub fn has_side_chain(&self) -> bool {
+        !self.side.is_empty() && self.side.len() < self.whole.len()
+    }
+}
+
+impl Settings {
+    pub fn in_shell(&self, r: &Residue) -> bool {
+        let near = r.distance <= self.radius;
+
+        match self.shell {
+            Shell::Marked => r.catalytic(),
+            Shell::Nearby => near,
+            Shell::Union => near || r.catalytic(),
+            Shell::Manual => false,
+        }
+    }
+
+    pub fn movable(&self, r: &Residue) -> bool {
         self.quantum.contains(&r.key)
             || self.include.contains(&r.key)
-            || (default && !self.exclude.contains(&r.key))
+            || (self.in_shell(r) && !self.exclude.contains(&r.key))
+    }
+
+    /// Zero-based QM and active rows in the prepared geometry.
+    pub fn region_atoms(
+        &self,
+        list: &[Residue],
+        ligands: Range<usize>,
+    ) -> (BTreeSet<usize>, BTreeSet<usize>) {
+        let mut qm: BTreeSet<_> = ligands.collect();
+        let mut active = qm.clone();
+
+        for r in list {
+            if self.movable(r) {
+                active.extend(&r.whole);
+            }
+            if self.quantum.contains(&r.key) {
+                qm.extend(&r.side);
+            }
+        }
+
+        (qm, active)
     }
 
     pub fn qm_charge(&self) -> i32 {
@@ -131,10 +166,13 @@ pub(crate) fn residues(p: &MoleculePeptide, ids: &[usize], ligands: &[Vec3]) -> 
                 distance: f64::INFINITY,
                 side_distance: f64::INFINITY,
                 marked: res.active_site,
+                protein: false,
                 whole: Vec::new(),
                 side: Vec::new(),
             }
         });
+        group.protein |=
+            !atom.hetero && matches!(p.residues[r].res_type, ResidueType::AminoAcid(_));
         group.whole.push(j);
 
         let hydrogen = atom.element == Element::Hydrogen;
@@ -303,8 +341,7 @@ impl Model {
 
         bonds.sort_unstable();
 
-        let mut qm: BTreeSet<_> = (first_ligand..atoms.len()).collect();
-        let mut active = qm.clone();
+        let mut list = Vec::new();
         let mut movable = Vec::new();
         let mut quantum = Vec::new();
         let mut side_chains = Vec::new();
@@ -319,10 +356,12 @@ impl Model {
                 .filter(|a| a.0 != Element::Hydrogen)
                 .map(|a| a.1)
                 .collect();
-            let list = residues(p, &inputs[0].indices, &heavy);
+            list = residues(p, &inputs[0].indices, &heavy);
             validate(
-                s.shell != Shell::Marked || list.iter().any(|r| r.marked) || !s.include.is_empty(),
-                "No marked residues in this assembly. Mark a site or choose Nearby.",
+                s.shell != Shell::Marked
+                    || list.iter().any(Residue::catalytic)
+                    || !s.include.is_empty(),
+                "Select catalytic residues in section 2 or choose a different Active atoms preset.",
             )?;
             let keys: BTreeSet<_> = list.iter().map(|r| &r.key).collect();
             validate(
@@ -339,20 +378,18 @@ impl Model {
             )?;
             check_contacts(&atoms, &offsets)?;
 
-            for r in list {
-                if s.movable(&r) {
-                    active.extend(&r.whole);
+            for r in &list {
+                if s.movable(r) {
                     movable.push(r.key.clone());
                 }
 
                 if s.quantum.contains(&r.key) {
                     validate(
-                        !r.side.is_empty() && r.side.len() < r.whole.len(),
+                        r.has_side_chain(),
                         "Cannot identify a separate side chain for this QM residue.",
                     )?;
-                    qm.extend(&r.side);
-                    side_chains.push(r.side);
-                    quantum.push(r.key);
+                    side_chains.push(&r.side);
+                    quantum.push(r.key.clone());
                 }
             }
 
@@ -360,6 +397,7 @@ impl Model {
             quantum.sort();
         }
 
+        let (qm, active) = s.region_atoms(&list, first_ligand..atoms.len());
         let mut cuts = Vec::new();
         for [a, b] in protein_bonds {
             if qm.contains(&a) != qm.contains(&b) {

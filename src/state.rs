@@ -1227,6 +1227,7 @@ pub struct PopupState {
     pub protein_tools: bool,
     pub protein_tools_tab: crate::ui::popup::ProteinToolsTab,
     pub quantum_chem: bool,
+    pub focus_window: Option<egui::Id>,
     /// The third-party tools status panel.
     pub external_tools: bool,
     /// Sequence design, ΔΔG scanning, and antibody annotation.
