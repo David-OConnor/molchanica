@@ -2,6 +2,7 @@
 
 mod catalytic;
 mod complex;
+pub(in crate::ui::popup) mod progress;
 mod regions;
 mod results;
 
@@ -465,9 +466,9 @@ impl Window {
         ui.label(
             "Scan from the relaxed reactant to these distances together. The scan peak provides a transition-state guess.",
         );
-        ui.collapsing("Suggest changes from product molecules", |ui| {
-            self.suggest_changes(state, ui);
-        });
+        egui::CollapsingHeader::new("Suggest changes from product molecules")
+            .default_open(true)
+            .show(ui, |ui| self.suggest_changes(state, ui));
         ui.add_space(ROW_SPACING);
 
         let picked = selected_sites(state, &self.ligands);

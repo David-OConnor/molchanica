@@ -2,6 +2,7 @@
 
 mod analysis;
 mod model;
+mod progress;
 
 use std::{
     fs,
@@ -22,6 +23,7 @@ use super::{
 };
 use crate::{external_tools::RunControl, project::qc};
 pub(crate) use model::{Change, Model, Residue, Settings, Shell, Signature, Site, residues};
+pub(crate) use progress::{Progress, RunStatus, StageStatus};
 
 type Atoms = Vec<(Element, Vec3)>;
 const FF: &str = "system.ORCAFF.prms";
@@ -415,6 +417,7 @@ struct Workflow<'a> {
     model: Model,
     ff: Option<Arc<str>>,
     control: &'a RunControl,
+    progress: &'a Progress,
     until: Option<Until>,
 }
 
@@ -446,8 +449,8 @@ impl Workflow<'_> {
             let name = format!("stage-{}-{stamp}", index + 1);
             let dir = r.root.join(&name);
             fs::create_dir(&dir)?;
-            self.control
-                .set_note(format!("{} of 5 · {}", index + 1, STAGES[index]));
+            self.control.set_note("Starting calculation…");
+            self.progress.stage(index, StageStatus::Running, r, &p);
             orca::run_in(job(&r.root, index, &p, x)?, self.control, dir.clone())?;
             self.manifest.stages[index] = Some(name);
             save(&r.root, &self.manifest)?;
@@ -458,7 +461,7 @@ impl Workflow<'_> {
             dir
         };
 
-        self.control.set_note(format!("Checking {}", STAGES[index]));
+        self.progress.stage(index, StageStatus::Checking, r, &p);
         if let Some(ff) = &self.ff {
             validate(
                 fs::read(dir.join(FF))? == ff.as_bytes(),
@@ -612,6 +615,7 @@ impl Workflow<'_> {
         }
 
         r.next = index + 1;
+        self.progress.stage(index, StageStatus::Complete, r, &p);
 
         Ok(Some(result))
     }
@@ -664,7 +668,11 @@ impl Workflow<'_> {
     }
 }
 
-pub(crate) fn run(request: Request, control: &RunControl) -> io::Result<Report> {
+pub(crate) fn run(
+    request: Request,
+    control: &RunControl,
+    progress: &Progress,
+) -> io::Result<Report> {
     let (root, manifest, until) = match request {
         Request::Start(prepared, until) => {
             let (root, manifest) = create(prepared)?;
@@ -707,6 +715,7 @@ pub(crate) fn run(request: Request, control: &RunControl) -> io::Result<Report> 
     };
 
     control.set_directory(&root);
+    progress.begin(&manifest, until);
 
     let model = Model::build(&qc::load(&root)?, &manifest.settings)?;
     let ff: Option<Arc<str>> = if manifest.settings.water {
@@ -745,6 +754,7 @@ pub(crate) fn run(request: Request, control: &RunControl) -> io::Result<Report> 
         model,
         ff,
         control,
+        progress,
         until,
     };
 

@@ -52,6 +52,7 @@ use crate::{
     quantum_chem::{
         input_geometry,
         orca::MolTarget,
+        pocket,
         runs::{self, RecentRun, SavedInput},
         xtb_qc::XtbProgram,
     },
@@ -1231,6 +1232,7 @@ pub(crate) struct ToolWindow {
     /// The ORCA backend's form, for the quantum chemistry window.
     pub(super) orca: OrcaForm,
     pub(super) pocket: quantum_chem::pocket::Window,
+    pocket_run: Option<pocket::Progress>,
     /// The xTB backend's form, for the quantum chemistry window.
     pub(super) xtb: XtbForm,
     /// The g-xTB program's form; the same as xTB's.
@@ -1297,6 +1299,7 @@ impl ToolWindow {
             footer_height: 0.,
             orca: OrcaForm::default(),
             pocket: Default::default(),
+            pocket_run: None,
             xtb: XtbForm::new(XtbProgram::Xtb),
             gxtb: XtbForm::new(XtbProgram::Gxtb),
             axtb: AxtbForm::default(),
@@ -1527,7 +1530,7 @@ impl ToolWindow {
         &mut self,
         ui: &Ui,
         computations: &Computations,
-        request: crate::quantum_chem::pocket::Request,
+        request: pocket::Request,
     ) {
         let guard = computations.start(
             ComputationType::QuantumMechanics,
@@ -1535,9 +1538,11 @@ impl ToolWindow {
             Some("Pocket reaction".into()),
         );
         let control = RunControl::default();
+        let progress = pocket::Progress::default();
+        self.pocket_run = Some(progress.clone());
         self.control = Some(control.clone());
         self.start_job(ui, JobAction::Run, guard, move || {
-            JobResult::Pocket(crate::quantum_chem::pocket::run(request, &control).map(Box::new))
+            JobResult::Pocket(pocket::run(request, &control, &progress).map(Box::new))
         });
     }
 
@@ -1545,6 +1550,10 @@ impl ToolWindow {
         self.progress_ui(ui);
         if let Some(error) = &self.error {
             ui.colored_label(Color32::LIGHT_RED, error);
+        }
+
+        if let (Some(progress), Some(control)) = (&self.pocket_run, &self.control) {
+            quantum_chem::pocket::progress::show(progress, control, ui);
         }
     }
 
@@ -1631,6 +1640,7 @@ impl ToolWindow {
 
         self.receiver = None;
         self.control = None;
+        self.pocket_run = None;
         self.started = None;
 
         quick
@@ -2854,7 +2864,9 @@ impl ToolWindow {
             ));
 
             if let Some(control) = &self.control {
-                if let Some(note) = control.note() {
+                if self.pocket_run.is_none()
+                    && let Some(note) = control.note()
+                {
                     ui.label(RichText::new(note).color(Color32::LIGHT_GREEN));
                 }
 
