@@ -226,7 +226,7 @@ pub(in crate::ui) fn aa_section(
             // to the panel's edge) before wrapping.
             ui.horizontal_wrapped(|ui| {
                 for aa in AMINO_ACIDS {
-                    if aa == AminoAcid::Sec {
+                    if matches!(aa, AminoAcid::Sec | AminoAcid::Cit) {
                         continue;
                     }
 

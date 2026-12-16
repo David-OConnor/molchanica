@@ -1,7 +1,11 @@
-use std::{io, path::Path, time::Duration};
+mod energies;
+mod poses;
+
+use std::{path::PathBuf, time::Duration};
 
 use bio_files::{BondType, Xyz, create_bonds};
-use egui::{Color32, Grid, Stroke, Ui};
+use egui::{Color32, Grid, RichText, Stroke, Ui};
+use egui_file_dialog::{DialogState, FileDialog};
 use egui_plot::{Line, Plot, PlotPoints};
 use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::{Bond, small::MoleculeSmall};
@@ -10,10 +14,34 @@ use na_seq::Element;
 use super::{Report, Request, Until, Window};
 use crate::{
     external_tools::Tool,
-    quantum_chem::{KCAL_PER_HARTREE, orca::qmmm, pocket::STAGES},
+    quantum_chem::{KCAL_PER_HARTREE, pocket::STAGES},
     state::State,
-    ui::{COLOR_AMBER, util::open_dir},
+    ui::{COLOR_ACTION, COLOR_AMBER, ROW_SPACING, util::open_dir},
 };
+
+pub(super) struct Controls {
+    temperature: f64,
+    pub(super) export: Option<(FileDialog, usize)>,
+}
+
+impl Default for Controls {
+    fn default() -> Self {
+        Self {
+            temperature: 298.15,
+            export: None,
+        }
+    }
+}
+
+fn stage_name(r: &Report, index: usize) -> String {
+    match (index, r.points[index].as_ref().and_then(|p| p.product)) {
+        (1, _) => format!("Scan #{}", r.frame.unwrap_or_default()),
+        (2, _) if r.mode.is_none() => "TS candidate".into(),
+        (_, Some(true)) => "Product side".into(),
+        (_, Some(false)) => "Reactant side".into(),
+        _ => STAGES[index].into(),
+    }
+}
 
 impl Window {
     pub(super) fn results(
@@ -25,9 +53,10 @@ impl Window {
     ) -> Option<Request> {
         let r = self.report.as_deref()?;
         let mut request = None;
-        let mut load = None;
+        let mut load: Option<(PathBuf, bool, String)> = None;
         let mut reuse = false;
         let mut pin = false;
+
         ui.heading(&r.name);
         ui.horizontal_wrapped(|ui| {
             let method = if r.settings.dft {
@@ -51,7 +80,7 @@ impl Window {
             }
 
             if ui
-                .button("Folder")
+                .button("Open workflow folder")
                 .on_hover_text(r.root.display().to_string())
                 .clicked()
                 && let Err(e) = open_dir(&r.root)
@@ -74,11 +103,11 @@ impl Window {
                 ));
                 ui.label(format!(
                     "Movable residues   {}",
-                    r.signature.movable.join(", ")
+                    energies::names(r, &r.signature.movable)
                 ));
                 ui.label(format!(
                     "QM side chains   {}",
-                    r.signature.quantum.join(", ")
+                    energies::names(r, &r.signature.quantum)
                 ));
                 ui.label("Stationary points use FINAL SINGLE POINT ENERGY (QM/MM).");
             } else {
@@ -91,53 +120,64 @@ impl Window {
 
             ui.label("Both downhill starts use the imaginary mode with opposite signs.");
         });
-        let zero = r
-            .ends()
-            .map(|(a, _)| a)
-            .or(r.points[0].as_ref())
-            .map_or(0., |a| a.energy);
-        if let Some(barrier) = r.barrier()
-            && let Some((a, b)) = r.ends()
-        {
-            ui.strong(format!(
-                "ΔE‡ {barrier:+.2} kcal/mol    ·    ΔE reaction {:+.2} kcal/mol",
-                (b.energy - a.energy) * KCAL_PER_HARTREE
-            ));
-            ui.label("Both downhill endpoints match the selected distance changes. Zero is the recovered reactant.");
-            ui.weak("Potential energies for one path. Bond orders, stereochemistry and turnover are unverified.");
-            if let Some(base) = &self.reference {
-                match r.comparison(base) {
-                    Ok(delta) => {
-                        ui.label(format!(
-                            "Reference ΔE‡ {:+.2}    ·    ΔΔE‡ {delta:+.2} kcal/mol (positive = higher)",
-                            base.barrier().unwrap()
-                        ));
-                        if r.settings.water != base.settings.water {
-                            ui.weak(
-                                "Check association and protonation in water and in the pocket.",
-                            );
-                        } else if r.settings.charge != base.settings.charge {
-                            ui.colored_label(
-                                COLOR_AMBER,
-                                "QM charge changed. Review the substitution and protonation.",
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        ui.colored_label(COLOR_AMBER, e.to_string());
-                    }
-                }
-            }
-        } else if r.points[0].is_some() {
-            ui.weak(
-                "Provisional energies relative to the relaxed complex. No checked barrier yet.",
-            );
-        }
 
         ui.horizontal_wrapped(|ui| {
-            reuse = ui.button("Reuse reaction on scene").clicked();
+            if let Some(ts) = &r.points[2] {
+                let label = if r.mode.is_some() {
+                    "View transition state"
+                } else {
+                    "View TS candidate"
+                };
+
+                if ui
+                    .button(RichText::new(label).color(COLOR_ACTION))
+                    .on_hover_text("Add copies and focus on the ligands. The TS view retains the reactant bonds.")
+                    .clicked()
+                {
+                    load = Some((ts.xyz.clone(), false, stage_name(r, 2)));
+                }
+                if ui
+                    .button("Save TS project…")
+                    .on_hover_text("Save a separate .mcproj for File > Open. Keep the workflow folder for energies and raw runs.")
+                    .clicked()
+                {
+                    self.results.export = Some((poses::export_dialog(&stage_name(r, 2)), 2));
+                }
+            }
+            if let Some(f) = r.frequency {
+                ui.label(format!("Imaginary frequency   {:.2}i cm^-1", -f))
+                    .on_hover_text("The single imaginary mode follows the selected bond changes.");
+                ui.checkbox(&mut self.animate, "Animate ligand mode");
+            }
+        });
+        if self.animate && r.frequency.is_some() {
+            mode(ui, r, &mut self.rotation);
+        }
+
+        ui.add_space(ROW_SPACING);
+        energies::show(
+            r,
+            self.reference.as_deref(),
+            &mut self.results.temperature,
+            ui,
+        );
+
+        ui.horizontal_wrapped(|ui| {
+            let same = self.reference.as_ref().is_some_and(|b| b.root == r.root);
             pin = ui
-                .add_enabled(r.barrier().is_some(), egui::Button::new("Use as reference"))
+                .add_enabled(
+                    !same && r.barrier().is_some(),
+                    egui::Button::new("Use as reference"),
+                )
+                .on_hover_text(
+                    "Keep this result for comparison, then open or run another workflow.",
+                )
+                .clicked();
+            reuse = ui
+                .button("Reuse reaction on scene")
+                .on_hover_text(
+                    "Apply these bond changes and regions in setup. Check the protein and charges.",
+                )
                 .clicked();
             if r.next < 5 && r.problem.is_none() {
                 if ui.button("Continue to end").clicked() {
@@ -173,7 +213,18 @@ impl Window {
             });
         }
 
+        let zero = r
+            .ends()
+            .map(|(a, _)| a)
+            .or(r.points[0].as_ref())
+            .map_or(0., |a| a.energy);
+
         if !r.energies.is_empty() {
+            ui.add_space(ROW_SPACING);
+            ui.strong("Constrained scan");
+            if r.mode.is_some() {
+                ui.weak("The scan uses constrained geometries. The horizontal line marks the optimized transition state energy.");
+            }
             let profile = PlotPoints::from_iter(
                 r.energies
                     .iter()
@@ -187,7 +238,9 @@ impl Window {
                 .y_axis_label("kcal/mol")
                 .show(ui, |plot| {
                     plot.line(Line::new("Scan", profile));
-                    if let Some(ts) = &r.points[2] {
+                    if let Some(ts) = &r.points[2]
+                        && r.mode.is_some()
+                    {
                         plot.hline(
                             egui_plot::HLine::new(
                                 "Optimized TS",
@@ -206,13 +259,19 @@ impl Window {
                 if let Some(dir) = &r.scan_dir
                     && ui.button("View frame").clicked()
                 {
-                    load = Some((dir.join(format!("input.{:03}.xyz", self.frame)), false));
+                    load = Some((
+                        dir.join(format!("input.{:03}.xyz", self.frame)),
+                        false,
+                        format!("Scan #{}", self.frame),
+                    ));
                 }
 
                 if r.scan_dir.is_some()
                     && self.frame > 1
                     && self.frame < r.energies.len()
-                    && ui.button("Refine from frame").clicked()
+                    && ui.button("Refine from frame")
+                        .on_hover_text("Run a new transition state search and both downhill calculations from this scan frame.")
+                        .clicked()
                 {
                     request = Some(Request::Continue {
                         root: r.root.clone(),
@@ -241,6 +300,14 @@ impl Window {
             }
         }
 
+        ui.add_space(ROW_SPACING);
+        ui.strong("Structures and ORCA calculations");
+        if r.ends().is_some() {
+            ui.weak("Energies are relative to the recovered reactant. Both endpoints passed the connectivity checks. Verify bond orders and stereochemistry.");
+        } else {
+            ui.weak("Provisional energies relative to the relaxed reactants. Endpoint checks are incomplete.");
+        }
+
         let labels = r
             .settings
             .changes
@@ -258,20 +325,16 @@ impl Window {
             ui.strong("Stage");
             ui.strong("kcal/mol");
             ui.strong("Distances");
+            ui.strong("Structure");
+            ui.strong("ORCA");
             ui.end_row();
             for (i, entry) in r.points.iter().enumerate() {
                 let Some(point) = entry else {
                     continue;
                 };
 
-                let name = match (i, point.product) {
-                    (1, _) => format!("Scan #{}", r.frame.unwrap_or_default()),
-                    (_, Some(true)) => "Product side".into(),
-                    (_, Some(false)) => "Reactant side".into(),
-                    _ => STAGES[i].into(),
-                };
-
-                ui.label(name);
+                let name = stage_name(r, i);
+                ui.label(&name);
                 ui.label(format!("{:+.2}", (point.energy - zero) * KCAL_PER_HARTREE))
                     .on_hover_text(format!("{:.12} Eh", point.energy));
                 ui.label(
@@ -282,69 +345,120 @@ impl Window {
                         .collect::<Vec<_>>()
                         .join(" / "),
                 );
-                if ui
-                    .small_button("View")
-                    .on_hover_text(
-                        "Open copies. Product bonds follow the selected changes. Check inferred orders.",
-                    )
-                    .clicked()
-                {
-                    load = Some((point.xyz.clone(), point.product == Some(true)));
-                }
-
-                if ui
-                    .small_button("ORCA")
-                    .on_hover_text("Inspect or fork this job in Single calculation.")
-                    .clicked()
-                {
-                    state
-                        .ui
-                        .tool_windows
-                        .quantum_chem()
-                        .load_saved_run(point.dir.clone(), Tool::Orca);
-                    self.visible = false;
-                }
-
-                if ui
-                        .small_button("Rerun")
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button("View")
                         .on_hover_text(
-                            "Recompute this job and its dependents. Old directories are retained.",
+                            "Add copies and focus on this geometry. Check inferred bond orders.",
                         )
                         .clicked()
-                {
-                    request = Some(Request::Continue {
-                        root: r.root.clone(),
-                        until: Until::End,
-                        retry: Some(i),
-                        frame: r.frame,
-                    });
-                }
+                    {
+                        load = Some((point.xyz.clone(), point.product == Some(true), name.clone()));
+                    }
+                    if ui
+                        .small_button("Save project…")
+                        .on_hover_text("Save just this structure as a separate Molchanica project.")
+                        .clicked()
+                    {
+                        self.results.export = Some((poses::export_dialog(&name), i));
+                    }
+                });
 
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button("Inspect")
+                        .on_hover_text("Inspect or fork this job in Single calculation.")
+                        .clicked()
+                    {
+                        state
+                            .ui
+                            .tool_windows
+                            .quantum_chem()
+                            .load_saved_run(point.dir.clone(), Tool::Orca);
+                        self.visible = false;
+                    }
+
+                    if ui
+                        .small_button("Open run folder")
+                        .on_hover_text(point.dir.display().to_string())
+                        .clicked()
+                        && let Err(e) = open_dir(&point.dir)
+                    {
+                        self.message = e.to_string();
+                    }
+                });
                 ui.end_row();
             }
         });
 
-        if let Some(f) = r.frequency {
+        ui.collapsing("Recalculate stages", |ui| {
+            ui.label("Rerun a calculation and its dependent stages. Earlier folders are retained.");
             ui.horizontal_wrapped(|ui| {
-                ui.label(format!("Imaginary frequency   {:.2}i cm⁻¹", -f));
-                ui.checkbox(&mut self.animate, "Animate ligand mode");
+                for (i, entry) in r.points.iter().enumerate() {
+                    if entry.is_some() && ui.button(format!("Rerun {}", stage_name(r, i))).clicked()
+                    {
+                        request = Some(Request::Continue {
+                            root: r.root.clone(),
+                            until: Until::End,
+                            retry: Some(i),
+                            frame: r.frame,
+                        });
+                    }
+                }
             });
-            if self.animate {
-                mode(ui, r, &mut self.rotation);
-            }
-        }
+        });
 
-        if let Some((path, product)) = load {
-            self.message = match open_pose(state, scene, updates, r, &path, product) {
-                Ok(()) => "Opened copies in the scene. Check bond orders before reuse.".into(),
+        if let Some((path, product, label)) = load {
+            self.message = match poses::view(state, scene, updates, r, &path, product, &label) {
+                Ok(()) => {
+                    format!("Added {label} copies to the scene. Check bond orders before reuse.")
+                }
                 Err(e) => e.to_string(),
             };
         }
 
-        if pin || reuse {
+        if let Some((dialog, index)) = &mut self.results.export {
+            dialog.update(ui.ctx());
+            if let Some(path) = dialog.take_picked() {
+                self.message = match poses::save(scene, r, *index, &stage_name(r, *index), &path) {
+                    Ok(()) => format!(
+                        "Saved {}. Use File > Open to view the project.",
+                        path.display()
+                    ),
+                    Err(e) => format!("Could not save project. {e}"),
+                };
+                self.results.export = None;
+            } else if *dialog.state() == DialogState::Cancelled {
+                self.results.export = None;
+            }
+        }
+
+        if pin {
+            self.reference = self.report.clone();
+            self.use_reference = false;
+        }
+
+        if reuse {
             let mut settings = r.settings.clone();
-            if pin {
-                self.reference = self.report.take();
+            let mut changed_qm = false;
+            if !settings.water
+                && let Some(i) = state.peptide_for_tools_i()
+            {
+                self.protein = i;
+                let p = &state.peptides[i];
+                let ids = crate::quantum_chem::orca::qmmm::visible_indices(&p.common, Some(p))
+                    .collect::<Vec<_>>();
+                let list = crate::quantum_chem::pocket::residues(p, &ids, &[]);
+                changed_qm = settings.quantum.iter().any(|key| {
+                    list.iter().find(|res| &res.key == key).map(|res| &res.name)
+                        != r.signature.residue_names.get(key)
+                });
+            }
+
+            if changed_qm {
+                settings.shell = crate::quantum_chem::pocket::Shell::Manual;
+                settings.include = r.signature.movable.iter().cloned().collect();
+                settings.exclude.clear();
             }
 
             self.use_scene();
@@ -352,68 +466,13 @@ impl Window {
             self.settings = settings;
             self.manual_electronic = super::ManualFields {
                 reactants: true,
-                qm: true,
+                qm: !changed_qm,
                 spin: true,
             };
         }
 
         request
     }
-}
-
-fn open_pose(
-    state: &mut State,
-    scene: &mut Scene,
-    updates: &mut EngineUpdates,
-    r: &Report,
-    path: &Path,
-    product: bool,
-) -> io::Result<()> {
-    let mut sources = qmmm::load_from(
-        state,
-        path,
-        &r.root,
-        qmmm::Templates::Saved(r.signature.ligands.len() + usize::from(!r.settings.water)),
-    )?;
-    let mut products = Vec::new();
-    if product {
-        let mut xyz = Xyz::load(path)?;
-        let count = r.signature.ligands.iter().map(Vec::len).sum::<usize>();
-        let start = xyz
-            .atoms
-            .len()
-            .checked_sub(count)
-            .ok_or_else(|| io::Error::other("Missing ligand atoms."))?;
-        xyz.atoms.drain(..start);
-        let mut edges = r.signature.bonds.clone();
-        for (&[a, b], c) in r.pairs.iter().zip(&r.settings.changes) {
-            let edge = [a - start, b - start];
-            if c.forming {
-                edges.push(edge);
-            } else {
-                edges.retain(|p| *p != edge);
-            }
-        }
-
-        products = product_molecules(xyz, &edges);
-        sources.truncate(usize::from(!r.settings.water));
-    }
-
-    for src in sources {
-        if let Some(params) = src.parameters {
-            state
-                .mol_specific_params
-                .entry(src.molecule.common().ident.clone())
-                .or_insert(params);
-        }
-        state.load_qc_molecule(src.molecule, scene, updates);
-    }
-
-    for mol in products {
-        state.load_exact_ligand(mol, scene, updates);
-    }
-
-    Ok(())
 }
 
 // Keep the mapped graph even when the XYZ reader cannot assign a bond order.

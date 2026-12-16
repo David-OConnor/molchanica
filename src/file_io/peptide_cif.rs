@@ -65,6 +65,30 @@ pub(crate) fn load(
     Ok(mol)
 }
 
+/// A substituted protein has no experimental atom table of its own.
+pub(crate) fn variant_source(p: &MoleculePeptide) -> io::Result<String> {
+    let cif = MmCif {
+        ident: p.common.ident.clone(),
+        metadata: HashMap::from([(PREPARED.into(), "yes".into())]),
+        atoms: p.common.atoms.iter().map(Atom::to_generic).collect(),
+        chains: p.chains.iter().map(|c| c.to_generic()).collect(),
+        residues: p.residues.iter().map(|r| r.to_generic()).collect(),
+        ..Default::default()
+    };
+    let mut bytes = Vec::new();
+    cif.write(&mut bytes)?;
+
+    String::from_utf8(bytes).map_err(io::Error::other)
+}
+
+fn site_name(sites: &CifCategory, row: usize, name: &str) -> String {
+    if sites.get(row, "label_comp_id") == Some("CIR") {
+        return bio_files::cir_atom_name(name, true).to_owned();
+    }
+
+    name.to_owned()
+}
+
 /// New sites inherit their residue's identifiers.
 fn add_site(sites: &mut CifCategory, atom: &Atom, template: usize) -> io::Result<usize> {
     let name = atom
@@ -78,7 +102,7 @@ fn add_site(sites: &mut CifCategory, atom: &Atom, template: usize) -> io::Result
         .map(|tag| match tag.as_str() {
             "id" => atom.serial_number.to_string(),
             "type_symbol" => atom.element.to_letter().to_owned(),
-            "label_atom_id" | "auth_atom_id" => name.clone(),
+            "label_atom_id" | "auth_atom_id" => site_name(sites, template, &name),
             "label_alt_id" => atom
                 .alt_conformation_id
                 .clone()
@@ -136,7 +160,7 @@ pub(crate) fn source_sites(
                 || atom
                     .type_in_res
                     .as_ref()
-                    .is_some_and(|name| sites.get(row, "label_atom_id") != Some(&name.to_string()))
+                    .is_some_and(|name| sites.get(row, "label_atom_id") != Some(&site_name(sites, row, &name.to_string())))
             {
                 continue;
             }

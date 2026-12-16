@@ -994,6 +994,9 @@ impl Context<'_> {
                             "resi" => residue.is_some_and(|r| numeric(r.serial_number)),
                             "resn" => residue.is_some_and(|r| {
                                 text_matches(value, &residue_name(r))
+                                    || (r.res_type
+                                        == ResidueType::AminoAcid(na_seq::AminoAcid::Cit)
+                                        && text_matches(value, "CIR"))
                                     || (r.res_type == ResidueType::Water
                                         && text_matches(value, "WAT"))
                             }),

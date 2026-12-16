@@ -1,6 +1,10 @@
 //! Resolve a reaction on the captured molecules, before writing any jobs.
 
-use std::{collections::BTreeSet, io, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    ops::Range,
+};
 
 use bio_files::ResidueType;
 use lin_alg::f64::Vec3;
@@ -211,6 +215,8 @@ pub(crate) fn residues(p: &MoleculePeptide, ids: &[usize], ligands: &[Vec3]) -> 
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Signature {
+    #[serde(default)]
+    pub residue_names: BTreeMap<String, String>,
     pub ligands: Vec<Vec<(u32, u8)>>,
     pub bonds: Vec<[usize; 2]>,
     pub movable: Vec<String>,
@@ -342,6 +348,7 @@ impl Model {
         bonds.sort_unstable();
 
         let mut list = Vec::new();
+        let mut residue_names = BTreeMap::new();
         let mut movable = Vec::new();
         let mut quantum = Vec::new();
         let mut side_chains = Vec::new();
@@ -380,6 +387,7 @@ impl Model {
 
             for r in &list {
                 if s.movable(r) {
+                    residue_names.insert(r.key.clone(), r.name.clone());
                     movable.push(r.key.clone());
                 }
 
@@ -476,6 +484,7 @@ impl Model {
             pairs,
             first_ligand,
             signature: Signature {
+                residue_names,
                 ligands,
                 bonds,
                 movable,

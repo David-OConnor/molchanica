@@ -233,6 +233,7 @@ impl Window {
             self.settings.include.clear();
             self.settings.exclude.clear();
             self.settings.quantum.clear();
+            self.manual_electronic.qm = false;
             self.filter.clear();
             self.seed = None;
         }
@@ -249,7 +250,7 @@ impl Window {
         let previous = self.ligands.clone();
         self.ligands.retain(|&i| i < state.ligands.len());
 
-        let open = section_header(ui, "1   Complex", |ui, open| {
+        let open = section_header(ui, "1   Molecule arrangement / complex", |ui, open| {
             if open {
                 ui.selectable_value(&mut self.settings.water, false, "Protein pocket");
                 ui.selectable_value(&mut self.settings.water, true, "Water / free");
@@ -389,6 +390,11 @@ impl Window {
 }
 
 impl Placement {
+    pub(super) fn clear_target(&mut self) {
+        self.target = None;
+        self.search.clear();
+    }
+
     pub(super) fn omits(&self, index: usize) -> bool {
         self.omitted.iter().any(|t| t.residue == Some(index))
     }

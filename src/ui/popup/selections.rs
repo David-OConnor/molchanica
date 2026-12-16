@@ -229,6 +229,7 @@ fn builder_controls(state: &State, ui: &mut Ui, builder: &mut SelectionBuilder) 
             AminoAcid::Ser,
             AminoAcid::Thr,
             AminoAcid::Trp,
+            AminoAcid::Cit,
             AminoAcid::Tyr,
             AminoAcid::Val,
         ] {

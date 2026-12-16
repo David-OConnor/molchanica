@@ -9,6 +9,7 @@ mod results;
 use std::{
     collections::{BTreeSet, HashMap},
     path::PathBuf,
+    sync::Arc,
 };
 
 use egui::{
@@ -149,8 +150,9 @@ pub(in crate::ui::popup) struct Window {
     seed: Option<PathBuf>,
     use_reference: bool,
     review: Option<Review>,
-    report: Option<Box<Report>>,
-    reference: Option<Box<Report>>,
+    report: Option<Arc<Report>>,
+    reference: Option<Arc<Report>>,
+    results: results::Controls,
     frame: usize,
     dialog: Option<FileDialog>,
     picking_seed: bool,
@@ -175,6 +177,28 @@ impl Window {
         self.comparison = None;
         self.seed = None;
         self.use_reference = false;
+        self.message.clear();
+    }
+
+    /// Keep the draft's chain/number keys. Saved runs and their geometries stay independent.
+    pub(in crate::ui::popup) fn substitution(&mut self, source: usize, copy: usize) {
+        if !self.initialized
+            || self.protein != source
+            || self.report.is_some()
+            || self.settings.water
+        {
+            return;
+        }
+
+        self.protein = copy;
+        self.review = None;
+        self.seed = None;
+        self.use_reference = false;
+        self.picking_seed = false;
+        self.dialog = None;
+        self.manual_electronic.qm = false;
+        self.catalytic = Default::default();
+        self.placement.clear_target();
         self.message.clear();
     }
 
@@ -214,7 +238,8 @@ impl Window {
         self.review = None;
         self.frame = report.frame.unwrap_or(2);
         self.animate = false;
-        self.report = Some(report);
+        self.report = Some(report.into());
+        self.results.export = None;
         self.message.clear();
     }
 
@@ -431,7 +456,7 @@ impl Window {
     }
 
     fn changes(&mut self, state: &State, ui: &mut Ui) {
-        if !section_header(ui, "3   Reaction", |ui, open| {
+        if !section_header(ui, "3   Bonds: Breaking and forming", |ui, open| {
             if open && ui.button("Clear").clicked() {
                 self.clear_reaction();
             }
@@ -747,6 +772,18 @@ impl Window {
             ui.add_space(ROW_SPACING);
             ui.separator();
             self.regions(state, data, ui);
+
+            if state.peptides.get(self.protein).is_some_and(|p| {
+                data.list.iter().any(|r| {
+                    p.residues[r.index].res_type
+                        == bio_files::ResidueType::AminoAcid(na_seq::AminoAcid::Cit)
+                })
+            }) {
+                ui.colored_label(
+                    COLOR_AMBER,
+                    "Cit uses experimental Amber parameters. Verify urea orientation and QM charge.",
+                );
+            }
         }
 
         ui.separator();
@@ -1191,7 +1228,8 @@ pub(super) fn show(
         }
 
         if let Some(reference) = &window.reference {
-            ui.label(format!("Reference   {}", reference.name));
+            ui.label(format!("Reference   {}", reference.name))
+                .on_hover_text(reference.root.display().to_string());
             if ui.small_button("Clear reference").clicked() {
                 window.reference = None;
                 window.use_reference = false;

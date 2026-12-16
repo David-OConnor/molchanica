@@ -38,36 +38,43 @@ impl Window {
         }
 
         let valid = names.len() == self.ligands.len();
-        let open = section_header(ui, "4   Moveable residues", |ui, open| {
-            if open
-                && let Some(base) = &self.reference
-                && !base.settings.water
-                && ui
-                    .button("Match reference regions")
-                    .on_hover_text("Match by chain and number. Check identities and charge.")
-                    .clicked()
-            {
-                s.shell = Shell::Manual;
-                s.include = base.signature.movable.iter().cloned().collect();
-                s.exclude.clear();
-                s.quantum = base.signature.quantum.iter().cloned().collect();
-            }
+        let open = section_header(
+            ui,
+            "4   Moveable residues: Mark as QM and Active (classical FFs)",
+            |ui, open| {
+                if open
+                    && let Some(base) = &self.reference
+                    && !base.settings.water
+                    && ui
+                        .button("Match reference regions")
+                        .on_hover_text("Match by chain and number. Check identities and charge.")
+                        .clicked()
+                {
+                    s.shell = Shell::Manual;
+                    s.include = base.signature.movable.iter().cloned().collect();
+                    s.exclude.clear();
+                    s.quantum = base.signature.quantum.iter().cloned().collect();
+                    self.manual_electronic.qm = false;
+                }
 
-            if !valid {
-                ui.colored_label(COLOR_AMBER, "Choose the reactants again in Complex.");
-            } else if !list.is_empty() && ligand_count > 0 {
-                let ligands = names.join(" + ");
-                ui.vertical(|ui| {
-                    let qm: Vec<_> = list.iter().filter(|r| s.quantum.contains(&r.key)).collect();
-                    let atoms = ligand_count + qm.iter().map(|r| r.side.len()).sum::<usize>();
-                    summary("QM", &ligands, &qm, atoms, "side chain", ui);
+                if !valid {
+                    ui.colored_label(COLOR_AMBER, "Choose the reactants again in Complex.");
+                } else if !list.is_empty() && ligand_count > 0 {
+                    let ligands = names.join(" + ");
+                    ui.vertical(|ui| {
+                        let qm: Vec<_> =
+                            list.iter().filter(|r| s.quantum.contains(&r.key)).collect();
+                        let atoms = ligand_count + qm.iter().map(|r| r.side.len()).sum::<usize>();
+                        summary("QM", &ligands, &qm, atoms, "side chain", ui);
 
-                    let active: Vec<_> = list.iter().filter(|r| s.movable(r)).collect();
-                    let atoms = ligand_count + active.iter().map(|r| r.whole.len()).sum::<usize>();
-                    summary("Active", &ligands, &active, atoms, "residue", ui);
-                });
-            }
-        });
+                        let active: Vec<_> = list.iter().filter(|r| s.movable(r)).collect();
+                        let atoms =
+                            ligand_count + active.iter().map(|r| r.whole.len()).sum::<usize>();
+                        summary("Active", &ligands, &active, atoms, "residue", ui);
+                    });
+                }
+            },
+        );
 
         if !open || !valid {
             return;

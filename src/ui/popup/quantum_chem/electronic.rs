@@ -162,6 +162,7 @@ pub(super) fn side_chain(p: &MoleculePeptide, ids: &[usize], r: &Residue) -> Opt
         | (Val, [3, 0, 0, 0, 7])
         | (Ile | Leu, [4, 0, 0, 0, 9])
         | (Asn, [2, 1, 1, 0, 4])
+        | (Cit, [4, 2, 1, 0, 9])
         | (Gln, [3, 1, 1, 0, 6])
         | (Met, [3, 0, 0, 1, 7])
         | (Phe, [7, 0, 0, 0, 7])

@@ -8,24 +8,27 @@ use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::{
     MolType, Residue,
+    common::MolVisibility,
     peptide::MoleculePeptide,
     pocket::{POCKET_DIST_THRESH_DEFAULT, Pocket},
 };
 
+use na_seq::{AaIdent, AminoAcid};
+
 use crate::{
     button,
     cam::{cam_look_at, move_cam_to_sel},
-    drawing::{MoleculeView, peptide::draw_peptide, wrappers::draw_all_pockets},
+    drawing::{aa_highlight::AMINO_ACIDS, MoleculeView, peptide::draw_peptide, wrappers::draw_all_pockets},
     label,
     peptide_ligands::{attach_lig, detach_het_res, remove_het_res, set_res_hetero},
     render::MESH_POCKET_START,
     selection::{SelAtom, Selection, aa_res_matches, parse_aa_res},
     state::{ResMgmtFilter, State},
     ui::{
-        COL_SPACING, COLOR_ACTION, COLOR_REMOVE, ROW_SPACING,
+        COL_SPACING, COLOR_AMBER, COLOR_ACTION, COLOR_REMOVE, ROW_SPACING,
         misc::{active_color, selector},
     },
-    util::{RedrawFlags, make_lig_from_res, orbit_center},
+    util::{RedrawFlags, handle_err, handle_success, make_lig_from_res, orbit_center},
 };
 
 /// Fits "Unhide", so columns don't shift when a row toggles.
@@ -57,7 +60,11 @@ pub(in crate::ui) fn res_chain_id<'a>(mol: &'a MoleculePeptide, res: &Residue) -
 /// the next term to the chain ID. "ser42", "ser 42" or "s42" match that residue exactly. `query`
 /// must be lowercase.
 fn res_matches_search(query: &str, res: &Residue, chain: &str) -> bool {
-    let name = res.res_type.to_string().to_lowercase();
+    let name = if res.res_type == ResidueType::AminoAcid(AminoAcid::Cit) {
+        "cit (x) cir citrulline".to_owned()
+    } else {
+        res.res_type.to_string().to_lowercase()
+    };
     let serial_number = res.serial_number.to_string();
     let chain = chain.to_lowercase();
 
@@ -246,6 +253,218 @@ pub(super) fn select_peptide_residue(state: &mut State, peptide_i: usize, res_i:
     state.ui.selection = Selection::Residue(res_i);
 }
 
+#[derive(Clone, Default)]
+struct Substitution {
+    replacement: Option<AminoAcid>,
+    equivalent: bool,
+    replace_nh2: bool,
+}
+
+fn substitute_button(
+    ui: &mut Ui,
+    mol: &MoleculePeptide,
+    index: usize,
+    from: AminoAcid,
+) -> Option<(Vec<usize>, AminoAcid, bool)> {
+    let button = ui
+        .button("Substitute")
+        .on_hover_text("Replace this amino acid in a copy of the protein.");
+    let id = ui.make_persistent_id(("substitute", &mol.common.ident, index, from));
+    let mut choice = if button.clicked() {
+        Substitution::default()
+    } else {
+        ui.data(|d| d.get_temp::<Substitution>(id))?
+    };
+
+    // The amino acid dropdown needs egui's single menu slot.
+    let mut apply = None;
+    let dialog = egui::Modal::new(id).show(ui.ctx(), |ui| {
+        ui.set_width(310.);
+        let equivalents = mol.equivalent_residues(index);
+        let res = &mol.residues[index];
+        let chain = res_chain_id(mol, res);
+        let aa = from.to_str(AaIdent::ThreeLetters);
+        let name = format!("{chain}:{aa}{}", res.serial_number);
+
+        ui.horizontal(|ui| {
+            ui.strong(format!("Replace {name} with"));
+            ComboBox::from_id_salt(id)
+                .width(135.)
+                .selected_text(
+                    choice
+                        .replacement
+                        .map(substitute_name)
+                        .unwrap_or_else(|| "Choose...".into()),
+                )
+                .show_ui(ui, |ui| {
+                    for aa in AMINO_ACIDS {
+                        if aa != from && aa != AminoAcid::Sec {
+                            ui.selectable_value(
+                                &mut choice.replacement,
+                                Some(aa),
+                                substitute_name(aa),
+                            );
+                        }
+                    }
+                });
+        });
+
+        if from == AminoAcid::Arg && choice.replacement == Some(AminoAcid::Cit) {
+            ui.horizontal(|ui| {
+                ui.label("Oxygen replaces");
+                ui.selectable_value(&mut choice.replace_nh2, false, "NH1");
+                ui.selectable_value(&mut choice.replace_nh2, true, "NH2");
+            });
+        } else {
+            choice.replace_nh2 = false;
+        }
+
+        if equivalents.len() > 1 {
+            ui.checkbox(&mut choice.equivalent, "Apply to equivalent visible chains")
+                .on_hover_text(
+                    "Match identical sequences or numbered residues with at least 90% overlap and no amino acid mismatches.",
+                );
+        } else {
+            choice.equivalent = false;
+        }
+
+        let sites = if choice.equivalent { equivalents } else { vec![index] };
+        let labels = sites
+            .iter()
+            .map(|&i| {
+                let r = &mol.residues[i];
+
+                format!("{}:{}", res_chain_id(mol, r), r.serial_number)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        ui.label(format!("Sites  {labels}"));
+        ui.weak(
+            "Keep the backbone fixed and relax side-chain clashes. The original protein stays in the scene, hidden.",
+        );
+
+        if choice.replacement == Some(AminoAcid::Cit) {
+            ui.colored_label(
+                COLOR_AMBER,
+                "Cit uses experimental Amber parameters. Check the urea orientation before calculating.",
+            );
+        }
+
+        ui.add_space(ROW_SPACING);
+        ui.horizontal(|ui| {
+            let confirm = Button::new(RichText::new("Create substituted copy").color(COLOR_ACTION));
+            if ui.add_enabled(choice.replacement.is_some(), confirm).clicked()
+                && let Some(aa) = choice.replacement
+            {
+                apply = Some((sites, aa, choice.replace_nh2));
+                ui.close();
+            }
+
+            if ui.button("Cancel").clicked() {
+                ui.close();
+            }
+        });
+    });
+
+    if dialog.should_close() {
+        ui.data_mut(|d| d.remove::<Substitution>(id));
+    } else {
+        ui.data_mut(|d| d.insert_temp(id, choice));
+    }
+
+    apply
+}
+
+fn substitute_name(aa: AminoAcid) -> String {
+    if aa == AminoAcid::Cit {
+        return "Cit (citrulline)".into();
+    }
+
+    aa.to_string()
+}
+
+fn apply_substitution(
+    state: &mut State,
+    source: usize,
+    sites: &[usize],
+    to: AminoAcid,
+    replace_nh2: bool,
+    redraw: &mut RedrawFlags,
+) -> std::io::Result<()> {
+    let p = &state.peptides[source];
+    let r = &p.residues[sites[0]];
+    let ResidueType::AminoAcid(from) = r.res_type else {
+        return Err(std::io::Error::other("Choose an amino acid."));
+    };
+
+    let chains = sites
+        .iter()
+        .map(|&i| res_chain_id(p, &p.residues[i]))
+        .collect::<Vec<_>>()
+        .join("+");
+    let stem = format!(
+        "{} {}-{}{}{}",
+        p.common.ident,
+        chains,
+        from.to_str(AaIdent::ThreeLetters),
+        r.serial_number,
+        to.to_str(AaIdent::ThreeLetters)
+    );
+    let stem = if replace_nh2 {
+        format!("{stem} (O at NH2)")
+    } else {
+        stem
+    };
+    let mut name = stem.clone();
+    let mut suffix = 2;
+    while state.peptides.iter().any(|p| p.common.ident == name) {
+        name = format!("{stem} ({suffix})");
+        suffix += 1;
+    }
+
+    let mut obstacles = Vec::new();
+    for ligand in &state.ligands {
+        if ligand.common.visible() {
+            for (atom, &pos) in ligand.common.atoms.iter().zip(&ligand.common.atom_posits) {
+                let mut a = atom.to_generic();
+                a.posit = pos;
+                obstacles.push(a);
+            }
+        }
+    }
+
+    let mut variant = p.substituted(
+        sites,
+        to,
+        replace_nh2,
+        &state.templates.amino_acid,
+        &obstacles,
+        name.clone(),
+    )?;
+    variant.source_cif = Some(crate::file_io::peptide_cif::variant_source(&variant)?);
+
+    let index = state.peptides.len();
+    state.peptides.push(variant);
+    state.peptides[source].common.visibility = MolVisibility::Hidden;
+    state.volatile.active_mol = Some((MolType::Peptide, index));
+    select_peptide_residue(state, index, sites[0]);
+    state.volatile.flags.update_ss_mesh = true;
+    state.volatile.aa_seq_display_cache.dirty = true;
+
+    let qc = state.ui.tool_windows.quantum_chem();
+    if !qc.busy() {
+        qc.pocket.substitution(source, index);
+    }
+
+    redraw.set_all();
+    handle_success(
+        &mut state.ui,
+        format!("Created {name}. The original protein is hidden."),
+    );
+
+    Ok(())
+}
+
 /// Create ligands from hetero residues and pockets around protein residues.
 // todo: Move A/R
 pub(in crate::ui::popup) fn lig_pocket_from_het_res(
@@ -340,6 +559,7 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
     let mut res_to_toggle_active = None;
     let mut res_to_set_hetero = None;
     let mut res_to_remove = None;
+    let mut substitute = None;
     let mut close = false;
 
     let filter = state.ui.popup.res_mgmt_filter;
@@ -425,7 +645,15 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
                         res_to_toggle_active = Some(res_i);
                     }
 
-                    if is_ligand
+                    if let ResidueType::AminoAcid(aa) = res.res_type {
+                        let result = ui.push_id((peptide_i, res_i), |ui| {
+                            substitute_button(ui, mol, res_i, aa)
+                        });
+
+                        if let Some(change) = result.inner {
+                            substitute = Some(change);
+                        }
+                    } else if is_ligand
                         && ui
                             .button(RichText::new("Make lig").color(COLOR_ACTION))
                             .on_hover_text(
@@ -528,6 +756,14 @@ pub(in crate::ui::popup) fn lig_pocket_from_het_res(
                 }
             });
     });
+
+    if let Some((sites, to, replace_nh2)) = substitute {
+        if let Err(e) = apply_substitution(state, peptide_i, &sites, to, replace_nh2, redraw) {
+            handle_err(&mut state.ui, format!("Unable to substitute residue. {e}"));
+        }
+
+        return;
+    }
 
     if close {
         state.ui.popup.lig_pocket_creation = false;
