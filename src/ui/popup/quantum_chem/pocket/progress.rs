@@ -107,7 +107,7 @@ fn live_details(run: &RunStatus, control: &RunControl, ui: &mut Ui) {
                 };
 
                 ui.label(format!(
-                    "{action} {a}–{b}   {:.3} → {:.3} Å",
+                    "{action} {a}–{b}   {:.3} -> {:.3} Å",
                     coord.start, coord.end
                 ));
             }

@@ -22,7 +22,7 @@ use egui::{
 use egui_file_dialog::{FileDialog, FileDialogConfig, Filter, OpeningMode};
 use graphics::{AdapterInfo, DeviceType, EngineUpdates, Scene};
 use mol_defs::molecules::peptide::MoleculePeptide;
-use na_seq::{SeqType, Sequence};
+use na_seq::{AminoAcid, SeqType, Sequence, SequenceData};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -699,7 +699,57 @@ fn replace_sequence_input(
     sequence: &Sequence,
 ) -> Result<String, String> {
     let kind = sequence_type_label(sequence);
-    let letters = sequence.data.to_letters();
+    let mut letters = sequence.data.to_letters();
+    let mut cit = Vec::new();
+    if let SequenceData::AminoAcid(residues) = &sequence.data {
+        for (i, aa) in residues.iter().enumerate() {
+            if *aa == AminoAcid::Cit {
+                cit.push(i);
+            }
+        }
+    }
+
+    // Predictors take the parent sequence plus explicit CCD modifications.
+    for &i in cit.iter().rev() {
+        let inline =
+            matches!(target, SequenceTarget::Document { field, .. } if field == "input_fasta");
+        letters.replace_range(i..=i, if inline { "(CIR)" } else { "R" });
+    }
+
+    let modifications = |item: &mut Map<String, Value>, document: bool| {
+        let base = usize::from(tool != Tool::EsmFold2);
+        let mut entries = item
+            .get("modifications")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let count = entries.len();
+        entries.retain(|m| {
+            let code = ["residue", "ccd", "ptmType"]
+                .iter()
+                .find_map(|&k| m.get(k)?.as_str());
+
+            !matches!(code, Some("CIR" | "CCD_CIR"))
+        });
+
+        if cit.is_empty() && entries.len() == count {
+            return;
+        }
+
+        entries.extend(cit.iter().map(|i| {
+            let pos = i + base;
+            if !document {
+                return json!({"position": pos, "residue": "CIR"});
+            }
+
+            match tool {
+                Tool::AlphaFold3 => json!({"ptmPosition": pos, "ptmType": "CIR"}),
+                Tool::OpenDde | Tool::Protenix => json!({"ptmPosition": pos, "ptmType": "CCD_CIR"}),
+                _ => json!({"position": pos, "ccd": "CIR"}),
+            }
+        }));
+        item.insert("modifications".into(), Value::Array(entries));
+    };
 
     match target {
         SequenceTarget::Molecule(index) => {
@@ -711,6 +761,7 @@ fn replace_sequence_input(
                 .ok_or_else(|| format!("Molecule {} is missing", index + 1))?;
             molecule.insert("type".into(), json!(kind));
             molecule.insert("sequence".into(), json!(letters));
+            modifications(molecule, false);
             molecule.remove("ligand");
             molecule.remove("ion");
             serde_json::to_string(&boxes).map_err(|error| error.to_string())
@@ -734,6 +785,10 @@ fn replace_sequence_input(
                 .and_then(Value::as_object_mut)
                 .ok_or_else(|| format!("Molecule {} is missing in the YAML", entity + 1))?;
             replace_keyed_entity(item, kind, &letters);
+            if let Some(details) = item.get_mut(kind).and_then(Value::as_object_mut) {
+                modifications(details, true);
+            }
+
             serde_yaml::to_string(&document).map_err(|error| error.to_string())
         }
         SequenceTarget::Document { field, job, entity } if field == "input_json" => {
@@ -769,6 +824,13 @@ fn replace_sequence_input(
                 item.insert("chain_ids".into(), ids);
                 item.insert("molecule_type".into(), json!(kind));
                 item.insert("sequence".into(), json!(letters));
+                if !cit.is_empty() {
+                    let mods = cit
+                        .iter()
+                        .map(|i| ((i + 1).to_string(), json!("CIR")))
+                        .collect();
+                    item.insert("non_canonical_residues".into(), Value::Object(mods));
+                }
             } else if matches!(tool, Tool::OpenDde | Tool::Protenix) {
                 let chain_key = match kind {
                     "protein" => "proteinChain",
@@ -797,14 +859,21 @@ fn replace_sequence_input(
                     details
                 };
                 details["sequence"] = json!(letters);
+                if let Some(entry) = details.as_object_mut() {
+                    modifications(entry, true);
+                }
                 item.insert(chain_key.into(), details);
             } else if tool == Tool::AlphaFold3 {
                 replace_keyed_entity(item, kind, &letters);
+                if let Some(details) = item.get_mut(kind).and_then(Value::as_object_mut) {
+                    modifications(details, true);
+                }
             } else {
                 item.insert("type".into(), json!(kind));
                 item.insert("sequence".into(), json!(letters));
                 item.remove("smiles");
                 item.remove("ccd");
+                modifications(item, true);
             }
             serde_json::to_string_pretty(&document).map_err(|error| error.to_string())
         }

@@ -13,7 +13,6 @@ use std::{fmt::Write as _, io};
 
 use bio_files::ResidueType;
 use mol_defs::molecules::{Atom, peptide::MoleculePeptide};
-use na_seq::AaIdent;
 
 /// What to include in the written file.
 #[derive(Clone, Debug)]
@@ -148,7 +147,7 @@ pub fn chain_letter(chain_id: &str, chain_index: usize) -> char {
 
 fn residue_name(res_type: &ResidueType) -> String {
     let name = match res_type {
-        ResidueType::AminoAcid(aa) => aa.to_str(AaIdent::ThreeLetters),
+        ResidueType::AminoAcid(aa) => aa.ccd_code(),
         ResidueType::Water => "HOH".to_owned(),
         ResidueType::Other(name) => name.clone(),
     };
@@ -167,7 +166,11 @@ fn write_atom_record(
     residue_number: u32,
     hetero: bool,
 ) -> io::Result<()> {
-    let record = if hetero { "HETATM" } else { "ATOM  " };
+    let record = if hetero || residue_name == "CIR" {
+        "HETATM"
+    } else {
+        "ATOM  "
+    };
     let element = atom.element.to_letter().to_ascii_uppercase();
     let name = atom
         .type_in_res
@@ -175,6 +178,11 @@ fn write_atom_record(
         .map(|t| t.to_string())
         .or_else(|| atom.type_in_res_general.clone())
         .unwrap_or_else(|| element.clone());
+    let name = if residue_name == "CIR" {
+        bio_files::cir_atom_name(&name, true)
+    } else {
+        &name
+    };
 
     let _ = writeln!(
         out,

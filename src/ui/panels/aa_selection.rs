@@ -137,7 +137,7 @@ pub(in crate::ui) fn aa_selection(state: &mut State, redraw: &mut bool, ui: &mut
             for aa in AMINO_ACIDS {
                 let count = residues.iter().filter(|(kind, _)| *kind == aa).count();
                 // Selenocysteine is supported by the molecule model; show it only when present.
-                if aa == AminoAcid::Sec && count == 0 {
+                if matches!(aa, AminoAcid::Sec | AminoAcid::Cit) && count == 0 {
                     continue;
                 }
                 let selected = settings.amino_acids.contains(&aa);

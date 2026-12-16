@@ -41,7 +41,7 @@ impl Default for Controls {
 }
 
 fn catalytic_header(marked: &[&Residue], ui: &mut Ui) -> bool {
-    let open = section_header(ui, "2   Catalytic residues", |ui, _| {
+    let open = section_header(ui, "2   Catalytic residue selection", |ui, _| {
         if marked.is_empty() {
             ui.colored_label(COLOR_AMBER, "0 catalytic residues selected");
             return;

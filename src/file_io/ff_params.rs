@@ -26,7 +26,7 @@ use dynamics::{
         opls::OplsSet,
     },
 };
-use na_seq::{AaIdent, AminoAcidGeneral, Nucleotide};
+use na_seq::{AminoAcidGeneral, Nucleotide};
 
 use crate::{
     md::force_fields::family_name,
@@ -216,7 +216,7 @@ fn prot_map_mut(set: &mut ProtFfChargeMapSet, sel: ProtMapSel) -> &mut ProtFfCha
 /// The residue name used in Amber libs. E.g. "ALA", or "NALA" in the N-terminus lib.
 fn aa_lib_tag(aa: &AminoAcidGeneral, sel: ProtMapSel) -> String {
     let tag = match aa {
-        AminoAcidGeneral::Standard(a) => a.to_str(AaIdent::ThreeLetters).to_uppercase(),
+        AminoAcidGeneral::Standard(a) => a.ccd_code(),
         AminoAcidGeneral::Variant(v) => v.to_string(),
     };
 

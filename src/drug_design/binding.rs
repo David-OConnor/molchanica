@@ -15,7 +15,7 @@ use mol_defs::{
     mmcif_edit::{CifCategory, CifDoc, CifRow},
     molecules::{common::MoleculeCommon, peptide::MoleculePeptide},
 };
-use na_seq::{AaIdent, Element};
+use na_seq::{AaIdent, AminoAcid, Element};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -96,7 +96,7 @@ pub fn receptor_chains(protein: &MoleculePeptide, selected: &Chains) -> Vec<Rece
 pub fn residue_label(protein: &MoleculePeptide, residue: usize) -> String {
     let res = &protein.residues[residue];
     let name = match &res.res_type {
-        ResidueType::AminoAcid(aa) => aa.to_str(AaIdent::ThreeLetters).to_ascii_uppercase(),
+        ResidueType::AminoAcid(aa) => aa.ccd_code(),
         other => other.to_string(),
     };
     let chain = res
@@ -426,7 +426,7 @@ fn template_cif(protein: &MoleculePeptide, chains: &[ReceptorChain]) -> Result<S
             let ResidueType::AminoAcid(aa) = residue.res_type else {
                 unreachable!()
             };
-            let monomer = aa.to_str(AaIdent::ThreeLetters).to_ascii_uppercase();
+            let monomer = aa.ccd_code();
             let number = (i + 1).to_string();
             if new {
                 sequence.push_row(CifRow::new(vec![
@@ -457,8 +457,14 @@ fn template_cif(protein: &MoleculePeptide, chains: &[ReceptorChain]) -> Result<S
                         format!("Missing atom name in {}.", residue_label(protein, r))
                     })?;
 
+                let (group, name) = if aa == AminoAcid::Cit {
+                    ("HETATM", bio_files::cir_atom_name(&name, true).to_owned())
+                } else {
+                    ("ATOM", name)
+                };
+
                 sites.push_row(CifRow::new(vec![
-                    "ATOM".into(),
+                    group.into(),
                     (sites.len() + 1).to_string(),
                     atom.element.to_letter(),
                     name,
@@ -540,13 +546,13 @@ impl PredictionRequest {
         let mut molecules = Vec::new();
         let mut mapping = Vec::new();
         let mut contacts = Vec::new();
-        let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+        let mut groups: Vec<(&ReceptorChain, Vec<&str>)> = Vec::new();
         for chain in &chains {
             if chain.sequence.len() != chain.residues.len()
                 || !chain
                     .sequence
                     .chars()
-                    .all(|aa| "ACDEFGHIKLMNPQRSTVWY".contains(aa))
+                    .all(|aa| "ACDEFGHIKLMNPQRSTVWYX".contains(aa))
             {
                 return Err(format!(
                     "Chain {} needs modified-residue input in Predict structure.",
@@ -554,10 +560,10 @@ impl PredictionRequest {
                 ));
             }
 
-            if let Some((_, ids)) = groups.iter_mut().find(|(seq, _)| *seq == chain.sequence) {
+            if let Some((_, ids)) = groups.iter_mut().find(|(c, _)| c.sequence == chain.sequence) {
                 ids.push(&chain.id);
             } else {
-                groups.push((&chain.sequence, vec![&chain.id]));
+                groups.push((chain, vec![&chain.id]));
             }
 
             for (i, &r) in chain.residues.iter().enumerate() {
@@ -580,8 +586,19 @@ impl PredictionRequest {
             );
         }
 
-        for (sequence, ids) in groups {
-            molecules.push(json!({"type": "protein", "id": ids.join(","), "sequence": sequence, "modifications": []}));
+        for (chain, ids) in groups {
+            let mut sequence = String::new();
+            let mut modifications = Vec::new();
+            for (i, &r) in chain.residues.iter().enumerate() {
+                if protein.residues[r].res_type == ResidueType::AminoAcid(AminoAcid::Cit) {
+                    sequence.push('R');
+                    modifications.push(json!({"position": i + 1, "residue": "CIR"}));
+                } else {
+                    sequence.push(chain.sequence.as_bytes()[i] as char);
+                }
+            }
+
+            molecules.push(json!({"type": "protein", "id": ids.join(","), "sequence": sequence, "modifications": modifications}));
         }
         molecules.push(json!({"type": "ligand", "id": binder, "ligand": ligand_input}));
 

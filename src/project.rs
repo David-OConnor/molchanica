@@ -32,7 +32,7 @@ use mol_defs::{
     },
 };
 use na_seq::{
-    AaIdent, AminoAcid, AtomTypeInRes, Element, Nucleotide, SeqFeature, SeqRange, SeqTopology,
+    AminoAcid, AtomTypeInRes, Element, Nucleotide, SeqFeature, SeqRange, SeqTopology,
     Sequence, SequenceData, Strand,
 };
 use serde::{Deserialize, Serialize};
@@ -406,7 +406,7 @@ impl SavedResidue {
             serial: r.serial_number,
             name: match &r.res_type {
                 ResidueType::Water => "HOH".into(),
-                ResidueType::AminoAcid(aa) => aa.to_str(AaIdent::ThreeLetters).to_uppercase(),
+                ResidueType::AminoAcid(aa) => aa.ccd_code(),
                 ResidueType::Other(name) => name.clone(),
             },
             atoms: r.atoms.clone(),
@@ -433,7 +433,9 @@ impl SavedResidue {
             .collect::<io::Result<_>>()?;
 
         // Older projects used the display form, e.g. "Lys (K)".
-        let res_type = if kind == MolType::NucleicAcid {
+        let res_type = if kind == MolType::NucleicAcid
+            || (self.name == "CIR" && self.end == ResidueEnd::Hetero as u8)
+        {
             ResidueType::Other(self.name)
         } else if kind == MolType::Peptide
             && let Some((code, _)) = self.name.split_once(" (")
@@ -1394,6 +1396,14 @@ fn active_site(mol: &MolGenericRef<'_>) -> Vec<usize> {
 
 /// Saves, and sets this as the open project.
 pub fn save(state: &mut State, scene: &Scene, path: &Path) -> io::Result<()> {
+    state.project = Some(write_snapshot(state, scene, path)?);
+    record_history(state, path);
+
+    Ok(())
+}
+
+/// Write a project without switching scenes or changing recent files.
+pub(crate) fn write_snapshot(state: &State, scene: &Scene, path: &Path) -> io::Result<Project> {
     if state.volatile.operating_mode != OperatingMode::Primary {
         return Err(invalid("Finish molecule editing before saving a project"));
     }
@@ -1504,18 +1514,15 @@ pub fn save(state: &mut State, scene: &Scene, path: &Path) -> io::Result<()> {
         encoder.finish()?.sync_all()?;
         fs::rename(&temporary, path)
     })();
-    if result.is_err() {
+    if let Err(error) = result {
         let _ = fs::remove_file(&temporary);
-        return result;
+        return Err(error);
     }
 
-    state.project = Some(Project {
+    Ok(Project {
         name: meta.name,
         path: path.to_owned(),
-    });
-    record_history(state, path);
-
-    Ok(())
+    })
 }
 
 /// Adds the project to recent files, to reopen at startup. Items it holds or replaced won't also

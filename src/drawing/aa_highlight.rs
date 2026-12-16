@@ -8,9 +8,9 @@ use na_seq::AminoAcid::{self, *};
 
 use crate::state::AaSelection;
 
-pub const AMINO_ACIDS: [AminoAcid; 21] = [
+pub const AMINO_ACIDS: [AminoAcid; 22] = [
     Ala, Arg, Asn, Asp, Cys, Gln, Glu, Gly, His, Ile, Leu, Lys, Met, Phe, Pro, Ser, Thr, Trp, Tyr,
-    Val, Sec,
+    Val, Cit, Sec,
 ];
 
 /// Use the same C-alpha / atom-serial assignment as the ribbon builder. Missing secondary

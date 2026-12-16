@@ -173,6 +173,12 @@ impl Report {
         Some((self.points[2].as_ref()?.energy - reactant.energy) * KCAL_PER_HARTREE)
     }
 
+    pub fn reaction_energy(&self) -> Option<f64> {
+        let (reactant, product) = self.ends()?;
+
+        Some((product.energy - reactant.energy) * KCAL_PER_HARTREE)
+    }
+
     pub fn comparison(&self, reference: &Self) -> io::Result<f64> {
         let (a, b) = (&self.settings, &reference.settings);
         validate(
