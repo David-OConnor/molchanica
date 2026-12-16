@@ -1979,6 +1979,7 @@ pub(crate) fn apply(
 
     state.peptides = restored.peptides;
     state.ligands = restored.ligands;
+    state.ui.binding.reset_inputs();
     state.volatile.dialogs.conformer_import = None;
     state.small_mol_topologies = conformer_sets;
     state.ui.mol_picker.topologies = topology_picker;

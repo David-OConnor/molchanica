@@ -39,6 +39,7 @@ use super::{
 };
 use crate::{
     compute_caps,
+    drug_design::binding,
     external_tools::{
         self, RunControl, Tool,
         pdb_write::{PdbWriteOptions, peptide_to_pdb},
@@ -1224,7 +1225,7 @@ pub(crate) struct ToolWindow {
     /// When set, the window shows results only (without the input form), under this heading.
     /// `None` shows the job setup form.
     results_heading: Option<&'static str>,
-    boltz_outputs: HashMap<PathBuf, Vec<(String, Result<Value, String>)>>,
+    boltz_outputs: HashMap<PathBuf, BoltzOutputs>,
     /// Height of the controls under the form, as of last frame.
     footer_height: f32,
     /// The ORCA backend's form, for the quantum chemistry window.
@@ -1614,6 +1615,7 @@ impl ToolWindow {
     pub(crate) fn for_binding() -> Self {
         let mut window = Self::new(ToolWindowKind::StructurePrediction);
         window.tool = Tool::Boltz2;
+
         window
     }
 
@@ -1629,7 +1631,8 @@ impl ToolWindow {
         compute: &Compute,
         lists: &mut PageLists,
         ui: &mut Ui,
-        make_request: impl FnOnce() -> Result<crate::drug_design::binding::PredictionRequest, String>,
+        ready: bool,
+        make_request: impl FnOnce() -> Result<binding::PredictionRequest, String>,
     ) -> Option<PathBuf> {
         self.poll();
         self.handle_picked_file(ui);
@@ -1647,7 +1650,7 @@ impl ToolWindow {
         ui.horizontal_wrapped(|ui| {
             run = ui
                 .add_enabled(
-                    !busy && (remote || (installed && spec.is_supported())),
+                    ready && !busy && (remote || (installed && spec.is_supported())),
                     Button::new(RichText::new("Predict complex + affinity").color(COLOR_ACTION)),
                 )
                 .clicked();
@@ -1706,6 +1709,7 @@ impl ToolWindow {
         if !self.results.is_empty() {
             ui.small("Results below belong to their saved inputs, which may differ from the current controls.");
         }
+
         self.results_ui(lists, ui)
     }
 
@@ -2987,32 +2991,11 @@ impl ToolWindow {
             let outputs = self
                 .boltz_outputs
                 .entry(result.directory.clone())
-                .or_insert_with(|| {
-                    let provenance = result.directory.join("binding-input.json");
-                    result
-                        .files
-                        .iter()
-                        .chain(provenance.is_file().then_some(&provenance))
-                        .filter_map(|path| {
-                            let name = path.file_name()?.to_str()?;
-                            if !(name.starts_with("affinity_")
-                                || name.starts_with("confidence_")
-                                || name == "binding-input.json")
-                                || !name.ends_with(".json")
-                            {
-                                return None;
-                            }
-                            let value = read_output_text(path, MAX_PREVIEW_BYTES)
-                                .map_err(|e| e.to_string())
-                                .and_then(|text| {
-                                    serde_json::from_str(&text).map_err(|e| e.to_string())
-                                });
-                            Some((name.to_owned(), value))
-                        })
-                        .collect()
-                });
+                .or_insert_with(|| BoltzOutputs::load(result));
             boltz_summary_ui(outputs, ui);
+            outputs.predicted_contacts(result, ui);
         }
+
         let mut load = None;
         let can_load_structure = |path: &Path| {
             output_category(path) == Some(DataCategory::Structure)
@@ -3169,36 +3152,126 @@ impl ToolWindow {
     }
 }
 
-/// Scientific summaries keep both affinity heads and structural confidence separate.
-fn boltz_summary_ui(outputs: &[(String, Result<Value, String>)], ui: &mut Ui) {
-    use crate::drug_design::binding::AffinityPrediction;
+struct BoltzOutputs {
+    scores: Vec<(String, Result<Value, String>)>,
+    input: Option<Result<binding::SavedBinding, String>>,
+    contacts: HashMap<PathBuf, Result<Vec<binding::ResidueContact>, String>>,
+}
 
-    ui.strong("Predicted affinity · Boltz-2");
-    if let Some((_, Ok(input))) = outputs
-        .iter()
-        .find(|(name, _)| name == "binding-input.json")
-    {
-        ui.label(format!(
-            "Saved job: {} · protein: {}",
-            input["job_name"].as_str().unwrap_or("—"),
-            input["protein"]["identifier"].as_str().unwrap_or("—")
-        ));
-        ui.label(format!(
-            "Ligand SMILES: {}",
-            input["ligand_smiles"].as_str().unwrap_or("—")
-        ));
+impl BoltzOutputs {
+    fn load(result: &AdapterResult) -> Self {
+        let provenance = result.directory.join("binding-input.json");
+        let input = provenance.is_file().then(|| {
+            let file = fs::File::open(provenance).map_err(|e| e.to_string())?;
+
+            serde_json::from_reader(io::BufReader::new(file)).map_err(|e| e.to_string())
+        });
+
+        let scores = result
+            .files
+            .iter()
+            .filter_map(|path| {
+                let name = path.file_name()?.to_str()?;
+                if !(name.starts_with("affinity_") || name.starts_with("confidence_"))
+                    || !name.ends_with(".json")
+                {
+                    return None;
+                }
+
+                let value = read_output_text(path, MAX_PREVIEW_BYTES)
+                    .map_err(|e| e.to_string())
+                    .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()));
+
+                Some((name.to_owned(), value))
+            })
+            .collect();
+
+        Self {
+            scores,
+            input,
+            contacts: HashMap::new(),
+        }
     }
-    let mut found = false;
+
+    fn predicted_contacts(&mut self, result: &AdapterResult, ui: &mut Ui) {
+        let Some(Ok(input)) = &self.input else {
+            return;
+        };
+
+        for path in &result.files {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !name.contains("_model_") || !name.ends_with(".cif") {
+                continue;
+            }
+
+            CollapsingHeader::new(format!("Predicted contacts · {name}")).id_salt(path).show(ui, |ui| {
+                ui.small("Heavy atoms within 4 Å in this prediction. Labels use the original protein numbering.");
+                let contacts = self.contacts.entry(path.clone()).or_insert_with(|| input.contacts(path));
+                match contacts {
+                    Ok(rows) if rows.is_empty() => { ui.label("No contacts within 4 Å."); }
+                    Ok(rows) => {
+                        ScrollArea::vertical().max_height(150.).show(ui, |ui| {
+                            for row in rows {
+                                ui.label(format!("{} · {:.2} Å closest · {} atom pairs", row.label, row.closest_distance_a, row.atom_pairs));
+                            }
+                        });
+                    }
+                    Err(error) => { ui.colored_label(Color32::ORANGE, error.as_str()); }
+                }
+            });
+        }
+    }
+}
+
+fn boltz_summary_ui(outputs: &BoltzOutputs, ui: &mut Ui) {
+    let has_affinity = outputs
+        .scores
+        .iter()
+        .any(|(name, _)| name.starts_with("affinity_"));
+    if let Some(input) = &outputs.input {
+        match input {
+            Ok(input) => {
+                ui.label(format!(
+                    "Saved job · {} · {}",
+                    input.job_name,
+                    input.protein_name()
+                ));
+                if let Some(code) = &input.ligand_ccd {
+                    ui.label(format!("Ligand CCD · {code}"));
+                } else if let Some(smiles) = &input.ligand_smiles {
+                    ui.label(format!("Ligand SMILES · {smiles}"));
+                }
+            }
+            Err(error) => {
+                ui.colored_label(
+                    Color32::ORANGE,
+                    format!("Could not read the saved inputs. {error}"),
+                );
+            }
+        }
+    }
+
+    if has_affinity {
+        ui.strong("Predicted affinity · highest-ranked structure (model 0)");
+    } else if outputs.input.is_some() {
+        ui.colored_label(
+            Color32::ORANGE,
+            "No affinity output in this run. Check the run log.",
+        );
+    }
+
     for (name, value) in outputs
+        .scores
         .iter()
         .filter(|(name, _)| name.starts_with("affinity_"))
     {
-        found = true;
         ui.label(name);
         let prediction = value
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(AffinityPrediction::parse);
+            .and_then(binding::AffinityPrediction::parse);
         match prediction {
             Err(error) => {
                 ui.colored_label(Color32::ORANGE, error);
@@ -3206,7 +3279,7 @@ fn boltz_summary_ui(outputs: &[(String, Result<Value, String>)], ui: &mut Ui) {
             Ok(prediction) => {
                 match prediction.binder_probability {
                     Some(p) => {
-                        ui.label(format!("Binder probability: {p:.3} (hit discovery)"));
+                        ui.label(format!("Binder probability · {p:.3}"));
                     }
                     None => {
                         ui.label("Binder probability: not reported");
@@ -3215,7 +3288,7 @@ fn boltz_summary_ui(outputs: &[(String, Result<Value, String>)], ui: &mut Ui) {
                 match prediction.log_ic50_um {
                     Some(y) => {
                         ui.label(format!(
-                            "Affinity: {y:.3} log10(IC50 / µM); lower is stronger"
+                            "Affinity · {y:.3} log10(IC50 / µM) · lower is stronger"
                         ));
                         let micromolar = 10_f64.powf(y);
                         if micromolar.is_finite() && micromolar > 0. {
@@ -3229,15 +3302,35 @@ fn boltz_summary_ui(outputs: &[(String, Result<Value, String>)], ui: &mut Ui) {
                         ui.label("Continuous affinity: not reported");
                     }
                 }
+
+                if let Ok(value) = value
+                    && (value.get("affinity_pred_value1").is_some()
+                        || value.get("affinity_probability_binary1").is_some())
+                {
+                    CollapsingHeader::new("Individual ensemble predictions").id_salt(name).show(ui, |ui| {
+                        for suffix in ["1", "2"] {
+                            match binding::AffinityPrediction::parse_head(value, suffix) {
+                                Ok(head) => {
+                                    let format = |v: Option<f64>| v.map(|x| format!("{x:.3}")).unwrap_or_else(|| "—".into());
+                                    ui.label(format!("Model {suffix} · binder probability {} · {} log10(IC50 / µM)",
+                                        format(head.binder_probability), format(head.log_ic50_um)));
+                                }
+                                Err(error) => { ui.colored_label(Color32::ORANGE, error); }
+                            }
+                        }
+                    });
+                }
             }
         }
     }
-    if !found {
-        ui.colored_label(Color32::ORANGE, "No affinity output in this run. A structure alone does not provide an affinity estimate.");
+
+    if has_affinity {
+        ui.small("Use probability to distinguish binders from decoys. Compare continuous affinity among active compounds. Both values are predictions.");
     }
-    ui.small("Continuous affinity is for comparing active compounds. These are model predictions for the generated complex, not measured Kd or Ki.");
+
     CollapsingHeader::new("Structural confidence · separate from affinity").show(ui, |ui| {
         for (name, value) in outputs
+            .scores
             .iter()
             .filter(|(name, _)| name.starts_with("confidence_"))
         {
@@ -3247,6 +3340,13 @@ fn boltz_summary_ui(outputs: &[(String, Result<Value, String>)], ui: &mut Ui) {
                     for (key, label) in [
                         ("confidence_score", "Complex confidence"),
                         ("ligand_iptm", "Ligand interface ipTM"),
+                        ("ptm", "pTM"),
+                        ("iptm", "Interface ipTM"),
+                        ("protein_iptm", "Protein interface ipTM"),
+                        ("complex_plddt", "Mean pLDDT"),
+                        ("complex_iplddt", "Interface-weighted pLDDT"),
+                        ("complex_pde", "Mean PDE (Å)"),
+                        ("complex_ipde", "Interface-weighted PDE (Å)"),
                     ] {
                         if let Some(v) = value
                             .get(key)

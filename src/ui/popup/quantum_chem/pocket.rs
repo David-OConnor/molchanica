@@ -2,9 +2,13 @@
 
 mod catalytic;
 mod complex;
+mod regions;
 mod results;
 
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
+};
 
 use egui::{
     ComboBox, DragValue, Label, RichText, Sense, Ui,
@@ -20,11 +24,11 @@ use crate::{
     external_tools::Tool,
     quantum_chem::{
         atom_order,
-        pocket::{self, Change, Model, Prepared, Report, Request, Settings, Shell, Site, Until},
+        pocket::{self, Change, Model, Prepared, Report, Request, Settings, Site, Until},
     },
     selection::Selection,
     state::State,
-    ui::{COLOR_ACTION, COLOR_AMBER, ROW_SPACING},
+    ui::{COLOR_ACTION, COLOR_ACTIVE, COLOR_AMBER, ROW_SPACING},
     util::RedrawFlags,
 };
 
@@ -125,6 +129,7 @@ pub(in crate::ui::popup) struct Window {
     protein: usize,
     ligands: Vec<usize>,
     products: Vec<usize>,
+    comparison: Option<Result<usize, String>>,
     placement: complex::Placement,
     catalytic: catalytic::Controls,
     initialized: bool,
@@ -155,6 +160,7 @@ impl Window {
         };
         self.changes.clear();
         self.products.clear();
+        self.comparison = None;
         self.seed = None;
         self.use_reference = false;
         self.message.clear();
@@ -167,6 +173,29 @@ impl Window {
         self.review = None;
         self.initialized = false;
         self.clear_reaction();
+    }
+
+    pub fn open_from_design(&mut self, pair: Option<(usize, usize)>, threads: &HashMap<Tool, u32>) {
+        self.visible = true;
+        let Some((protein, ligand)) = pair else {
+            return;
+        };
+
+        if self.initialized
+            && !self.settings.water
+            && self.protein == protein
+            && self.ligands == [ligand]
+        {
+            return;
+        }
+
+        self.use_scene();
+        self.settings.water = false;
+        self.protein = protein;
+        self.ligands = vec![ligand];
+        self.filter.clear();
+        self.init_threads(threads);
+        self.initialized = true;
     }
 
     pub fn finished(&mut self, report: Box<Report>) {
@@ -192,13 +221,15 @@ impl Window {
             self.ligands.push(0);
         }
 
-        self.settings.cores = state
-            .to_save
-            .quantum_threads
+        self.init_threads(&state.to_save.quantum_threads);
+        self.initialized = true;
+    }
+
+    fn init_threads(&mut self, threads: &HashMap<Tool, u32>) {
+        self.settings.cores = threads
             .get(&Tool::Orca)
             .copied()
             .unwrap_or_else(crate::quantum_chem::default_threads);
-        self.initialized = true;
     }
 
     fn mols<'a>(&self, state: &'a State) -> Result<Vec<MolRef<'a>>, String> {
@@ -302,6 +333,88 @@ impl Window {
         })
     }
 
+    fn suggest_changes(&mut self, state: &State, ui: &mut Ui) {
+        if self.ligands.is_empty() {
+            ui.weak("Choose the reactants in Complex first.");
+            return;
+        }
+
+        let previous = self.products.clone();
+        ligand_list(ui, state, &mut self.products);
+        if previous != self.products {
+            self.comparison = None;
+        }
+
+        if self.products.is_empty() {
+            ui.weak("Select one or more products to suggest Break and Form rows.");
+            return;
+        }
+
+        let mut counts = std::collections::HashMap::<Element, [usize; 2]>::new();
+        for (side, molecules) in [&self.ligands, &self.products].into_iter().enumerate() {
+            for &i in molecules {
+                for a in &state.ligands[i].common.atoms {
+                    counts.entry(a.element).or_default()[side] += 1;
+                }
+            }
+        }
+
+        let [reactant_h, product_h] = counts.remove(&Element::Hydrogen).unwrap_or_default();
+        let mut mismatches = counts
+            .iter()
+            .filter(|(_, [r, p])| r != p)
+            .map(|(el, [r, p])| format!("{} {r} → {p}", el.to_letter()))
+            .collect::<Vec<_>>();
+
+        if !mismatches.is_empty() {
+            mismatches.sort();
+            ui.colored_label(COLOR_AMBER, format!(
+                "Element counts differ (reactants → products): {}. Check the selected molecules.",
+                mismatches.join(", ")
+            ));
+            return;
+        }
+
+        let heavy_only = reactant_h != product_h;
+        let label = if heavy_only {
+            ui.colored_label(COLOR_AMBER, format!(
+                "Explicit hydrogens differ ({reactant_h} in reactants, {product_h} in products). \
+                 Check protonation. Heavy-atom comparison skips H transfers."
+            ));
+
+            "Compare heavy atoms only"
+        } else {
+            "Match atoms and compare bonds"
+        };
+
+        if ui
+            .button(label)
+            .on_hover_text("Match atoms and replace the rows below with suggested bond changes.")
+            .clicked()
+        {
+            let result = propose(state, &self.ligands, &self.products, heavy_only);
+            self.comparison = Some(result.map(|changes| {
+                self.message.clear();
+                self.changes = changes;
+
+                self.changes.len()
+            }));
+        }
+
+        match &self.comparison {
+            Some(Ok(n)) => {
+                let noun = if *n == 1 { "change" } else { "changes" };
+                ui.colored_label(COLOR_ACTIVE, format!(
+                    "Suggested {n} bond {noun}. Review the atom pairs and target distances below."
+                ));
+            }
+            Some(Err(message)) => {
+                ui.colored_label(COLOR_AMBER, message);
+            }
+            None => (),
+        }
+    }
+
     fn changes(&mut self, state: &State, ui: &mut Ui) {
         if !section_header(ui, "3   Reaction", |ui, open| {
             if open && ui.button("Clear").clicked() {
@@ -311,18 +424,14 @@ impl Window {
             return;
         }
 
+        ui.label(
+            "Selects the forming and breaking bonds, their target distances, \
+             and how to start the transition-state search.",
+        );
         ui.collapsing("Suggest changes from product molecules", |ui| {
-            ligand_list(ui, state, &mut self.products);
-            if ui.button("Match atoms and compare bonds").clicked() {
-                match propose(state, &self.ligands, &self.products) {
-                    Ok(changes) => {
-                        self.changes = changes;
-                        self.message = "Review equivalent atoms, H atoms and distances.".into();
-                    }
-                    Err(e) => self.message = e,
-                }
-            }
+            self.suggest_changes(state, ui);
         });
+        ui.add_space(ROW_SPACING);
 
         let picked = selected_sites(state, &self.ligands);
         let mut remove = None;
@@ -379,6 +488,7 @@ impl Window {
 
                     if previous != (c.pair, c.forming) {
                         c.end.clear();
+                        self.comparison = None;
                     }
 
                     ui.label("to");
@@ -414,12 +524,14 @@ impl Window {
 
         if let Some(i) = remove {
             self.changes.remove(i);
+            self.comparison = None;
         }
 
         ui.add_enabled_ui(self.changes.len() < 3, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (forming, label) in [(false, "+ Break bond"), (true, "+ Form bond")] {
                     if ui.button(label).clicked() {
+                        self.comparison = None;
                         let pair = match picked.as_slice() {
                             [a, b] => [Some(*a), Some(*b)],
                             [a] => [Some(*a), None],
@@ -475,163 +587,6 @@ impl Window {
         });
     }
 
-    fn regions(&mut self, list: &[pocket::Residue], evidence: &BTreeSet<usize>, ui: &mut Ui) {
-        let s = &mut self.settings;
-        if !section_header(ui, "4   Moveable residues", |ui, open| {
-            if !open {
-                return;
-            }
-
-            for (v, text) in [
-                (Shell::Union, "Marked + nearby"),
-                (Shell::Marked, "Marked"),
-                (Shell::Nearby, "Nearby"),
-                (Shell::Manual, "Manual"),
-            ] {
-                if ui.selectable_value(&mut s.shell, v, text).changed() {
-                    s.include.clear();
-                    s.exclude.clear();
-                }
-            }
-
-            if matches!(s.shell, Shell::Nearby | Shell::Union) {
-                ui.add(
-                    DragValue::new(&mut s.radius)
-                        .speed(0.1)
-                        .range(1.0..=20.)
-                        .suffix(" Å"),
-                );
-            }
-
-            if let Some(base) = &self.reference
-                && !base.settings.water
-                && ui
-                    .button("Match reference regions")
-                    .on_hover_text("Match by chain and number. Check identities and charge.")
-                    .clicked()
-            {
-                s.shell = Shell::Manual;
-                s.include = base.signature.movable.iter().cloned().collect();
-                s.exclude.clear();
-                s.quantum = base.signature.quantum.iter().cloned().collect();
-            }
-        }) {
-            return;
-        }
-
-        let missing = s
-            .include
-            .iter()
-            .chain(&s.exclude)
-            .chain(&s.quantum)
-            .filter(|key| !list.iter().any(|r| &r.key == *key))
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        if !missing.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                let names = missing
-                    .iter()
-                    .map(|k| k.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                ui.colored_label(
-                    COLOR_AMBER,
-                    format!("Hidden or missing residue overrides: {names}"),
-                );
-                if ui.button("Clear these overrides").clicked() {
-                    s.include.retain(|k| !missing.contains(k));
-                    s.exclude.retain(|k| !missing.contains(k));
-                    s.quantum.retain(|k| !missing.contains(k));
-                }
-            });
-        }
-
-        let selected = list.iter().filter(|r| s.movable(r)).count();
-        let marked = list.iter().filter(|r| r.marked).count();
-        let qm = list
-            .iter()
-            .filter(|r| s.quantum.contains(&r.key))
-            .map(|r| r.name.as_str())
-            .collect::<Vec<_>>();
-        ui.label(format!(
-            "{selected} movable · {marked} marked · QM includes all reactants{}",
-            if qm.is_empty() {
-                String::new()
-            } else {
-                format!(" and {} side chains", qm.join(", "))
-            }
-        ));
-
-        ui.collapsing("Review residues and choose QM side chains", |ui| {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text("Filter by chain or residue"),
-                );
-                if ui.button("Reset overrides").clicked() {
-                    s.include.clear();
-                    s.exclude.clear();
-                    s.quantum.clear();
-                }
-            });
-            let filter = self.filter.trim().to_lowercase();
-            let rows = list
-                .iter()
-                .filter(|r| r.name.to_lowercase().contains(&filter))
-                .collect::<Vec<_>>();
-            egui::ScrollArea::vertical()
-                .id_salt("residues")
-                .max_height(186.)
-                .show_rows(ui, 23., rows.len(), |ui, range| {
-                    for r in &rows[range] {
-                        ui.push_id(&r.key, |ui| {
-                            ui.horizontal(|ui| {
-                                let mut q = s.quantum.contains(&r.key);
-                                let mut active = s.movable(r);
-                                if ui
-                                    .add_enabled(!q, egui::Checkbox::new(&mut active, "Move"))
-                                    .changed()
-                                {
-                                    s.include.remove(&r.key);
-                                    s.exclude.remove(&r.key);
-                                    if active {
-                                        s.include.insert(r.key.clone());
-                                    } else {
-                                        s.exclude.insert(r.key.clone());
-                                    }
-                                }
-
-                                if ui
-                                    .add_enabled(
-                                        !r.side.is_empty(),
-                                        egui::Checkbox::new(&mut q, "QM side chain"),
-                                    )
-                                    .changed()
-                                {
-                                    if q {
-                                        s.quantum.insert(r.key.clone());
-                                    } else {
-                                        s.quantum.remove(&r.key);
-                                    }
-                                }
-
-                                ui.label(format!("{}   {:.2} Å", r.name, r.distance));
-                                if r.marked {
-                                    ui.label("Marked");
-                                }
-
-                                if evidence.contains(&r.index) {
-                                    ui.label("M-CSA").on_hover_text(
-                                        "Matches the selected entry and distance cutoff.",
-                                    );
-                                }
-                            });
-                        });
-                    }
-                });
-        });
-    }
-
     fn setup(
         &mut self,
         state: &mut State,
@@ -655,10 +610,10 @@ impl Window {
         ui.separator();
         self.changes(state, ui);
 
-        if let Some((list, evidence)) = site {
+        if let Some(data) = site {
             ui.add_space(ROW_SPACING);
             ui.separator();
-            self.regions(&list, &evidence, ui);
+            self.regions(state, &data, ui);
         }
 
         ui.separator();
@@ -685,7 +640,10 @@ impl Window {
             ui.add(DragValue::new(&mut s.multiplicity).range(1..=30));
         });
         ui.weak("Check protonation and all transferred atoms. QM charge includes any selected side chains.");
-        if ui.button("Prepare and review").clicked() {
+        if ui
+            .button(RichText::new("Prepare and review").color(COLOR_ACTION))
+            .clicked()
+        {
             self.message.clear();
             match self.prepare(state) {
                 Ok(review) => self.review = Some(review),
@@ -839,6 +797,7 @@ impl Window {
 fn ligand_list(ui: &mut Ui, state: &State, list: &mut Vec<usize>) {
     list.retain(|&i| i < state.ligands.len());
     ui.horizontal_wrapped(|ui| {
+        ui.label("Products:");
         if state.ligands.is_empty() {
             ui.weak("Open a small molecule to choose it here.");
         }
@@ -919,37 +878,51 @@ fn propose(
     state: &State,
     reactants: &[usize],
     products: &[usize],
+    heavy_only: bool,
 ) -> Result<Vec<ChangeDraft>, String> {
-    let collect = |indices: &[usize]| {
+    let collect = |indices: &[usize]| -> Result<_, String> {
         let mut atoms = Vec::new();
         let mut sites = Vec::new();
         let mut bonds = BTreeSet::new();
         for (ligand, &i) in indices.iter().enumerate() {
             let m = &state.ligands[i].common;
-            let offset = atoms.len();
+            let mut rows = vec![None; m.atoms.len()];
             for (j, a) in m.atoms.iter().enumerate() {
+                if heavy_only && a.element == Element::Hydrogen {
+                    continue;
+                }
+
+                let pos = m.atom_posits.get(j).copied().unwrap_or(a.posit);
+                if !pos.magnitude_squared().is_finite() {
+                    return Err(format!("{} has invalid atom coordinates.", m.ident));
+                }
+
+                rows[j] = Some(atoms.len());
                 sites.push(Site {
                     ligand,
                     serial: a.serial_number,
                 });
-                atoms.push((a.element, m.atom_posits.get(j).copied().unwrap_or(a.posit)));
+                atoms.push((a.element, pos));
             }
 
             for b in &m.bonds {
-                bonds.insert([
-                    offset + b.atom_0.min(b.atom_1),
-                    offset + b.atom_0.max(b.atom_1),
-                ]);
+                let (Some(&a), Some(&b)) = (rows.get(b.atom_0), rows.get(b.atom_1)) else {
+                    return Err(format!("{} has a bond with a missing atom.", m.ident));
+                };
+
+                if let (Some(a), Some(b)) = (a, b) {
+                    bonds.insert([a.min(b), a.max(b)]);
+                }
             }
         }
 
-        (atoms, sites, bonds)
+        Ok((atoms, sites, bonds))
     };
 
-    let (r, sites, bonds) = collect(reactants);
-    let (p, product_sites, other) = collect(products);
+    let (r, sites, bonds) = collect(reactants)?;
+    let (p, product_sites, other) = collect(products)?;
     let mapping = atom_order::match_atoms(&r, &p)
-        .ok_or("Use matching elements and explicit hydrogens, up to 250 atoms.")?;
+        .ok_or("Match requires the same elements and 1–250 compared atoms on each side.")?;
     if !mapping.proven {
         return Err("Atom mapping search was incomplete. Select the changes manually.".into());
     }
@@ -984,11 +957,18 @@ fn propose(
         }
     }
 
-    if !(1..=3).contains(&changes.len()) {
+    if changes.is_empty() {
         return Err(
-            "No single step with one to three connectivity changes found. Check the mapping."
+            "No bonds formed or broke. Check the products. Bond-order changes alone are ignored."
                 .into(),
         );
+    }
+
+    if changes.len() > 3 {
+        return Err(format!(
+            "Found {} bond changes. Choose one step with up to three changes or enter them manually.",
+            changes.len()
+        ));
     }
 
     Ok(changes)

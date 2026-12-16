@@ -102,6 +102,19 @@ pub(in crate::ui) fn load_popups(
     redraw: &mut RedrawFlags,
     updates: &mut EngineUpdates,
 ) {
+    // Defer one frame so the click on the source window doesn't also raise it.
+    if let Some(id) = state.ui.popup.focus_window.take() {
+        let ctx = ui.ctx();
+        let mut collapse = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ctx,
+            id.with("collapsing"),
+            true,
+        );
+        collapse.set_open(true);
+        collapse.store(ctx);
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+    }
+
     state.volatile.md_local.quantum_workflow.show_results(ui);
     external_tools::process_finished_jobs(state, ui.ctx());
     move_to::show(state, scene, ui, redraw, updates);
@@ -321,6 +334,7 @@ pub(in crate::ui) fn load_popups(
     if state.ui.popup.quantum_chem {
         let open = show_popup(
             popup("Quantum chemistry")
+                .id(Id::unique("Quantum chemistry"))
                 .default_width(760.0)
                 .default_height(900.0),
             ui.ctx(),
@@ -406,16 +420,26 @@ fn protein_tools(
         );
     });
 
+    let busy = state.ui.tool_windows.quantum_chem().busy();
     if ui
-        .button("Assess a pocket reaction…")
-        .on_hover_text("Use a prepared complex in Quantum chemistry.")
+        .add_enabled(
+            !busy,
+            egui::Button::new("Open pocket reaction in Quantum chemistry…"),
+        )
+        .on_hover_text("Set up a reaction using the displayed coordinates. No calculation starts.")
+        .on_disabled_hover_text("Wait for the current quantum chemistry job to finish.")
         .clicked()
     {
-        let window = state.ui.tool_windows.quantum_chem();
-        if !window.busy() {
-            window.pocket.use_scene();
-        }
+        let pair = if state.ui.popup.protein_tools_tab == ProteinToolsTab::Binding {
+            state.ui.binding.pair(state)
+        } else {
+            None
+        };
+        let pocket = &mut state.ui.tool_windows.quantum_chem().pocket;
+        pocket.open_from_design(pair, &state.to_save.quantum_threads);
         state.ui.popup.quantum_chem = true;
+        state.ui.popup.focus_window = Some(Id::unique("Quantum chemistry"));
+        ui.ctx().request_repaint();
     }
 
     if state.to_save.compute_target == ComputeTarget::Remote {
