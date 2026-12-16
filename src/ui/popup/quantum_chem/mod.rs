@@ -5,6 +5,7 @@
 
 pub(super) mod axtb;
 pub(super) mod bond_orders;
+mod electronic;
 pub(super) mod hartree;
 pub(super) mod orca;
 pub(super) mod pocket;
@@ -375,19 +376,6 @@ fn ensemble_name(state: &State, mols: &[MolRef]) -> String {
         .join(" + ")
 }
 
-/// The sum of the atoms' partial charges, where every atom has one.
-fn charge_sum(state: &State, mols: &[MolRef]) -> Option<f32> {
-    let atoms = || {
-        mols.iter()
-            .flat_map(|&m| visible_indices(state, m).map(move |i| &m.2.atoms[i]))
-    };
-
-    atoms()
-        .map(|atom| atom.partial_charge)
-        .sum::<Option<f32>>()
-        .filter(|_| atoms().next().is_some())
-}
-
 fn visible_indices<'a>(
     state: &'a State,
     (kind, index, mol): MolRef<'a>,
@@ -422,7 +410,7 @@ struct Geometry {
     name: String,
     /// Where to apply results. Only for a single molecule.
     target: Option<MolTarget>,
-    charge_sum: Option<f32>,
+    estimate: Option<electronic::Estimate>,
 }
 
 fn geometry_mols(state: &State, from: GeometryFrom) -> Vec<MolRef<'_>> {
@@ -507,7 +495,11 @@ fn capture_geometry(state: &State, mols: Vec<MolRef<'_>>) -> Result<Geometry, &'
         inputs: inputs.into(),
         name: ensemble_name(state, &mols),
         target,
-        charge_sum: charge_sum(state, &mols),
+        estimate: if mols.iter().all(|m| m.0 == MolType::Ligand) {
+            electronic::ligands(mols.iter().map(|m| m.2))
+        } else {
+            None
+        },
     })
 }
 
@@ -542,7 +534,7 @@ fn editor_geometry(state: &State) -> Result<Geometry, &'static str> {
             .collect(),
         name: mol.name.clone().unwrap_or_else(|| "Editor molecule".into()),
         target: None,
-        charge_sum: None,
+        estimate: electronic::ligand(mol),
     })
 }
 
@@ -627,6 +619,9 @@ fn run_quick(
         ..Default::default()
     };
     params.set_method(AxtbMethod::Gxtb);
+    if let Some(estimate) = geometry.estimate {
+        (params.charge, params.multiplicity) = estimate.values();
+    }
 
     let mut job = AxtbJob::new(&params, &geometry.name, geometry.target)?;
     job.inputs = geometry.inputs;
@@ -721,7 +716,7 @@ fn handle_request(
                 xyz_rows(&geometry.atoms),
                 geometry.name,
                 geometry.target,
-                geometry.charge_sum,
+                geometry.estimate,
                 geometry.inputs,
             );
             match request {

@@ -118,7 +118,7 @@ impl Window {
             .collect::<Vec<_>>();
         let mut data = RegionData {
             list: pocket::residues(p, &ids, &ligand_atoms),
-            protein_atoms: ids.len(),
+            indices: ids,
             evidence: BTreeSet::new(),
         };
         let list = &mut data.list;

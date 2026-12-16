@@ -350,6 +350,11 @@ impl Window {
             self.use_scene();
             self.changes = settings.changes.drain(..).map(Into::into).collect();
             self.settings = settings;
+            self.manual_electronic = super::ManualFields {
+                reactants: true,
+                qm: true,
+                spin: true,
+            };
         }
 
         request

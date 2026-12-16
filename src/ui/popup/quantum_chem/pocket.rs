@@ -19,7 +19,7 @@ use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::MolType;
 use na_seq::Element;
 
-use super::{MolRef, capture_geometry, mol_name, qmmm};
+use super::{MolRef, capture_geometry, electronic, mol_name, qmmm};
 use crate::{
     external_tools::Tool,
     quantum_chem::{
@@ -65,6 +65,7 @@ struct ChangeDraft {
     pair: [Option<Site>; 2],
     forming: bool,
     end: String,
+    product_distance: Option<f64>,
 }
 
 impl From<Change> for ChangeDraft {
@@ -73,6 +74,7 @@ impl From<Change> for ChangeDraft {
             pair: change.pair.map(Some),
             forming: change.forming,
             end: change.end.to_string(),
+            product_distance: None,
         }
     }
 }
@@ -124,6 +126,13 @@ impl ChangeDraft {
 }
 
 #[derive(Default)]
+struct ManualFields {
+    reactants: bool,
+    qm: bool,
+    spin: bool,
+}
+
+#[derive(Default)]
 pub(in crate::ui::popup) struct Window {
     pub visible: bool,
     protein: usize,
@@ -134,6 +143,7 @@ pub(in crate::ui::popup) struct Window {
     catalytic: catalytic::Controls,
     initialized: bool,
     settings: Settings,
+    manual_electronic: ManualFields,
     changes: Vec<ChangeDraft>,
     seed: Option<PathBuf>,
     use_reference: bool,
@@ -158,6 +168,7 @@ impl Window {
             water: self.settings.water,
             ..Default::default()
         };
+        self.manual_electronic = ManualFields::default();
         self.changes.clear();
         self.products.clear();
         self.comparison = None;
@@ -343,6 +354,9 @@ impl Window {
         ligand_list(ui, state, &mut self.products);
         if previous != self.products {
             self.comparison = None;
+            for change in &mut self.changes {
+                change.product_distance = None;
+            }
         }
 
         if self.products.is_empty() {
@@ -363,13 +377,13 @@ impl Window {
         let mut mismatches = counts
             .iter()
             .filter(|(_, [r, p])| r != p)
-            .map(|(el, [r, p])| format!("{} {r} → {p}", el.to_letter()))
+            .map(|(el, [r, p])| format!("{} {r} -> {p}", el.to_letter()))
             .collect::<Vec<_>>();
 
         if !mismatches.is_empty() {
             mismatches.sort();
             ui.colored_label(COLOR_AMBER, format!(
-                "Element counts differ (reactants → products): {}. Check the selected molecules.",
+                "Element counts differ (reactants -> products): {}. Check the selected molecules.",
                 mismatches.join(", ")
             ));
             return;
@@ -420,13 +434,36 @@ impl Window {
             if open && ui.button("Clear").clicked() {
                 self.clear_reaction();
             }
+
+            let mut bonds = Vec::new();
+            for change in &self.changes {
+                let [Some(a), Some(b)] = change.pair else {
+                    continue;
+                };
+
+                let name = |site| site_name(state, &self.ligands, site, self.ligands.len() > 1);
+                let action = if change.forming { "Form" } else { "Break" };
+                bonds.push(format!("{} - {} ({action})", name(a), name(b)));
+            }
+
+            let count = bonds.len();
+            if count > 0 {
+                let unit = if count == 1 { "bond" } else { "bonds" };
+                ui.colored_label(
+                    COLOR_ACTIVE,
+                    format!("{count} {unit}: {}", bonds.join(", ")),
+                );
+            }
+
+            if count < self.changes.len() {
+                ui.colored_label(COLOR_AMBER, "Incomplete atom selection");
+            }
         }) {
             return;
         }
 
         ui.label(
-            "Selects the forming and breaking bonds, their target distances, \
-             and how to start the transition-state search.",
+            "Scan from the relaxed reactant to these distances together. The scan peak provides a transition-state guess.",
         );
         ui.collapsing("Suggest changes from product molecules", |ui| {
             self.suggest_changes(state, ui);
@@ -445,7 +482,7 @@ impl Window {
                         ui.push_id(j, |ui| {
                             let text = site.map_or_else(
                                 || "Choose atom".into(),
-                                |site| site_name(state, &self.ligands, site),
+                                |site| site_name(state, &self.ligands, site, true),
                             );
                             ComboBox::from_id_salt("site")
                                 .width(94.)
@@ -488,16 +525,26 @@ impl Window {
 
                     if previous != (c.pair, c.forming) {
                         c.end.clear();
+                        c.product_distance = None;
                         self.comparison = None;
                     }
 
-                    ui.label("to");
+                    ui.label("Scan to");
                     ui.add(
                         egui::TextEdit::singleline(&mut c.end)
                             .desired_width(58.)
                             .hint_text("Target"),
                     );
                     ui.label("Å");
+                    if let Some(d) = c.product_distance
+                        && c.end.parse::<f64>().ok() != Some(d)
+                        && ui.small_button(format!("Use product {d:.3} Å"))
+                            .on_hover_text("Use the measured product distance. Coupled scans initially limit heavy-atom breaking distances to twice the sum of covalent radii.")
+                            .clicked()
+                    {
+                        c.end = d.to_string();
+                    }
+
                     if c.end.is_empty()
                         && let Some(d) = c.estimate(state, &self.ligands)
                     {
@@ -582,9 +629,94 @@ impl Window {
                     DragValue::new(&mut self.settings.steps)
                         .range(3..=200)
                         .suffix(" scan points"),
-                );
+                ).on_hover_text("Total number of optimized geometries, including both endpoints. More points give a finer scan and take longer.");
             }
         });
+    }
+
+    fn electronic_state(&mut self, state: &State, site: Option<&regions::RegionData>, ui: &mut Ui) {
+        let s = &mut self.settings;
+        let ligand = electronic::ligands(self.ligands.iter().map(|&i| &state.ligands[i].common));
+        let has_side = !s.water && !s.quantum.is_empty();
+        let side = if has_side {
+            site.and_then(|data| {
+                let p = state.peptides.get(self.protein)?;
+                s.quantum
+                    .iter()
+                    .try_fold(electronic::Estimate::default(), |sum, key| {
+                        let r = data.list.iter().find(|r| &r.key == key)?;
+
+                        Some(sum.add(electronic::side_chain(p, &data.indices, r)?))
+                    })
+            })
+        } else {
+            Some(electronic::Estimate::default())
+        };
+        let qm = ligand.zip(side).map(|(l, r)| l.add(r));
+        let manual = &mut self.manual_electronic;
+
+        ui.horizontal_wrapped(|ui| {
+            if !manual.reactants {
+                s.ligand_charge = ligand.map_or(0, |l| l.charge);
+            }
+
+            ui.label("Reactants’ total charge")
+                .on_hover_text("Sum of the reactant ligands’ formal charges. Excludes the protein.");
+            manual.reactants |= ui.add(DragValue::new(&mut s.ligand_charge).range(-100..=100)).changed();
+            if has_side {
+                if !manual.qm {
+                    s.charge = if ligand.is_some() || manual.reactants {
+                        side.map_or(0, |r| s.ligand_charge + r.charge)
+                    } else {
+                        0
+                    };
+                }
+
+                ui.label("QM charge").on_hover_text("ORCA uses this charge for the ligands and selected QM side chains together.");
+                manual.qm |= ui.add(DragValue::new(&mut s.charge).range(-100..=100)).changed();
+            }
+
+            if !manual.spin {
+                s.multiplicity = qm.map_or(1, |q| q.lowest_spin(s.qm_charge()));
+            }
+
+            ui.label("Spin multiplicity").on_hover_text("Lowest multiplicity consistent with the electron count, including link hydrogens. Check open shells.");
+            manual.spin |= ui.add(DragValue::new(&mut s.multiplicity).range(1..=30)).changed();
+
+            if qm.is_some() && (manual.reactants || manual.qm || manual.spin)
+                && ui.small_button("Use estimates").clicked() {
+                *manual = ManualFields::default();
+            }
+        });
+
+        if self.ligands.is_empty() {
+            return;
+        }
+
+        if let (Some(l), Some(r), Some(q)) = (ligand, side, qm) {
+            let mut text = format!("Estimated reactants {:+}", l.charge);
+            if has_side {
+                text.push_str(&format!(
+                    " · QM side chains {:+} · QM {:+}",
+                    r.charge, q.charge
+                ));
+            }
+            text.push_str(&format!(
+                " · lowest multiplicity {}",
+                q.lowest_spin(q.charge)
+            ));
+
+            let mismatch = s.ligand_charge != l.charge
+                || s.qm_charge() != q.charge
+                || s.multiplicity % 2 != q.lowest_spin(s.qm_charge()) % 2;
+            if mismatch {
+                ui.colored_label(COLOR_AMBER, text);
+            } else {
+                ui.weak(text).on_hover_text("Estimated from the current bonds and explicit hydrogens. Check protonation and open-shell states.");
+            }
+        } else {
+            ui.colored_label(COLOR_AMBER, "Incomplete or unsupported structure. Check hydrogens and set charge and spin manually.");
+        }
     }
 
     fn setup(
@@ -610,10 +742,10 @@ impl Window {
         ui.separator();
         self.changes(state, ui);
 
-        if let Some(data) = site {
+        if let Some(data) = &site {
             ui.add_space(ROW_SPACING);
             ui.separator();
-            self.regions(state, &data, ui);
+            self.regions(state, data, ui);
         }
 
         ui.separator();
@@ -628,18 +760,8 @@ impl Window {
                     .suffix(" cores"),
             );
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Reactants’ total charge");
-            ui.add(DragValue::new(&mut s.ligand_charge).range(-100..=100));
-            if !s.water && !s.quantum.is_empty() {
-                ui.label("QM charge");
-                ui.add(DragValue::new(&mut s.charge).range(-100..=100));
-            }
+        self.electronic_state(state, site.as_ref(), ui);
 
-            ui.label("Spin multiplicity");
-            ui.add(DragValue::new(&mut s.multiplicity).range(1..=30));
-        });
-        ui.weak("Check protonation and all transferred atoms. QM charge includes any selected side chains.");
         if ui
             .button(RichText::new("Prepare and review").color(COLOR_ACTION))
             .clicked()
@@ -735,7 +857,7 @@ impl Window {
                 )
             });
             ui.label(format!(
-                "{} {left} – {right}    {d:.3} Å  →  {:.3} Å    (ORCA rows {a}, {b})",
+                "{} {left} – {right}    {d:.3} Å  ->  {:.3} Å    (ORCA rows {a}, {b})",
                 if c.forming { "Form" } else { "Break" },
                 c.end
             ));
@@ -749,10 +871,12 @@ impl Window {
             ui.monospace(&review.preview);
         });
         if p.seed.is_some() {
-            ui.label("Relax → supplied guess → OptTS + frequencies → two downhill optimizations");
+            ui.label(
+                "Relax -> supplied guess -> OptTS + frequencies -> two downhill optimizations",
+            );
         } else {
             ui.label(format!(
-                "Relax → {} scan points → OptTS + frequencies → two downhill optimizations",
+                "Relax -> {} scan points -> OptTS + frequencies -> two downhill optimizations",
                 s.steps
             ));
         }
@@ -827,12 +951,16 @@ fn site_element(state: &State, ligands: &[usize], site: Site) -> Option<Element>
         .map(|a| a.element)
 }
 
-fn site_name(state: &State, ligands: &[usize], site: Site) -> String {
+fn site_name(state: &State, ligands: &[usize], site: Site, show_ligand: bool) -> String {
     let el = site_element(state, ligands, site)
         .map(|el| el.to_letter())
         .unwrap_or_else(|| "?".into());
 
-    format!("{} · {el}{}", site.ligand + 1, site.serial)
+    if show_ligand {
+        format!("{} · {el}{}", site.ligand + 1, site.serial)
+    } else {
+        format!("{el}{}", site.serial)
+    }
 }
 
 fn selected_sites(state: &State, ligands: &[usize]) -> Vec<Site> {
@@ -940,19 +1068,20 @@ fn propose(
             let molecule = product_sites[i].ligand;
             let product = &state.ligands[products[molecule]].common;
             let distance = (p[i].1 - p[j].1).magnitude();
-            let end = if molecule == product_sites[j].ligand
+            let product_distance = if molecule == product_sites[j].ligand
                 && !product.is_2d
                 && (0.4..=10.).contains(&distance)
             {
-                crate::quantum_chem::orca::round_to(distance, 3).to_string()
+                Some(crate::quantum_chem::orca::round_to(distance, 3))
             } else {
-                String::new()
+                None
             };
 
             changes.push(ChangeDraft {
                 pair: [Some(sites[a]), Some(sites[b])],
                 forming,
-                end,
+                end: product_distance.map(|d| d.to_string()).unwrap_or_default(),
+                product_distance,
             });
         }
     }
@@ -969,6 +1098,35 @@ fn propose(
             "Found {} bond changes. Choose one step with up to three changes or enter them manually.",
             changes.len()
         ));
+    }
+
+    // A distant product contact can stretch a coupled scan far past bond cleavage.
+    if changes.iter().any(|c| c.forming) {
+        for c in &mut changes {
+            let (false, Some(d), [Some(a), Some(b)]) = (c.forming, c.product_distance, c.pair)
+            else {
+                continue;
+            };
+
+            let (Some(x), Some(y)) = (
+                site_element(state, reactants, a),
+                site_element(state, reactants, b),
+            ) else {
+                continue;
+            };
+
+            if [x, y]
+                .iter()
+                .any(|e| *e == Element::Hydrogen || e.covalent_radius() <= 0.)
+            {
+                continue;
+            }
+
+            let limit = 2. * (x.covalent_radius() + y.covalent_radius());
+            if d > limit {
+                c.end = crate::quantum_chem::orca::round_to(limit, 2).to_string();
+            }
+        }
     }
 
     Ok(changes)

@@ -106,6 +106,11 @@ impl AxtbForm {
 
     /// Replace the geometry with molecules' atoms.
     pub(super) fn set_geometry(&mut self, source: GeometrySource) {
+        source.suggest(
+            self.geometry_source.as_ref(),
+            &mut self.params.charge,
+            &mut self.params.multiplicity,
+        );
         self.params.geometry = source.rows.clone();
         self.geometry_source = Some(source);
         // The title may change with the geometry unchanged.

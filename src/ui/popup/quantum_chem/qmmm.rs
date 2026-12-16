@@ -9,7 +9,7 @@ use dynamics::{
 };
 use mol_defs::molecules::{MolGenericRef, MolType};
 
-use super::{GeometryFrom, MolRef, geometry_mols, mol_name, visible_indices};
+use super::{GeometryFrom, MolRef, electronic, geometry_mols, mol_name, visible_indices};
 use crate::state::State;
 
 pub(super) fn prepare(state: &State, from: GeometryFrom) -> Result<Arc<str>, String> {
@@ -159,8 +159,29 @@ pub(super) struct Regions {
     pub standalone_xyz: bool,
     /// Molecules, residues and side chains: name, ranges.
     pub picks: Vec<(String, String)>,
+    charge_parts: Vec<(Vec<usize>, electronic::Estimate)>,
     /// Each protein's active site, and each other molecule.
     pub shortcuts: Vec<Shortcut>,
+}
+
+impl Regions {
+    /// Only complete ligands and whole side chains with a supported boundary.
+    pub fn estimate(&self, selected: &[bool]) -> Option<electronic::Estimate> {
+        let mut remaining = selected.iter().filter(|&&on| on).count();
+        if remaining == 0 {
+            return None;
+        }
+
+        let mut result = electronic::Estimate::default();
+        for (rows, part) in &self.charge_parts {
+            if rows.iter().all(|&i| selected.get(i) == Some(&true)) {
+                remaining = remaining.checked_sub(rows.len())?;
+                result = result.add(*part);
+            }
+        }
+
+        (remaining == 0).then_some(result)
+    }
 }
 
 /// A common pick, with its own button.
@@ -203,6 +224,14 @@ fn append_regions(
 ) {
     let name = mol_name(state, &entry);
     if kind != MolType::Peptide {
+        if kind == MolType::Ligand
+            && let Some(estimate) = electronic::ligand(mol)
+        {
+            regions
+                .charge_parts
+                .push(((offset..offset + ids.len()).collect(), estimate));
+        }
+
         let atoms = format!("{}:{}", offset, offset + ids.len() - 1);
         regions.shortcuts.push(Shortcut {
             button: format!("Add {name}"),
@@ -218,6 +247,11 @@ fn append_regions(
     let mut site_atoms = Vec::new();
     let mut site_residues = Vec::new();
     for residue in residues(protein, ids, &[]) {
+        if let Some(estimate) = electronic::side_chain(protein, ids, &residue) {
+            let rows = residue.side.iter().map(|&i| offset + i).collect();
+            regions.charge_parts.push((rows, estimate));
+        }
+
         let label = format!("{name} {}", residue.name);
         let whole = residue.whole.iter().map(|i| offset + i);
 

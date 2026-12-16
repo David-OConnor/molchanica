@@ -17,7 +17,8 @@ use serde_json::Value;
 
 use super::{
     GeometryFrom, InputPreview, NO_MD_MOLS, QcApply, QcRequest, TWO_COLUMN_MIN_WIDTH,
-    choice_override, input_preview_ui, override_box, qmmm::Regions, zero_is_default,
+    choice_override, electronic::Estimate, input_preview_ui, override_box, qmmm::Regions,
+    zero_is_default,
 };
 use crate::{
     project::qc,
@@ -80,15 +81,15 @@ pub(in crate::ui::popup) struct GeometrySource {
     pub elements: Vec<Option<Element>>,
     pub rows: String,
     pub inputs: qc::Inputs,
-    pub charge_sum: Option<f32>,
+    estimate: Option<Estimate>,
 }
 
 impl GeometrySource {
-    pub fn new(
+    pub(super) fn new(
         rows: String,
         name: String,
         target: Option<MolTarget>,
-        charge_sum: Option<f32>,
+        estimate: Option<Estimate>,
         inputs: qc::Inputs,
     ) -> Self {
         Self {
@@ -97,7 +98,25 @@ impl GeometrySource {
             elements: geometry_elements(&rows),
             rows,
             inputs,
-            charge_sum,
+            estimate,
+        }
+    }
+
+    pub(in crate::ui::popup) fn suggest(
+        &self,
+        old: Option<&Self>,
+        charge: &mut i32,
+        multiplicity: &mut u32,
+    ) {
+        let Some(estimate) = self.estimate else {
+            return;
+        };
+
+        let previous = old
+            .and_then(|s| s.estimate)
+            .map_or((0, 1), Estimate::values);
+        if (*charge, *multiplicity) == previous && estimate.charge.abs() <= 20 {
+            (*charge, *multiplicity) = estimate.values();
         }
     }
 
@@ -586,6 +605,14 @@ impl OrcaForm {
 
     /// Replace the geometry with molecules' atoms.
     pub(super) fn set_geometry(&mut self, source: GeometrySource) {
+        if self.params.task != OrcaTask::Qmmm {
+            source.suggest(
+                self.geometry_source.as_ref(),
+                &mut self.params.charge,
+                &mut self.params.multiplicity,
+            );
+        }
+
         self.params.geometry = source.rows.clone();
         self.geometry_source = Some(source);
         self.qmmm_regions = Default::default();
@@ -1064,8 +1091,9 @@ const GEOMETRY_HELP: &str = "One atom per row: element, then x, y, z in Å. Or a
 pub(super) struct GeometryInfo {
     pub atom_count: usize,
     pub has_hydrogens: bool,
-    /// The molecule it came from, and the sum of its partial charges.
-    pub source: Option<(String, Option<f32>)>,
+    pub source: Option<String>,
+    estimate: Option<Estimate>,
+    nuclear: Option<i64>,
     /// The molecule it came from, while the rows are unedited.
     pub exact_name: Option<String>,
 }
@@ -1075,7 +1103,13 @@ impl GeometryInfo {
         Self {
             atom_count: elements.len(),
             has_hydrogens: elements.contains(&Some(Element::Hydrogen)),
-            source: source.map(|source| (source.name.clone(), source.charge_sum)),
+            source: source.map(|source| source.name.clone()),
+            estimate: source.filter(|s| s.unedited(rows)).and_then(|s| s.estimate),
+            nuclear: elements.iter().try_fold(0i64, |sum, el| {
+                let z = el.as_ref()?.atomic_number();
+
+                (z > 0).then_some(sum + i64::from(z))
+            }),
             exact_name: source
                 .filter(|source| source.unedited(rows))
                 .map(|source| source.name.clone()),
@@ -1129,10 +1163,17 @@ fn parameters_ui(
     ui: &mut Ui,
 ) {
     let mut geometry = GeometryInfo::new(&form.elements, form.source(), &form.params.geometry);
-    if form.params.task == OrcaTask::Qmmm
-        && let Some((_, charge)) = &mut geometry.source
-    {
-        *charge = None;
+    if form.params.task == OrcaTask::Qmmm {
+        geometry.estimate = if geometry.exact_name.is_some()
+            && form.params.qmmm_error(geometry.atom_count).is_none()
+            && !form.params.qm_surff()
+        {
+            let selected = atom_mask(&form.params.qm_atoms, geometry.atom_count);
+            form.qmmm_regions.estimate(&selected)
+        } else {
+            None
+        };
+        geometry.nuclear = geometry.estimate.map(|q| q.nuclear);
     }
     let electrons = form
         .elements
@@ -1416,7 +1457,7 @@ pub(super) fn molecule_ui(
     corner_resizable_text_edit(ui, id, editor, 200., shrink);
 
     let summary = match source {
-        Some((ident, _)) => format!("{atom_count} atoms, from {ident}"),
+        Some(ident) => format!("{atom_count} atoms, from {ident}"),
         None => format!("{atom_count} atoms"),
     };
     ui.label(RichText::new(summary).small());
@@ -1428,7 +1469,7 @@ pub(super) fn molecule_ui(
         ui.colored_label(COLOR_AMBER, warning);
     }
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Charge");
         ui.add(DragValue::new(charge).range(-20..=20));
         ui.add_space(8.);
@@ -1436,17 +1477,29 @@ pub(super) fn molecule_ui(
             .on_hover_text("2S + 1. 1 for closed shells, 2 for one unpaired electron.");
         ui.add(DragValue::new(multiplicity).range(1..=11));
 
-        if let Some(sum) = source.as_ref().and_then(|(_, sum)| *sum) {
-            let rounded = sum.round() as i32;
-            if rounded != *charge
-                && ui
-                    .button(format!("Use {rounded:+}"))
-                    .on_hover_text(format!(
-                        "The partial charges on this molecule sum to {sum:.2}."
-                    ))
+        if let Some(q) = geometry.estimate.filter(|q| q.charge.abs() <= 20) {
+            let (c, m) = q.values();
+            let label = format!("charge {c:+} · multiplicity {m}");
+            let hint = "Estimated from explicit hydrogens and bonding. Verify protonation and any open shells.";
+            if (*charge, *multiplicity) == (c, m) {
+                ui.weak(format!("Estimated {label}")).on_hover_text(hint);
+            } else if ui.small_button(format!("Use {label}")).on_hover_text(hint).clicked() {
+                (*charge, *multiplicity) = (c, m);
+            }
+        } else if atom_count > 0 {
+            ui.weak("Check charge and multiplicity manually.");
+        }
+
+        if let Some(n) = geometry.nuclear && atom_count > 0 {
+            let electrons = n - i64::from(*charge);
+            if electrons >= 0 && (electrons + i64::from(*multiplicity)) % 2 != 1 {
+                let low = 1 + (electrons % 2) as u32;
+                if ui.small_button(RichText::new(format!("Use multiplicity {low}")).color(COLOR_AMBER))
+                    .on_hover_text("Current multiplicity disagrees with the electron count. Use the lowest compatible value and check for open shells.")
                     .clicked()
-            {
-                *charge = rounded;
+                {
+                    *multiplicity = low;
+                }
             }
         }
     });

@@ -1417,6 +1417,30 @@ impl ToolWindow {
 
         form.molecule = Some(source.name.clone());
 
+        // PySCF uses 2S. Preserve blank fields for Psi4 fragment inputs.
+        let pyscf = self.tool == Tool::PyScf;
+        let spin = if pyscf { "spin" } else { "multiplicity" };
+        if let Some(mut charge) = form
+            .values
+            .get("charge")
+            .and_then(|s| s.parse::<i32>().ok())
+            && let Some(value) = form.values.get(spin).and_then(|s| s.parse::<u32>().ok())
+        {
+            let offset = u32::from(pyscf);
+            let mut multiplicity = value.saturating_add(offset);
+            let previous = (charge, multiplicity);
+            source.suggest(
+                form.geometry_source.as_ref(),
+                &mut charge,
+                &mut multiplicity,
+            );
+            if previous != (charge, multiplicity) {
+                form.values.insert("charge".into(), charge.to_string());
+                form.values
+                    .insert(spin.into(), (multiplicity - offset).to_string());
+            }
+        }
+
         // Psi4 uses the name as an identifier.
         let mut name: String = source
             .name
