@@ -754,6 +754,7 @@ pub struct StateUi {
     pub ff_params: FfParamsUi,
     /// Forms, jobs, and results for the bio_tools shared-adapter tool windows.
     pub tool_windows: ToolWindows,
+    pub(crate) orca_output: crate::ui::popup::orca_output::Browser,
     /// Cached results of the third-party tools status probe.
     pub external_tools: ExternalToolsUi,
     /// Input and results for the sequence-design, ΔΔG, and antibody tools.

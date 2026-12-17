@@ -1,6 +1,6 @@
 //! Compare checked paths at one temperature.
 
-use egui::{DragValue, Grid, Ui};
+use egui::{Color32, DragValue, Grid, Ui};
 
 use super::Report;
 use crate::ui::{COLOR_ACTIVE, COLOR_AMBER};
@@ -92,12 +92,7 @@ fn table_text(r: &Report, reference: Option<&Report>, temp: f64) -> String {
                     "Amber QM/MM"
                 }
                 .into(),
-                if item.settings.dft {
-                    "r2SCAN-3c"
-                } else {
-                    "GFN2-xTB"
-                }
-                .into(),
+                item.settings.method.label(),
                 item.settings.qm_charge().to_string(),
                 names(item, &item.signature.movable),
                 names(item, &item.signature.quantum),
@@ -125,7 +120,7 @@ pub(super) fn show(r: &Report, reference: Option<&Report>, temp: &mut f64, ui: &
     let base = reference.filter(|b| b.root != r.root);
     ui.horizontal_wrapped(|ui| {
         ui.strong("Energetics and chemical step");
-        ui.label("Temperature");
+        ui.colored_label(Color32::WHITE, "Temperature");
         ui.add(
             DragValue::new(temp)
                 .range(1.0..=5000.)
@@ -152,43 +147,47 @@ pub(super) fn show(r: &Report, reference: Option<&Report>, temp: &mut f64, ui: &
     let delta = comparison.as_ref().and_then(|v| v.as_ref().ok()).copied();
 
     Grid::new("path_metrics").striped(true).show(ui, |ui| {
-        ui.strong("Quantity");
-        ui.strong("This run");
+        ui.colored_label(Color32::GRAY, "Quantity");
+        ui.colored_label(Color32::GRAY, "This run");
         if previous.is_some() {
-            ui.strong("Reference");
-            ui.strong("Change");
+            ui.colored_label(Color32::GRAY, "Reference");
+            ui.colored_label(Color32::GRAY, "Change");
         }
         ui.end_row();
 
-        ui.label("Barrier ΔE‡ (kcal/mol)").on_hover_text(
-            "Optimized transition state energy minus the recovered reactant energy.",
-        );
-        ui.strong(format!("{:.2}", current.barrier));
+        ui.colored_label(Color32::WHITE, "Barrier ΔE‡ (kcal/mol)")
+            .on_hover_text(
+                "Optimized transition state energy minus the recovered reactant energy.",
+            );
+        ui.colored_label(Color32::GREEN, format!("{:.2}", current.barrier));
         if let Some(b) = &previous {
-            ui.label(format!("{:.2}", b.barrier));
+            ui.colored_label(Color32::LIGHT_BLUE, format!("{:.2}", b.barrier));
             if let Some(d) = delta {
-                ui.strong(format!("{d:+.2}"));
+                ui.colored_label(Color32::WHITE, format!("{d:+.2}"));
             }
         }
         ui.end_row();
 
-        ui.label("Reaction ΔE (kcal/mol)")
+        ui.colored_label(Color32::WHITE, "Reaction ΔE (kcal/mol)")
             .on_hover_text("Recovered product energy minus the recovered reactant energy.");
-        ui.label(format!("{:+.2}", current.reaction));
+        ui.colored_label(Color32::GREEN, format!("{:+.2}", current.reaction));
         if let Some(b) = &previous {
-            ui.label(format!("{:+.2}", b.reaction));
+            ui.colored_label(Color32::LIGHT_BLUE, format!("{:+.2}", b.reaction));
             if delta.is_some() {
-                ui.label(format!("{:+.2}", current.reaction - b.reaction));
+                ui.colored_label(
+                    Color32::WHITE,
+                    format!("{:+.2}", current.reaction - b.reaction),
+                );
             }
         }
         ui.end_row();
 
-        ui.label("Estimated rate (1/s)");
-        ui.label(current.rate);
+        ui.colored_label(Color32::WHITE, "Estimated rate (1/s)");
+        ui.colored_label(Color32::GREEN, current.rate);
         if let Some(b) = &previous {
-            ui.label(&b.rate);
+            ui.colored_label(Color32::LIGHT_BLUE, &b.rate);
             if let Some(d) = delta {
-                ui.strong(format!("{}x", rate_ratio(d, *temp)))
+                ui.colored_label(Color32::WHITE, format!("{}x", rate_ratio(d, *temp)))
                     .on_hover_text("This run divided by the reference rate.");
             }
         }

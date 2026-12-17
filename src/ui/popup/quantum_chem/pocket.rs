@@ -21,12 +21,13 @@ use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::MolType;
 use na_seq::Element;
 
-use super::{MolRef, capture_geometry, electronic, mol_name, qmmm};
+use super::{MolRef, capture_geometry, electronic, mol_name, orca, qmmm};
 use crate::{
     external_tools::Tool,
     quantum_chem::{
         atom_order,
-        pocket::{self, Change, Model, Prepared, Report, Request, Settings, Site, Until},
+        orca::OrcaParams,
+        pocket::{self, Change, Method, Model, Prepared, Report, Request, Settings, Site, Until},
     },
     selection::Selection,
     state::State,
@@ -145,6 +146,7 @@ pub(in crate::ui::popup) struct Window {
     catalytic: catalytic::Controls,
     initialized: bool,
     settings: Settings,
+    method_form: Option<Box<OrcaParams>>,
     manual_electronic: ManualFields,
     changes: Vec<ChangeDraft>,
     seed: Option<PathBuf>,
@@ -171,6 +173,7 @@ impl Window {
             water: self.settings.water,
             ..Default::default()
         };
+        self.method_form = None;
         self.manual_electronic = ManualFields::default();
         self.changes.clear();
         self.products.clear();
@@ -745,6 +748,34 @@ impl Window {
         }
     }
 
+    fn orca_controls(&mut self, ui: &mut Ui) {
+        let s = &mut self.settings;
+        let params = self
+            .method_form
+            .get_or_insert_with(|| Box::new(s.method.params()));
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Local ORCA method").on_hover_text(
+                "Choose a method or type its ORCA keyword. Check that it supports optimizations and frequencies for this model.",
+            );
+            orca::method_ui(params, ui);
+            ui.add(
+                DragValue::new(&mut s.cores)
+                    .range(1..=1024)
+                    .suffix(" cores"),
+            );
+        });
+
+        if params.uses_basis() {
+            orca::basis_ui(params, true, ui);
+            orca::aux_basis_ui(params, ui);
+        }
+
+        if s.water && !params.numeric_frequencies_required() {
+            orca::freq_ui(params, ui);
+        }
+    }
+
     fn setup(
         &mut self,
         state: &mut State,
@@ -787,17 +818,7 @@ impl Window {
         }
 
         ui.separator();
-        let s = &mut self.settings;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Local ORCA");
-            ui.selectable_value(&mut s.dft, false, "GFN2-xTB");
-            ui.selectable_value(&mut s.dft, true, "r²SCAN-3c");
-            ui.add(
-                DragValue::new(&mut s.cores)
-                    .range(1..=1024)
-                    .suffix(" cores"),
-            );
-        });
+        self.orca_controls(ui);
         self.electronic_state(state, site.as_ref(), ui);
 
         if ui
@@ -805,6 +826,10 @@ impl Window {
             .clicked()
         {
             self.message.clear();
+            if let Some(params) = &self.method_form {
+                self.settings.method = Method::from_params(params);
+            }
+
             match self.prepare(state) {
                 Ok(review) => self.review = Some(review),
                 Err(e) => self.message = e,
@@ -830,7 +855,8 @@ impl Window {
             m.links
         ));
         ui.label(format!(
-            "QM charge {:+}  ·  multiplicity {}  ·  {} cores",
+            "{}  ·  QM charge {:+}  ·  multiplicity {}  ·  {} cores",
+            s.method.label(),
             s.qm_charge(),
             s.multiplicity,
             s.cores

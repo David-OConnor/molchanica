@@ -3016,6 +3016,16 @@ impl ToolWindow {
             }
         }
         if *tool == Tool::Orca
+            && let Some(path) = result
+                .files
+                .iter()
+                .find(|path| path.file_name().is_some_and(|name| name == "input.out"))
+            && ui.button("Browse ORCA output").clicked()
+        {
+            self.request = Some(QcRequest::BrowseOrcaOutput(path.clone()));
+        }
+
+        if *tool == Tool::Orca
             && let Some(request) =
                 quantum_chem::orca::summary_ui(&result.details, "ORCA calculation", lists, ui)
         {

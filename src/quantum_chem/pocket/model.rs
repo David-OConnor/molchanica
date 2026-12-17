@@ -13,7 +13,10 @@ use na_seq::{AaIdent, Element};
 use serde::{Deserialize, Serialize};
 
 use super::{Atoms, validate};
-use crate::project::qc;
+use crate::{
+    project::qc,
+    quantum_chem::orca::{self, AuxBasis, Dispersion, FreqKind, OrcaParams},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Site {
@@ -36,6 +39,71 @@ pub(crate) enum Shell {
     Manual,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Method {
+    pub(super) keyword: String,
+    basis: String,
+    aux_basis: AuxBasis,
+    dispersion: Dispersion,
+    freq: FreqKind,
+}
+
+impl Method {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn from_params(p: &OrcaParams) -> Self {
+        let mut method = Self {
+            keyword: p.method().to_owned(),
+            freq: p.freq,
+            ..Default::default()
+        };
+
+        if p.uses_basis() {
+            method.basis = p.basis();
+            method.aux_basis = p.aux_basis;
+            method.dispersion = p.dispersion;
+        }
+
+        method
+    }
+
+    pub fn params(&self) -> OrcaParams {
+        OrcaParams {
+            aux_basis: self.aux_basis,
+            dispersion: self.dispersion,
+            freq: self.freq,
+            ..OrcaParams::with_method(&self.keyword, &self.basis)
+        }
+    }
+
+    pub fn label(&self) -> String {
+        let name = orca::METHODS
+            .iter()
+            .find(|m| m.value.eq_ignore_ascii_case(&self.keyword))
+            .map_or(self.keyword.as_str(), |m| m.label);
+
+        [
+            name,
+            &self.basis,
+            self.aux_basis.keyword(),
+            self.dispersion.keyword(),
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+    }
+
+    pub(super) fn matches(&self, other: &Self) -> bool {
+        self.keyword.eq_ignore_ascii_case(&other.keyword)
+            && self.basis.eq_ignore_ascii_case(&other.basis)
+            && self.aux_basis == other.aux_basis
+            && self.dispersion == other.dispersion
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Settings {
     pub changes: Vec<Change>,
@@ -50,7 +118,11 @@ pub(crate) struct Settings {
     pub steps: u32,
     pub cores: u32,
     pub water: bool,
-    pub dft: bool,
+    // Preserve the original bytes when verifying version 1 fingerprints.
+    #[serde(rename = "dft", default, skip_serializing_if = "Option::is_none")]
+    pub legacy_dft: Option<bool>,
+    #[serde(default, skip_serializing_if = "Method::is_empty")]
+    pub method: Method,
 }
 
 impl Default for Settings {
@@ -68,7 +140,11 @@ impl Default for Settings {
             steps: 25,
             cores: crate::quantum_chem::default_threads(),
             water: false,
-            dft: false,
+            legacy_dft: None,
+            method: Method {
+                keyword: "XTB2".into(),
+                ..Default::default()
+            },
         }
     }
 }
@@ -271,6 +347,13 @@ impl Model {
     }
 
     pub fn build(inputs: &[qc::Source], s: &Settings) -> io::Result<Self> {
+        validate(
+            !s.method.keyword.trim().is_empty()
+                && !s.method.keyword.contains(char::is_control)
+                && !s.method.basis.contains(char::is_control),
+            "Enter the ORCA method and basis as single-line keywords.",
+        )?;
+
         validate(
             (1..=3).contains(&s.changes.len()),
             "Choose one to three bond changes.",

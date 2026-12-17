@@ -135,6 +135,7 @@ pub(super) enum QcRequest {
         path: PathBuf,
         templates: orca_qmmm::Templates,
     },
+    BrowseOrcaOutput(PathBuf),
     OpenGoatProducts(PathBuf),
     Apply(QcApply),
     ApplyBondOrders {
@@ -179,13 +180,22 @@ pub(super) fn window(
     let busy = qc.busy();
     let shown_tool = qc.tool();
 
-    ui.add_enabled_ui(!busy, |ui| {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut qc.pocket.visible, false, "Single calculation");
-            ui.selectable_value(&mut qc.pocket.visible, true, "Pocket reaction");
-        });
-    });
-    if qc.pocket.visible {
+    let browse = ui
+        .horizontal(|ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.selectable_value(&mut qc.pocket.visible, false, "Single calculation");
+                ui.selectable_value(&mut qc.pocket.visible, true, "Pocket reaction");
+            });
+
+            ui.button("Open ORCA .out…").clicked()
+        })
+        .inner;
+    let pocket_visible = qc.pocket.visible;
+    if browse {
+        state.ui.browse_orca(None);
+    }
+
+    if pocket_visible {
         pocket::show(state, scene, updates, redraw, ui);
         return;
     }
@@ -1041,6 +1051,7 @@ fn handle_request(
                 ),
             }
         }
+        QcRequest::BrowseOrcaOutput(path) => state.ui.browse_orca(Some(path)),
         QcRequest::OpenGoatProducts(path) => match goat_products(&path) {
             Ok(products) => {
                 let count = products.len();

@@ -1223,6 +1223,93 @@ fn parameters_ui(
     }
 }
 
+pub(super) fn method_ui(params: &mut OrcaParams, ui: &mut Ui) {
+    choice_override(
+        ui,
+        "orca_method",
+        METHODS,
+        &mut params.method,
+        &mut params.method_custom,
+    );
+}
+
+pub(super) fn basis_ui(params: &mut OrcaParams, allow_none: bool, ui: &mut Ui) {
+    const OMIT: &str = "No separate basis";
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Basis");
+        ComboBox::from_id_salt("orca_basis_cat")
+            .selected_text(params.basis_cat.to_string())
+            .show_ui(ui, |ui| {
+                for cat in BASIS_CATEGORIES {
+                    ui.selectable_value(&mut params.basis_cat, cat, cat.to_string());
+                }
+            })
+            .response
+            .on_hover_text("The basis set family, to narrow the list to its right.");
+
+        let overridden = !params.basis_custom.trim().is_empty();
+        let mut text = if params.basis == BasisSet::None {
+            RichText::new(OMIT)
+        } else {
+            RichText::new(params.basis.keyword())
+        };
+        if overridden {
+            text = text.strikethrough().weak();
+        }
+
+        ComboBox::from_id_salt("orca_basis")
+            .height(500.)
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                if allow_none
+                    && ui
+                        .selectable_label(!overridden && params.basis == BasisSet::None, OMIT)
+                        .clicked()
+                {
+                    params.basis = BasisSet::None;
+                    params.basis_custom.clear();
+                }
+
+                for basis in params.basis_cat.get_sets() {
+                    if basis == BasisSet::None {
+                        continue;
+                    }
+
+                    if ui
+                        .selectable_label(!overridden && params.basis == basis, basis.keyword())
+                        .clicked()
+                    {
+                        params.basis = basis;
+                        params.basis_custom.clear();
+                    }
+                }
+            });
+        override_box(ui, &mut params.basis_custom);
+    });
+
+    keyword_combo!(
+        ui,
+        "Dispersion",
+        "orca_disp",
+        &mut params.dispersion,
+        Dispersion,
+        "Dispersion correction. Composite methods, and functionals named with -D \
+        or -V, include one."
+    );
+}
+
+pub(super) fn aux_basis_ui(params: &mut OrcaParams, ui: &mut Ui) {
+    keyword_combo!(
+        ui,
+        "Auxiliary basis",
+        "orca_aux",
+        &mut params.aux_basis,
+        AuxBasis,
+        "Fitting basis for the RI approximation."
+    );
+}
+
 /// The molecule, the calculation, and the solvent.
 fn system_sections_ui(
     params: &mut OrcaParams,
@@ -1299,65 +1386,11 @@ fn system_sections_ui(
                     "The Hamiltonian: HF, a DFT functional, a wavefunction method, or a \
                     composite or semi-empirical method that includes its own basis.",
                 );
-                choice_override(
-                    ui,
-                    "orca_method",
-                    METHODS,
-                    &mut params.method,
-                    &mut params.method_custom,
-                );
+                method_ui(params, ui);
             });
 
             if params.uses_basis() {
-                ui.horizontal(|ui| {
-                    ui.label("Basis");
-                    ComboBox::from_id_salt("orca_basis_cat")
-                        .selected_text(params.basis_cat.to_string())
-                        .show_ui(ui, |ui| {
-                            for cat in BASIS_CATEGORIES {
-                                ui.selectable_value(&mut params.basis_cat, cat, cat.to_string());
-                            }
-                        })
-                        .response
-                        .on_hover_text("The basis set family, to narrow the list to its right.");
-
-                    let overridden = !params.basis_custom.trim().is_empty();
-                    let mut text = RichText::new(params.basis.keyword());
-                    if overridden {
-                        text = text.strikethrough().weak();
-                    }
-                    ComboBox::from_id_salt("orca_basis")
-                        .height(500.)
-                        .selected_text(text)
-                        .show_ui(ui, |ui| {
-                            for basis in params.basis_cat.get_sets() {
-                                if basis == BasisSet::None {
-                                    continue;
-                                }
-                                if ui
-                                    .selectable_label(
-                                        !overridden && params.basis == basis,
-                                        basis.keyword(),
-                                    )
-                                    .clicked()
-                                {
-                                    params.basis = basis;
-                                    params.basis_custom.clear();
-                                }
-                            }
-                        });
-                    override_box(ui, &mut params.basis_custom);
-                });
-
-                keyword_combo!(
-                    ui,
-                    "Dispersion",
-                    "orca_disp",
-                    &mut params.dispersion,
-                    Dispersion,
-                    "Dispersion correction. Composite methods, and functionals named with -D \
-                    or -V, include one."
-                );
+                basis_ui(params, false, ui);
             } else {
                 ui.label(RichText::new("This method includes its basis set.").small());
             }
@@ -1629,14 +1662,7 @@ fn scf_section_ui(params: &mut OrcaParams, ui: &mut Ui) {
                 "Resolution of the identity, to speed up the Coulomb and exchange integrals."
             );
             if params.uses_basis() {
-                keyword_combo!(
-                    ui,
-                    "Auxiliary basis",
-                    "orca_aux",
-                    &mut params.aux_basis,
-                    AuxBasis,
-                    "Fitting basis for the RI approximation."
-                );
+                aux_basis_ui(params, ui);
             }
         },
     );
@@ -1800,7 +1826,7 @@ fn opt_convergence_ui(params: &mut OrcaParams, help: &str, ui: &mut Ui) {
 }
 
 /// How frequencies are computed.
-fn freq_ui(params: &mut OrcaParams, ui: &mut Ui) {
+pub(super) fn freq_ui(params: &mut OrcaParams, ui: &mut Ui) {
     if params.numeric_frequencies_required() {
         ui.label("Frequencies: numeric (xTB)");
     } else {

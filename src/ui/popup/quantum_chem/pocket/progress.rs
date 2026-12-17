@@ -18,7 +18,6 @@ pub(in crate::ui::popup) fn show(progress: &Progress, control: &RunControl, ui: 
     let count = |status| run.stages.iter().filter(|&&s| s == status).count();
     let total = run.stages.len() - count(StageStatus::Skipped);
     let done = count(StageStatus::Complete);
-    let method = if run.dft { "r²SCAN-3c" } else { "GFN2-xTB" };
     let model = if run.water {
         "Implicit water"
     } else {
@@ -28,7 +27,7 @@ pub(in crate::ui::popup) fn show(progress: &Progress, control: &RunControl, ui: 
     ui.separator();
     ui.add(Label::new(RichText::new(&run.name).strong()).truncate());
     ui.horizontal_wrapped(|ui| {
-        ui.label(format!("{method} · {model}"));
+        ui.label(format!("{} · {model}", run.method));
         ui.strong(format!("{done} of {total} calculations complete"));
     });
 
@@ -77,11 +76,11 @@ fn stage_row(run: &RunStatus, i: usize, control: &RunControl, ui: &mut Ui) {
                     Label::new(RichText::new(label).strong().color(color)).halign(Align::LEFT),
                 );
                 ui.vertical(|ui| {
-                    let (part, task, description) = calculation(run, i);
+                    let (part, description) = calculation(run, i);
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(part);
                         if status != StageStatus::Skipped {
-                            ui.monospace(task);
+                            ui.monospace(&run.tasks[i]);
                         }
                     });
                     ui.label(description);
@@ -119,13 +118,12 @@ fn live_details(run: &RunStatus, control: &RunControl, ui: &mut Ui) {
     }
 }
 
-fn calculation(run: &RunStatus, i: usize) -> (&'static str, &'static str, String) {
+fn calculation(run: &RunStatus, i: usize) -> (&'static str, String) {
     let complete = run.stages[i] == StageStatus::Complete;
 
     match i {
         0 => (
             "Part 1  Relax reactants",
-            if run.water { "Opt" } else { "L-Opt" },
             if complete {
                 "The relaxed geometry retained the reactant connectivity."
             } else if run.water {
@@ -137,7 +135,6 @@ fn calculation(run: &RunStatus, i: usize) -> (&'static str, &'static str, String
         ),
         1 => (
             "Part 2  Relaxed bond scan",
-            "Opt · Scan",
             if run.stages[i] == StageStatus::Skipped {
                 "Using a transition state guess in place of the scan.".into()
             } else if complete && let Some(frame) = run.frame {
@@ -155,11 +152,6 @@ fn calculation(run: &RunStatus, i: usize) -> (&'static str, &'static str, String
         ),
         2 => (
             "Part 3  Find and check the transition state",
-            if run.water && run.dft {
-                "OptTS Freq"
-            } else {
-                "OptTS NumFreq"
-            },
             if let Some(frequency) = run.frequency {
                 format!(
                     "One imaginary mode ({frequency:.1} cm⁻¹) follows the selected bond changes."
@@ -179,7 +171,6 @@ fn calculation(run: &RunStatus, i: usize) -> (&'static str, &'static str, String
         ),
         3 => (
             "Part 4a  Downhill A",
-            "Opt",
             match run.first_product {
                 Some(true) => "The first endpoint matches the product side.",
                 Some(false) => "The first endpoint matches the reactant side.",
@@ -192,7 +183,6 @@ fn calculation(run: &RunStatus, i: usize) -> (&'static str, &'static str, String
         ),
         4 => (
             "Part 4b  Downhill B",
-            "Opt",
             if complete {
                 "The two endpoints match opposite sides of the reaction."
             } else {
