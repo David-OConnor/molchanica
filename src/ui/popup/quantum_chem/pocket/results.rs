@@ -57,14 +57,9 @@ impl Window {
         let mut reuse = false;
         let mut pin = false;
 
-        ui.heading(&r.name);
+        ui.heading(RichText::new(&r.name).color(Color32::WHITE));
         ui.horizontal_wrapped(|ui| {
-            let method = if r.settings.dft {
-                "r²SCAN-3c"
-            } else {
-                "GFN2-xTB"
-            };
-
+            let method = r.settings.method.label();
             let model = if r.settings.water {
                 "Water"
             } else {
@@ -376,6 +371,10 @@ impl Window {
                             .quantum_chem()
                             .load_saved_run(point.dir.clone(), Tool::Orca);
                         self.visible = false;
+                    }
+
+                    if ui.small_button("Browse .out").clicked() {
+                        state.ui.browse_orca(Some(point.dir.join("input.out")));
                     }
 
                     if ui

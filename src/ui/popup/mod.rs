@@ -6,6 +6,7 @@ pub mod ff_params;
 mod flex_lists;
 pub mod mol_db;
 pub(crate) mod move_to;
+pub(crate) mod orca_output;
 pub mod pharmacophore;
 pub mod protein_design;
 mod protein_res_management;
@@ -342,6 +343,8 @@ pub(in crate::ui) fn load_popups(
         );
         state.ui.popup.quantum_chem &= open;
     }
+
+    state.ui.orca_output.show(ui.ctx());
 
     if state.ui.popup.external_tools {
         let open = show_popup(

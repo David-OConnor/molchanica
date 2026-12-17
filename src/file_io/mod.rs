@@ -654,6 +654,11 @@ impl State {
             return self.open_sequences(path);
         }
 
+        if crate::quantum_chem::orca::is_output_file(path) {
+            self.ui.browse_orca(Some(path.to_owned()));
+            return Ok(());
+        }
+
         if path.is_dir() || crate::quantum_chem::runs::is_run_file(path) {
             return self.open_quantum_chem(path);
         }
@@ -1923,7 +1928,7 @@ impl Default for FileDialogs {
                 sequence::seq_exts_open(),
             )
             .add_file_filter(
-                "Quantum chemistry run or ORCA input",
+                "Quantum chemistry run or ORCA input/output",
                 Filter::new(crate::quantum_chem::runs::is_run_file),
             )
             //

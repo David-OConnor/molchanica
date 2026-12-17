@@ -105,9 +105,12 @@ pub(in crate::ui) fn display_path(path: &Path) -> String {
     abbreviated.to_string_lossy().replace('\\', "/")
 }
 
-/// Show a folder in the platform's file browser. Shared by every "open this location" button in the
-/// UI, so they all behave the same way, and so the per-platform command lives in one place.
 pub(in crate::ui) fn open_dir(folder: &Path) -> io::Result<()> {
+    open_in_default_app(folder)
+}
+
+/// Open a file or folder with the system's default application.
+pub(in crate::ui) fn open_in_default_app(path: &Path) -> io::Result<()> {
     #[cfg(target_os = "windows")]
     const OPENER: &str = "explorer.exe";
     #[cfg(target_os = "macos")]
@@ -115,7 +118,10 @@ pub(in crate::ui) fn open_dir(folder: &Path) -> io::Result<()> {
     #[cfg(all(unix, not(target_os = "macos")))]
     const OPENER: &str = "xdg-open";
 
-    Command::new(OPENER).arg(folder).spawn().map(|_| ())
+    let path = std::path::absolute(path)?;
+    path.metadata()?;
+
+    Command::new(OPENER).arg(path).spawn().map(|_| ())
 }
 
 /// Edit the optional display name. An empty field restores the generated label.

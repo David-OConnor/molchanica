@@ -206,6 +206,14 @@ fn is_surff(method: &str) -> bool {
     keyword_is_surff(method)
 }
 
+pub(super) fn water_solvation(method: &str) -> Solvation {
+    if is_xtb(method) || is_surff(method) {
+        Solvation::Alpb
+    } else {
+        Solvation::Cpcm
+    }
+}
+
 /// No wavefunction for orbitals, densities or Mayer bond orders.
 fn lacks_wavefunction(method: &str) -> bool {
     is_external_xtb(method) || is_surff(method)
@@ -1010,6 +1018,41 @@ fn parse_atom_range(token: &str) -> Option<(usize, usize)> {
 }
 
 impl OrcaParams {
+    pub(super) fn with_method(method: &str, basis: &str) -> Self {
+        let mut params = Self::default();
+        match METHODS
+            .iter()
+            .find(|m| m.value.eq_ignore_ascii_case(method))
+        {
+            Some(choice) => params.method = choice.value.to_owned(),
+            None if !method.is_empty() => params.method_custom = method.to_owned(),
+            None => {}
+        }
+
+        if basis.is_empty() {
+            if params.uses_basis() {
+                params.basis = BasisSet::None;
+            }
+
+            return params;
+        }
+
+        let listed = BASIS_CATEGORIES.into_iter().find_map(|category| {
+            let set = category
+                .get_sets()
+                .into_iter()
+                .find(|set| set.keyword().eq_ignore_ascii_case(basis))?;
+
+            Some((category, set))
+        });
+        match listed {
+            Some((category, set)) => (params.basis_cat, params.basis) = (category, set),
+            None => params.basis_custom = basis.to_owned(),
+        }
+
+        params
+    }
+
     pub fn method(&self) -> &str {
         if self.task == OrcaTask::CosmoRs {
             return "BP86";
@@ -1190,35 +1233,14 @@ impl OrcaParams {
         }
     }
 
-    /// The `!` keyword lines.
-    pub fn keyword_lines(&self) -> Vec<String> {
-        if self.task == OrcaTask::CosmoRs {
-            return vec![format!("! {}({})", self.task.keyword(), self.solvent())];
-        }
-
-        let mut lines = Vec::new();
-        let basis = self.uses_basis();
-        // A force field has no SCF.
-        let scf = !is_surff(self.method());
-
-        let mut model = vec![self.method().to_owned()];
-        if basis {
-            model.push(self.basis());
-            model.push(self.aux_basis.keyword().to_owned());
-            model.push(self.dispersion.keyword().to_owned());
-        }
-        if scf {
-            model.push(self.ri.keyword().to_owned());
-            model.push(self.reference.keyword().to_owned());
-        }
-        lines.push(model);
-
+    pub(super) fn task_keywords(&self) -> Vec<String> {
         let frequency = if self.numeric_frequencies_required() {
             FreqKind::Numeric
         } else {
             self.freq
         };
-        let mut task = match self.calculation() {
+
+        match self.calculation() {
             // Linear-scaling L-BFGS: for large systems, and recommended with SURFF.
             OrcaTask::Optimize
                 if (self.task == OrcaTask::Qmmm && !self.qmmm_opt) || is_surff(self.method()) =>
@@ -1259,7 +1281,33 @@ impl OrcaParams {
                 keywords
             }
             task => vec![task.keyword().to_owned()],
-        };
+        }
+    }
+
+    /// The `!` keyword lines.
+    pub fn keyword_lines(&self) -> Vec<String> {
+        if self.task == OrcaTask::CosmoRs {
+            return vec![format!("! {}({})", self.task.keyword(), self.solvent())];
+        }
+
+        let mut lines = Vec::new();
+        let basis = self.uses_basis();
+        // A force field has no SCF.
+        let scf = !is_surff(self.method());
+
+        let mut model = vec![self.method().to_owned()];
+        if basis {
+            model.push(self.basis());
+            model.push(self.aux_basis.keyword().to_owned());
+            model.push(self.dispersion.keyword().to_owned());
+        }
+        if scf {
+            model.push(self.ri.keyword().to_owned());
+            model.push(self.reference.keyword().to_owned());
+        }
+        lines.push(model);
+
+        let mut task = self.task_keywords();
         if self.task == OrcaTask::Qmmm {
             task.insert(0, self.qmmm_mm.keyword().to_owned());
         }
@@ -1564,7 +1612,10 @@ impl OrcaParams {
     /// form: from its keywords and blocks, and the run's summary. Anything they don't show is left
     /// at its default. `directory`: the run folder, for files the input refers to.
     pub fn from_input(input: &str, summary: &Value, directory: &Path) -> Self {
-        let mut params = Self::default();
+        let method = summary["method"].as_str().unwrap_or_default().trim();
+        let basis = summary["basis"].as_str().unwrap_or_default().trim();
+        let mut params = Self::with_method(method, basis);
+
         let words: Vec<&str> = input
             .lines()
             .filter_map(|line| line.trim().strip_prefix('!'))
@@ -1614,31 +1665,6 @@ impl OrcaParams {
         );
         if let Some(thresh) = OPT_THRESHOLDS.into_iter().find(|t| has(&t.keyword())) {
             params.opt_thresh = thresh;
-        }
-
-        let method = summary["method"].as_str().unwrap_or_default().trim();
-        match METHODS
-            .iter()
-            .find(|m| m.value.eq_ignore_ascii_case(method))
-        {
-            Some(choice) => params.method = choice.value.to_owned(),
-            None if !method.is_empty() => params.method_custom = method.to_owned(),
-            None => {}
-        }
-
-        let basis = summary["basis"].as_str().unwrap_or_default().trim();
-        let listed = BASIS_CATEGORIES.into_iter().find_map(|category| {
-            let set = category
-                .get_sets()
-                .into_iter()
-                .find(|set| set.keyword().eq_ignore_ascii_case(basis))?;
-
-            Some((category, set))
-        });
-        match listed {
-            Some((category, set)) => (params.basis_cat, params.basis) = (category, set),
-            None if !basis.is_empty() => params.basis_custom = basis.to_owned(),
-            None => {}
         }
 
         let task = summary["task"].as_str().unwrap_or_default();
@@ -2235,6 +2261,27 @@ fn set_xtb_executable(command: &mut Command, input: &str) -> io::Result<()> {
 pub fn parallel_ready() -> bool {
     crate::external_tools::paths::find_executable_if_ready(Tool::Orca)
         .is_ok_and(|orca| mpi_problem(&orca).is_none())
+}
+
+/// Other backends also use .out.
+pub fn is_output_file(path: &Path) -> bool {
+    use std::io::Read;
+
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("out"))
+    {
+        return false;
+    }
+
+    let mut header = Vec::new();
+    if let Ok(file) = fs::File::open(path)
+        && file.take(8192).read_to_end(&mut header).is_ok()
+    {
+        return String::from_utf8_lossy(&header).contains("O   R   C   A");
+    }
+
+    false
 }
 
 /// Whether `path` looks like an ORCA input: an `.inp` file with a keyword line.

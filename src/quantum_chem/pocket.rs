@@ -22,7 +22,9 @@ use super::{
     orca::{self, OrcaJob, OrcaParams, OrcaTask, ScanCoord, Solvation, qmmm::ranges},
 };
 use crate::{external_tools::RunControl, project::qc};
-pub(crate) use model::{Change, Model, Residue, Settings, Shell, Signature, Site, residues};
+pub(crate) use model::{
+    Change, Method, Model, Residue, Settings, Shell, Signature, Site, residues,
+};
 pub(crate) use progress::{Progress, RunStatus, StageStatus};
 
 type Atoms = Vec<(Element, Vec3)>;
@@ -187,7 +189,7 @@ impl Report {
                 && a.changes == b.changes
                 && a.ligand_charge == b.ligand_charge
                 && a.multiplicity == b.multiplicity
-                && a.dft == b.dft
+                && a.method.matches(&b.method)
                 && self.version == reference.version,
             "Reaction, substrate mapping, charge, spin or method differs from the reference.",
         )?;
@@ -271,7 +273,7 @@ fn create(prepared: Prepared) -> io::Result<(PathBuf, Manifest)> {
     }
 
     let mut manifest = Manifest {
-        version: 1,
+        version: 2,
         settings: prepared.settings,
         name: prepared.name,
         seed: guess.is_some(),
@@ -299,10 +301,17 @@ fn open(root: &Path) -> io::Result<Manifest> {
             e
         }
     })?;
-    let manifest: Manifest = serde_json::from_slice(&bytes)?;
+    let mut manifest: Manifest = serde_json::from_slice(&bytes)?;
+
+    let s = &manifest.settings;
+    let compatible = match manifest.version {
+        1 => s.legacy_dft.is_some() && s.method == Method::default(),
+        2 => s.legacy_dft.is_none() && !s.method.keyword.is_empty(),
+        _ => false,
+    };
 
     validate(
-        manifest.version == 1
+        compatible
             && manifest
                 .stages
                 .iter()
@@ -312,7 +321,37 @@ fn open(root: &Path) -> io::Result<Manifest> {
         "Workflow model has changed or is incompatible. Prepare a new run.",
     )?;
 
+    if let Some(dft) = manifest.settings.legacy_dft.take() {
+        manifest.settings.method.keyword = if dft { "r2SCAN-3c" } else { "XTB2" }.into();
+        manifest.version = 2;
+        manifest.fingerprint = fingerprint(root, &manifest)?;
+    }
+
     Ok(manifest)
+}
+
+fn stage_params(s: &Settings, stage: usize) -> OrcaParams {
+    let task = match stage {
+        1 => OrcaTask::Scan,
+        2 => OrcaTask::TransitionState,
+        _ => OrcaTask::Optimize,
+    };
+
+    OrcaParams {
+        task: if s.water { task } else { OrcaTask::Qmmm },
+        qmmm_calculation: task,
+        qmmm_opt: stage >= 3,
+        solvation: if s.water {
+            orca::water_solvation(&s.method.keyword)
+        } else {
+            Solvation::None
+        },
+        charge: s.qm_charge(),
+        multiplicity: s.multiplicity,
+        nprocs: s.cores,
+        opt_max_iter: if stage == 1 || stage >= 3 { 500 } else { 0 },
+        ..s.method.params()
+    }
 }
 
 fn params(
@@ -322,36 +361,15 @@ fn params(
     x: &Atoms,
     stage: usize,
 ) -> io::Result<OrcaParams> {
-    let task = match stage {
-        1 => OrcaTask::Scan,
-        2 => OrcaTask::TransitionState,
-        _ => OrcaTask::Optimize,
-    };
-
     let mut p = OrcaParams {
-        task: if s.water { task } else { OrcaTask::Qmmm },
-        qmmm_calculation: task,
-        qmmm_opt: stage >= 3,
-        method: if s.dft { "r2SCAN-3c" } else { "XTB2" }.into(),
-        solvation: if !s.water {
-            Solvation::None
-        } else if s.dft {
-            Solvation::Cpcm
-        } else {
-            Solvation::Alpb
-        },
-        charge: s.qm_charge(),
-        multiplicity: s.multiplicity,
-        nprocs: s.cores,
         geometry: orca::xyz_rows(x),
-        opt_max_iter: if stage == 1 || stage >= 3 { 500 } else { 0 },
         qmmm_ff: FF.into(),
         prepared_qmmm_ff: ff,
         qm_atoms: ranges(model.qm.iter().copied()),
         active_atoms: ranges(model.active.iter().copied()),
         scan: Vec::new(),
         scan_simultaneous: true,
-        ..Default::default()
+        ..stage_params(s, stage)
     };
     p.plots.wavefunction = false;
 

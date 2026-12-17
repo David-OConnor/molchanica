@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use super::{Manifest, OrcaParams, Report, STAGES, ScanCoord, Until};
+use super::{Manifest, OrcaParams, Report, STAGES, ScanCoord, Until, stage_params};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StageStatus {
@@ -19,7 +19,8 @@ pub(crate) enum StageStatus {
 pub(crate) struct RunStatus {
     pub name: String,
     pub water: bool,
-    pub dft: bool,
+    pub method: String,
+    pub tasks: [String; STAGES.len()],
     pub steps: u32,
     pub stages: [StageStatus; STAGES.len()],
     pub scan: Vec<ScanCoord>,
@@ -59,11 +60,19 @@ impl Progress {
             }
         });
 
+        let mut tasks = std::array::from_fn(|i| {
+            stage_params(&manifest.settings, i)
+                .task_keywords()
+                .join(" ")
+        });
+        tasks[1].push_str(" · Scan");
+
         if let Ok(mut status) = self.0.lock() {
             *status = Some(RunStatus {
                 name: manifest.name.clone(),
                 water: manifest.settings.water,
-                dft: manifest.settings.dft,
+                method: manifest.settings.method.label(),
+                tasks,
                 steps: manifest.settings.steps,
                 stages,
                 scan: Vec::new(),
