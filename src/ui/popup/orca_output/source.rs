@@ -7,7 +7,10 @@ use std::{
 };
 
 use bio_files::orca::output::index::Output;
-use egui::{Button, Color32, DragValue, Label, RichText, ScrollArea, TextEdit, TextStyle, Ui};
+use egui::{
+    Button, Color32, DragValue, FocusDirection, Key, Label, Modifiers, RichText, ScrollArea,
+    TextEdit, TextStyle, Ui,
+};
 use regex::RegexBuilder;
 
 use crate::ui::{COLOR_ACTION, COLOR_HIGHLIGHT};
@@ -32,6 +35,36 @@ impl Source {
         self.center = true;
         if !self.filter.is_empty() && self.filtered.binary_search(&self.section).is_err() {
             self.filter.clear();
+        }
+    }
+
+    pub(super) fn arrow_keys(&mut self, ui: &Ui, out: &Output) {
+        let delta = ui.input_mut(|input| {
+            if !input.modifiers.is_none() {
+                return 0;
+            }
+
+            let mut presses = |key| input.count_and_consume_key(Modifiers::NONE, key) as isize;
+
+            presses(Key::ArrowRight) + presses(Key::ArrowDown)
+                - presses(Key::ArrowLeft)
+                - presses(Key::ArrowUp)
+        });
+
+        if delta != 0 {
+            ui.memory_mut(|mem| mem.move_focus(FocusDirection::None));
+            self.move_section(out, delta);
+        }
+    }
+
+    fn move_section(&mut self, out: &Output, delta: isize) {
+        let next = self
+            .section
+            .saturating_add_signed(delta)
+            .min(out.sections.len() - 1);
+
+        if next != self.section {
+            self.jump(out, out.sections[next].lines.start);
         }
     }
 
@@ -192,17 +225,17 @@ impl Source {
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(self.section > 0, Button::new("◀"))
-                .on_hover_text("Previous section")
+                .on_hover_text("Previous section (Left or Up)")
                 .clicked()
             {
-                self.jump(out, out.sections[self.section - 1].lines.start);
+                self.move_section(out, -1);
             }
             if ui
                 .add_enabled(self.section + 1 < out.sections.len(), Button::new("▶"))
-                .on_hover_text("Next section")
+                .on_hover_text("Next section (Right or Down)")
                 .clicked()
             {
-                self.jump(out, out.sections[self.section + 1].lines.start);
+                self.move_section(out, 1);
             }
 
             let s = &out.sections[self.section];

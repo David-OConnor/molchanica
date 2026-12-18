@@ -29,6 +29,7 @@ const TITLE: &str = "ORCA output";
 #[derive(Default)]
 pub(crate) struct Browser {
     open: bool,
+    foreground: bool,
     dialog: Option<FileDialog>,
     path: PathBuf,
     loading: Option<JoinHandle<std::io::Result<Output>>>,
@@ -50,6 +51,10 @@ impl StateUi {
 }
 
 impl Browser {
+    pub(crate) fn source_active(&self) -> bool {
+        self.foreground && self.view.page == Page::Source
+    }
+
     fn pick(&mut self) {
         let dialog = self.dialog.get_or_insert_with(|| {
             let mut dialog = FileDialog::new().id(Id::unique("pick_orca_output"));
@@ -96,6 +101,7 @@ impl Browser {
             .default_pos([90., 80.])
             .default_size([960., 700.])
             .min_size([670., 440.]);
+        self.foreground = false;
         self.open = show_popup(window, ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Open .out…").clicked() {
@@ -130,6 +136,26 @@ impl Browser {
             }
 
             if let Some(out) = &self.output {
+                self.foreground = ui.memory(|mem| {
+                    let top = mem
+                        .layer_ids()
+                        .filter(|layer| {
+                            layer.order == egui::Order::Middle
+                                && mem.areas().is_visible(layer)
+                                && mem.areas().parent_layer(*layer).is_none()
+                        })
+                        .last();
+
+                    top == Some(ui.layer_id()) && mem.top_modal_layer().is_none()
+                });
+
+                if self.source_active()
+                    && !ctx.text_edit_focused()
+                    && !egui::Popup::is_any_open(ctx)
+                {
+                    self.view.source.arrow_keys(ui, out);
+                }
+
                 self.view.show(ui, out);
             } else if self.loading.is_some() {
                 ui.horizontal(|ui| {

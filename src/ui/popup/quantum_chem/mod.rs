@@ -187,7 +187,7 @@ pub(super) fn window(
                 ui.selectable_value(&mut qc.pocket.visible, true, "Pocket reaction");
             });
 
-            ui.button("Open ORCA .out…").clicked()
+            ui.button("Open ORCA .out").clicked()
         })
         .inner;
     let pocket_visible = qc.pocket.visible;

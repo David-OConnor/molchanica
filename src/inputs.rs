@@ -798,6 +798,11 @@ fn handle_physical_key(
     match key_state {
         ElementState::Pressed => {
             match code {
+                KeyCode::ArrowLeft | KeyCode::ArrowRight
+                    if state.ui.orca_output.source_active() =>
+                {
+                    return true;
+                }
                 KeyCode::ArrowLeft => {
                     cycle_selected(state, scene, true);
 
