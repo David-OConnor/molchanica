@@ -136,7 +136,7 @@ if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE." }
 # We don't use a second binary for non-CUDA; the Cuda-compiled binary should work
 # on non-CUDA-available setups. The only difference in the packages is inclusion of hte cuFFT library.
 # cargo build --release --no-default-features --features adme,synthesis
-& $iscc @isccArgs "/F${appName}_${version}_win_nocuda_setup" $iss
+& $iscc @isccArgs "/F${appName}_${version}_win_nocufft_setup" $iss
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE." }
 
 # Build and package the Linux release too, in the Ubuntu 22.04 WSL instance. 22.04 specifically,

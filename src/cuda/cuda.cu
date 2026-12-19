@@ -102,40 +102,6 @@ void lj_force_kernel(
     }
 }
 
-
-// Perform the fourier transform required to compute electron density from reflection data.
-// todo: This is currently unused.
-extern "C" __global__
-void reflection_transform_kernel(
-    float* out,
-    const float3* posits,
-    const float* h,
-    const float* k,
-    const float* l,
-    const float* phase,
-    // pre-chosen amplitude (weighted or unweighted).
-    const float* amp,
-    size_t N
-) {
-    size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    size_t stride = blockDim.x * gridDim.x;
-
-//      for (size_t i = index; i< N; i += stride) {
-     for ( ; i < N; i += stride) {
-         if (amp[i] == 0.0f) continue;
-
-        //  2π(hx + ky + lz)  (negative sign because CCP4/Coot convention)
-        const float arg = -TAU * (
-            h[i] * posits[i].x +
-            k[i] * posits[i].y +
-            l[i] * posits[i].z
-        );
-
-        //  real part of  F · e^{iφ} · e^{iarg} = amp·cos(φ+arg)
-        out[i] += amp[i]* cosf(phase[i] + arg);
-    }
-}
-
 extern "C" __global__
 void make_densities_kernel(
     float3* out_coords,

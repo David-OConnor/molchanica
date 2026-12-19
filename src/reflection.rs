@@ -1,21 +1,15 @@
-#![allow(unused)]
-
-//! For displaying electron density as measured by crytalography and Cryo-EM reflection data. From precomputed
-//! data, or Miller indices.
+//! Filter and display crystallographic and cryo-EM density maps.
 
 mod maps;
 
-// todo: This is currently a disorganized dumping ground of related data. Organize it,
-// todo, move to bio_files as requried, and add cuFFT.
 #[cfg(feature = "cuda")]
 use std::sync::Arc;
-use std::{io, time::Instant};
+use std::time::Instant;
 
-use bio_files::{DensityMap, MapHeader, UnitCell, cif_sf::CifStructureFactors};
+use bio_files::UnitCell;
 #[cfg(feature = "cuda")]
 use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use dynamics::ComputationDevice;
-use ewald::fft3d_c2r;
 #[cfg(feature = "cuda")]
 use lin_alg::f32::Vec3 as Vec3F32;
 use lin_alg::f64::{Vec3, Vec3x4, pack_vec3x4};
@@ -24,7 +18,6 @@ pub(crate) use maps::{
 };
 use mol_defs::reflection::{DensityPt, DensityRect};
 use rayon::prelude::*;
-use rustfft::{FftPlanner, num_complex::Complex};
 
 /// The parts of density-map construction that need a compute device (and, on the GPU path, our CUDA
 /// kernel). `DensityRect` itself is defined in `mol_defs`, which has no reason to know about either,
@@ -54,6 +47,9 @@ impl DensityRectExt for DensityRect {
         cell: &UnitCell,
         dist_thresh: f64,
     ) -> Vec<DensityPt> {
+        #[cfg(not(feature = "cuda"))]
+        let _ = dev;
+
         println!("Making electron densities...");
         let start = Instant::now();
 
@@ -251,180 +247,4 @@ fn make_densities_inner(
             DensityPt { coords, density }
         })
         .collect()
-}
-
-// todo: Code below represents a local implementation of creating a map from 2fo-fc
-//----------------------------------------------
-
-fn wrap_idx(i: i32, n: usize) -> usize {
-    let n_i32 = n as i32;
-    let m = i % n_i32;
-    if m < 0 {
-        (m + n_i32) as usize
-    } else {
-        m as usize
-    }
-}
-
-fn inv_perm(p: [usize; 3]) -> [usize; 3] {
-    let mut q = [0; 3];
-    q[p[0]] = 0;
-    q[p[1]] = 1;
-    q[p[2]] = 2;
-
-    q
-}
-
-fn lin3(i: usize, j: usize, k: usize, nx: usize, ny: usize) -> usize {
-    i + nx * (j + ny * k)
-}
-
-fn idx_xfast(ix: usize, iy: usize, iz: usize, nx: usize, ny: usize, nz: usize) -> usize {
-    // crystal order (X,Y,Z) with X contiguous, Z slowest
-    ix + nx * (iy + ny * iz)
-}
-
-fn idx_zfast(ix: usize, iy: usize, iz: usize, nx: usize, ny: usize, nz: usize) -> usize {
-    // crystal order (X,Y,Z) with Z contiguous, X slowest
-    iz + nz * (iy + ny * ix)
-}
-
-fn idx_file(i_f: usize, j_f: usize, k_f: usize, nx: usize, ny: usize) -> usize {
-    // file order (fast, medium, slow) with FAST contiguous (as before)
-    i_f + nx * (j_f + ny * k_f)
-}
-
-/// P1 structure factors to a full-cell map. Other space groups require Gemmi expansion.
-pub fn density_map_from_sf(
-    sf: &CifStructureFactors,
-    planner: &mut FftPlanner<f32>,
-) -> io::Result<DensityMap> {
-    let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
-    if sf.header.ispg != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Use Gemmi to expand space-group symmetry",
-        ));
-    }
-    let dimensions = [sf.header.mx, sf.header.my, sf.header.mz];
-    if dimensions.iter().any(|&n| n <= 0) {
-        return Err(invalid("Invalid reflection grid dimensions"));
-    }
-    let [nx, ny, nz] = dimensions.map(|n| n as usize);
-    let nvox = nx
-        .checked_mul(ny)
-        .and_then(|n| n.checked_mul(nz))
-        .ok_or_else(|| invalid("Reflection grid too large"))?;
-    let axes = [sf.header.mapc, sf.header.mapr, sf.header.maps];
-    let mut sorted_axes = axes;
-    sorted_axes.sort();
-    if sorted_axes != [1, 2, 3] {
-        return Err(invalid("Invalid map axis permutation"));
-    }
-    let perm = axes.map(|a| (a - 1) as usize);
-    let volume = sf.header.cell.ortho.determinant().abs();
-    if !volume.is_finite() || volume <= 0. {
-        return Err(invalid("Invalid unit-cell volume"));
-    }
-
-    // Ewald expects a Z-fast half spectrum; crystallographic phases have the opposite sign.
-    let nzc = nz / 2 + 1;
-    let mut data_k = vec![Complex::<f32>::new(0., 0.); nx * ny * nzc];
-    for r in &sf.miller_indices {
-        if [r.h, r.k, r.l]
-            .into_iter()
-            .zip([nx, ny, nz])
-            .any(|(h, n)| h.unsigned_abs() as usize > n / 2)
-        {
-            return Err(invalid("Reflection lies outside the Fourier grid"));
-        }
-        let c = match (r.re, r.im, r.amp, r.phase) {
-            (Some(re), Some(im), _, _) => Complex::new(re, im),
-            (_, _, Some(amp), Some(phase)) => Complex::from_polar(amp, phase),
-            _ => return Err(invalid("Missing reflection amplitude or phase")),
-        };
-        if !c.re.is_finite() || !c.im.is_finite() {
-            return Err(invalid("Non-finite reflection coefficient"));
-        }
-        let (x, y, z) = (wrap_idx(r.h, nx), wrap_idx(r.k, ny), wrap_idx(r.l, nz));
-        let (mx, my, mz) = ((nx - x) % nx, (ny - y) % ny, (nz - z) % nz);
-        if z < nzc {
-            data_k[(x * ny + y) * nzc + z] = c.conj();
-        }
-        if mz < nzc {
-            data_k[(mx * ny + my) * nzc + mz] = c;
-        }
-    }
-    let rho = fft3d_c2r(&mut data_k, (nx, ny, nz), planner);
-    let crystal_dims = [nx, ny, nz];
-    let file_dims = perm.map(|a| crystal_dims[a]);
-    let density_data: Vec<f32> = (0..nvox)
-        .into_par_iter()
-        .map(|i| {
-            let file = [
-                i % file_dims[0],
-                (i / file_dims[0]) % file_dims[1],
-                i / (file_dims[0] * file_dims[1]),
-            ];
-            let mut crystal = [0; 3];
-            for axis in 0..3 {
-                crystal[perm[axis]] = file[axis];
-            }
-
-            (rho[(crystal[0] * ny + crystal[1]) * nz + crystal[2]] as f64 / volume) as f32
-        })
-        .collect();
-    let mut inner = sf.header.clone();
-    inner.nxstart = 0;
-    inner.nystart = 0;
-    inner.nzstart = 0;
-    inner.xorigin = None;
-    inner.yorigin = None;
-    inner.zorigin = None;
-    let hdr = MapHeader {
-        inner,
-        nx: file_dims[0] as i32,
-        ny: file_dims[1] as i32,
-        nz: file_dims[2] as i32,
-        mode: 2,
-        dmin: density_data.iter().copied().fold(f32::INFINITY, f32::min),
-        dmax: density_data
-            .iter()
-            .copied()
-            .fold(f32::NEG_INFINITY, f32::max),
-        dmean: (density_data.iter().map(|&x| x as f64).sum::<f64>() / nvox as f64) as f32,
-    };
-
-    DensityMap::new(hdr, density_data)
-}
-
-fn xfast_to_zfast<T: Copy>(src: &[T], nx: usize, ny: usize, nz: usize) -> Vec<T> {
-    // src is X-fast: i + nx*(j + ny*k)
-    // dst is Z-fast: k + nz*(j + ny*i)
-    let mut dst = vec![src[0]; nx * ny * nz];
-    for i in 0..nx {
-        for j in 0..ny {
-            for k in 0..nz {
-                let sx = i + nx * (j + ny * k);
-                let sz = k + nz * (j + ny * i);
-                dst[sz] = src[sx];
-            }
-        }
-    }
-    dst
-}
-
-fn zfast_to_xfast<T: Copy>(src: &[T], nx: usize, ny: usize, nz: usize) -> Vec<T> {
-    // inverse of the above
-    let mut dst = vec![src[0]; nx * ny * nz];
-    for i in 0..nx {
-        for j in 0..ny {
-            for k in 0..nz {
-                let sx = k + nz * (j + ny * i);
-                let sz = i + nx * (j + ny * k);
-                dst[sz] = src[sx];
-            }
-        }
-    }
-    dst
 }

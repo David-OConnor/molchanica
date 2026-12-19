@@ -7,7 +7,7 @@
 ;
 ; Defines (ISCC /D):
 ;   AppVersion  required, e.g. 0.5.1
-;   Cufft       path to cufft64_12.dll; omit for the nocuda installer
+;   Cufft       path to cufft64_12.dll; omit for the nocufft installer
 ;   Sign        sign setup and uninstaller with the `molsign` tool given via ISCC /S
 
 #define AppName "Molchanica"
