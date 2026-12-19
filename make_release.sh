@@ -58,5 +58,5 @@ zip -j -r "${app_name}_${version}_linux.zip" "$exe" "$readme" "$setup" "$icon" \
 # We don't use a second binary for non-CUDA; the Cuda-compiled binary should work
 # on non-CUDA-available setups. The only difference in the packages is inclusion of hte cuFFT library.
 #cargo build --release --no-default-features --features adme,synthesis
-zip -j -r "${app_name}_${version}_linux_nocuda.zip" "$exe" "$readme" "$setup" "$icon" \
+zip -j -r "${app_name}_${version}_linux_nocufft.zip" "$exe" "$readme" "$setup" "$icon" \
     "$mpnn_convert"

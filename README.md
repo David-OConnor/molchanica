@@ -27,7 +27,7 @@ Molchanica is intuitive enough that formal documentation isn't required to get s
 - **Linux**: Unzip, and run `setup_molchanica.sh` (Without `sudo`).
 - **Mac**: Unzip and run `molchanica`.
 
-The "nocuda" downloads leave out the *cuFFT* library, only relevant for the *Dynamics* MD backend. The normal versions will work even if you don't have CUDA or an Nvidia GPU.
+The "nocufft" downloads leave out the *cuFFT* library, only relevant for the *Dynamics* MD backend's long-range SPME computations. Leaving this out saves drive space, at the cost of the *Dynamics* MD engine using CPU for the long-range SPME force.
 
 ![Ribbon view with SIFTS coloring](screenshots/ribbon_sifts_res_color.png)
 
@@ -119,7 +119,7 @@ Most functionality works without internet connectivity. If you have internet, it
 Use of GPU vs CPU as the computation device depends on which functionality is used. External tools like GROMACS, xTB, RFdiffusion3, ProteinMPNN, and OpenDDE each have their own requirements regarding which GPU vendors (Nvidia, AMD, Apple) are supported. Some programs like ORCA and Psi4 run primarily on CPU.
 
 ## Native GPU-accelerated computations.
-Molchanica's CUDA kernels target Nvidia RTX 30 series or newer GPUs with a compatible driver. The `nocuda` downloads still accelerate short-range *Dynamics* forces, density map filtering, and wavefunction sampling. If cuFFT is unavailable, only reciprocal-space SPME falls back to the CPU.
+Molchanica's CUDA kernels target Nvidia RTX 30 series or newer GPUs with a compatible driver. The `nocufft` downloads still accelerate short-range *Dynamics* forces, density map filtering, and wavefunction sampling. If cuFFT is unavailable, only reciprocal-space SPME falls back to the CPU.
 
 ## CPU 
 For CPU computations, we split execution across CPU cores using thread pools, and use SIMD instructions. It uses all cores available, and either 512-bit, or 256-bit SIMD instructions, depending on CPU capability. External tools written in C++ tend to use an *MP* library (e.g. *OpenMP*) to perform this thread pooling.
