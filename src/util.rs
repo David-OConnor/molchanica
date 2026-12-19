@@ -1242,16 +1242,7 @@ pub fn make_lig_3d(
     );
 }
 
-/// This enables GPU computation if the right compiler flag is set, and there aren't
-/// errors setting up the Cuda stream. It also handles loading cuda kernels used directly
-/// by this application. (Dynamics modules, for example, are handled by that library)
-///
-/// Every step here is fallible on purpose: the CUDA-enabled build is also what we ship to people
-/// with no NVIDIA hardware or driver, so any failure has to degrade to `ComputationDevice::Cpu`
-/// rather than abort. We link CUDA with cudarc's `dynamic-loading`, meaning the driver library is
-/// looked up with `dlopen`/`LoadLibrary` on first use; that keeps the executable startable without
-/// it, but it also means calling into cudarc *before* checking `is_culib_present` would panic
-/// rather than return an error.
+/// Select CUDA by driver and device availability. Ewald checks cuFFT for reciprocal SPME.
 #[cfg(feature = "cuda")]
 pub fn get_computation_device() -> (
     ComputationDevice,
@@ -1279,42 +1270,27 @@ pub fn get_computation_device() -> (
         }
     };
 
-    // SPME's reciprocal-space step has no GPU path without cuFFT, which (like the driver) is
-    // resolved at runtime. Check it here so we don't hand the rest of the app a GPU device that
-    // molecular dynamics can't actually use.
-    if !ewald::gpu_fft_available() {
-        eprintln!("The cuFFT library is unavailable; using the CPU.");
-        return (ComputationDevice::Cpu, None, None);
-    }
+    let device = ComputationDevice::Gpu(ctx.default_stream());
 
-    let stream = ctx.default_stream();
-
-    let module_reflections = match ctx.load_module(Ptx::from_src(PTX)) {
+    // Dynamics loads its own module.
+    let module = match ctx.load_module(Ptx::from_src(PTX)) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("Error loading CUDA module; not using CUDA. Error: {e}");
-            return (ComputationDevice::Cpu, None, None);
+            eprintln!("CUDA module failed to load. Using CPU for maps and wavefunctions. {e}");
+
+            return (device, None, None);
         }
     };
 
-    let reflections = match module_reflections.load_function("make_densities_kernel") {
-        Ok(function) => function,
-        Err(e) => {
-            eprintln!("Error loading the density CUDA kernel; not using CUDA. Error: {e}");
-            return (ComputationDevice::Cpu, None, None);
-        }
-    };
-
-    // Optional: wavefunction sampling falls back to the CPU without these.
-    let wavefunction = crate::wavefunction::gpu::Kernels::load(&module_reflections)
+    let reflections = module
+        .load_function("make_densities_kernel")
+        .inspect_err(|e| eprintln!("Error loading the density CUDA kernel: {e}"))
+        .ok();
+    let wavefunction = crate::wavefunction::gpu::Kernels::load(&module)
         .inspect_err(|e| eprintln!("Error loading the wavefunction CUDA kernels: {e}"))
         .ok();
 
-    (
-        ComputationDevice::Gpu(stream),
-        Some(reflections),
-        wavefunction,
-    )
+    (device, reflections, wavefunction)
 }
 
 // /// See `find_missing_dihedrals` below. Used in the inference pipeline

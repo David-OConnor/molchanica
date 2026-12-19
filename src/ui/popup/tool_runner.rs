@@ -2609,7 +2609,24 @@ impl ToolWindow {
                     .size(16.)
                     .strong(),
             );
+
+            if let Some((Tool::Orca, result, _)) = self.results.get(self.selected_result)
+                && ui
+                    .button(RichText::new("View this run's .out").color(COLOR_ACTION))
+                    .on_hover_text("Open the selected run in the ORCA output viewer.")
+                    .clicked()
+            {
+                let path = result
+                    .files
+                    .iter()
+                    .find(|path| path.ends_with("input.out"))
+                    .cloned()
+                    .unwrap_or_else(|| result.directory.join("input.out"));
+
+                self.request = Some(QcRequest::BrowseOrcaOutput(path));
+            }
         });
+
         if self.results_heading.is_none() {
             return None;
         }
@@ -3014,15 +3031,6 @@ impl ToolWindow {
             if let Some(request) = quantum_chem::bond_orders::psi4_ui(result, ui) {
                 self.request = Some(request);
             }
-        }
-        if *tool == Tool::Orca
-            && let Some(path) = result
-                .files
-                .iter()
-                .find(|path| path.file_name().is_some_and(|name| name == "input.out"))
-            && ui.button("Browse ORCA output").clicked()
-        {
-            self.request = Some(QcRequest::BrowseOrcaOutput(path.clone()));
         }
 
         if *tool == Tool::Orca
