@@ -4,6 +4,7 @@ pub mod command_files;
 pub mod external_tools;
 pub mod ff_params;
 mod flex_lists;
+pub(in crate::ui) mod join_mols;
 pub mod mol_db;
 pub(crate) mod move_to;
 pub(crate) mod orca_output;
@@ -118,6 +119,7 @@ pub(in crate::ui) fn load_popups(
 
     state.volatile.md_local.quantum_workflow.show_results(ui);
     external_tools::process_finished_jobs(state, ui.ctx());
+    join_mols::show(state, scene, ui, redraw, updates);
     move_to::show(state, scene, ui, redraw, updates);
 
     if state.ui.popup.parquet_db

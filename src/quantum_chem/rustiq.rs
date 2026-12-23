@@ -1,6 +1,6 @@
 //! RustiQ's Hartree–Fock and MP2, run in-process: runfiles made from parameters or given as text,
 //! basis sets from the Basis Set Exchange, and results in a kept run folder. The UI is in
-//! `ui::popup::quantum_chem::rustiq`.
+//! `ui::popup::quantum_chem_native::rustiq`.
 //!
 //! [RustiQ manual](https://mveril.github.io/RustiQ/)
 

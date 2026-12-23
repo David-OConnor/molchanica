@@ -238,6 +238,8 @@ impl PrefsByte for Option<Tool> {
             Some(Tool::Hartree) => 6,
             Some(Tool::Axtb) => 7,
             Some(Tool::Gxtb) => 8,
+            #[cfg(cuest)]
+            Some(Tool::Cuest) => 9,
             _ => 0,
         }
     }
@@ -252,6 +254,8 @@ impl PrefsByte for Option<Tool> {
             6 => Some(Tool::Hartree),
             7 => Some(Tool::Axtb),
             8 => Some(Tool::Gxtb),
+            #[cfg(cuest)]
+            9 => Some(Tool::Cuest),
             _ => None,
         }
     }

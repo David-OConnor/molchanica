@@ -1055,11 +1055,14 @@ pub fn handle_thread_rx(
 
     let mut pending_i = 0;
     while pending_i < state.volatile.thread_receivers.structure_lookups.len() {
-        let result = state.volatile.thread_receivers.structure_lookups[pending_i]
-            .rx
-            .try_recv();
+        let lookup = &state.volatile.thread_receivers.structure_lookups[pending_i];
+        // A PubChem rename would invalidate the optimizer's target.
+        if state.ui.tool_windows.optimizing_ligand.as_ref() == Some(&lookup.ident) {
+            pending_i += 1;
+            continue;
+        }
 
-        match result {
+        match lookup.rx.try_recv() {
             Ok(result) => {
                 let lookup = state
                     .volatile

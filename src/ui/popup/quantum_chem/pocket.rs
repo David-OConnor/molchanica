@@ -31,7 +31,7 @@ use crate::{
     },
     selection::Selection,
     state::State,
-    ui::{COLOR_ACTION, COLOR_ACTIVE, COLOR_AMBER, ROW_SPACING},
+    ui::{COLOR_ACTION, COLOR_ACTIVE, COLOR_AMBER, COLOR_HIGHLIGHT, ROW_SPACING},
     util::RedrawFlags,
 };
 
@@ -138,6 +138,7 @@ struct ManualFields {
 #[derive(Default)]
 pub(in crate::ui::popup) struct Window {
     pub visible: bool,
+    run_name: String,
     protein: usize,
     ligands: Vec<usize>,
     products: Vec<usize>,
@@ -206,6 +207,7 @@ impl Window {
     }
 
     pub fn use_scene(&mut self) {
+        self.run_name.clear();
         self.placement = complex::Placement::default();
         self.visible = true;
         self.report = None;
@@ -359,7 +361,10 @@ impl Window {
             inputs: g.inputs,
             settings,
             force_field,
-            name: g.name,
+            name: match self.run_name.trim() {
+                "" => g.name,
+                name => format!("{name} · {}", g.name),
+            },
             seed,
         };
 
@@ -427,11 +432,11 @@ impl Window {
 
             "Compare heavy atoms only"
         } else {
-            "Match atoms and compare bonds"
+            "Infer bonds from product"
         };
 
         if ui
-            .button(label)
+            .button(RichText::new(label).color(COLOR_HIGHLIGHT))
             .on_hover_text("Match atoms and replace the rows below with suggested bond changes.")
             .clicked()
         {
@@ -785,6 +790,17 @@ impl Window {
         ui: &mut Ui,
     ) {
         self.init(state);
+
+        ui.horizontal(|ui| {
+            let label = ui.label("Run name");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.run_name)
+                    .hint_text("Optional")
+                    .desired_width(300.),
+            )
+            .labelled_by(label.id);
+        });
+        ui.add_space(ROW_SPACING);
         self.participants(state, scene, updates, redraw, ui);
 
         let site = if self.settings.water {

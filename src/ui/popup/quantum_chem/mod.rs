@@ -1,10 +1,9 @@
-//! The quantum chemistry window. Psi4 and PySCF run through the shared tool runner; ORCA, xTB,
-//! g-xTB, axtb, RustiQ, and Hartree through their own forms ([`orca`], [`xtb`] for both xTB and
-//! g-xTB, [`axtb`], [`rustiq`], [`hartree`]) and the same runner's progress, history, and results
-//! browser.
+//! Quantum chemistry forms share the tool runner's progress, history and results browser.
 
 pub(super) mod axtb;
 pub(super) mod bond_orders;
+#[cfg(cuest)]
+pub(super) mod cuest;
 mod electronic;
 pub(super) mod hartree;
 pub(super) mod orca;
@@ -76,7 +75,7 @@ use crate::{
 };
 
 /// The backends this window offers.
-const BACKENDS: [Tool; 8] = [
+pub(super) const BACKENDS: &[Tool] = &[
     Tool::Psi4,
     Tool::PyScf,
     Tool::Orca,
@@ -85,6 +84,8 @@ const BACKENDS: [Tool; 8] = [
     Tool::Axtb,
     Tool::RustIq,
     Tool::Hartree,
+    #[cfg(cuest)]
+    Tool::Cuest,
 ];
 
 pub(super) fn supports_remote(tool: Tool) -> bool {
@@ -129,6 +130,8 @@ pub(super) enum QcRequest {
     /// Put these molecules' atoms in the Hartree geometry.
     HartreeGeometry(GeometryFrom),
     HartreeRun,
+    #[cfg(cuest)]
+    CuestRun,
     OpenOptimizedGeometry(PathBuf),
     PickQmmmProject(PathBuf),
     OpenQmmm {
@@ -227,7 +230,7 @@ pub(super) fn window(
             ComboBox::from_id_salt("qc_backend")
                 .selected_text(tool.spec().name())
                 .show_ui(ui, |ui| {
-                    for backend in BACKENDS {
+                    for &backend in BACKENDS {
                         ui.selectable_value(&mut tool, backend, backend.spec().name())
                             .on_hover_text(backend.spec().summary());
                     }
@@ -304,7 +307,7 @@ fn recent_runs(window: &mut ToolWindow, ui: &mut Ui) {
             // Read from disk as the list opens, and kept while it's open.
             let runs = window
                 .recent_runs
-                .get_or_insert_with(|| crate::quantum_chem::runs::recent(&BACKENDS));
+                .get_or_insert_with(|| crate::quantum_chem::runs::recent(BACKENDS));
 
             if runs.is_empty() {
                 ui.label("No saved runs");
@@ -598,6 +601,13 @@ pub(in crate::ui) fn start_quick(state: &mut State, ui: &Ui, run: QuickRun) {
             AxtbTask::Optimize,
         ),
     };
+
+    if matches!(run, QuickRun::GeomOpt)
+        && let Some(target) = &geometry.target
+        && target.mol_type == MolType::Ligand
+    {
+        state.ui.tool_windows.optimizing_ligand = Some(target.ident.clone());
+    }
 
     let name = Some(geometry.name.clone());
     let window = state.ui.tool_windows.quantum_chem();
@@ -965,6 +975,32 @@ fn handle_request(
                 ),
                 Err(error) => window.set_error(error.to_string()),
             }
+        }
+        #[cfg(cuest)]
+        QcRequest::CuestRun => {
+            let computations = &state.volatile.ongoing_computations;
+            let window = state.ui.tool_windows.quantum_chem();
+            let form = &window.cuest;
+            let params = form.params.clone();
+            let source = form.source();
+            let name = source.map(|s| s.name.clone());
+            let title = name.clone().unwrap_or_else(|| "Molecule".into());
+            let target = source.and_then(|s| s.target(&params.geometry));
+            let inputs = source
+                .filter(|s| s.unedited(&params.geometry))
+                .map(|s| s.inputs.clone())
+                .unwrap_or_default();
+
+            window.start_qc(
+                ui,
+                computations,
+                format!("cuEST {} of {title}", params.settings.method.name()),
+                name,
+                JobAction::Run,
+                move |control| {
+                    crate::quantum_chem::cuest::run(params, &title, target, inputs, control)
+                },
+            );
         }
         QcRequest::HartreeRun => {
             let computations = &state.volatile.ongoing_computations;

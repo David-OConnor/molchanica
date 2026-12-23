@@ -1,4 +1,4 @@
-//! Split ligands into fragments, or join them with a new covalent bond.
+//! Split or join ligands.
 
 use std::{
     f64::consts::TAU,
@@ -24,7 +24,7 @@ use mol_defs::molecules::{
 use na_seq::Element;
 
 use crate::{
-    drawing::wrappers::{draw_all_ligs, draw_all_pockets},
+    drawing::wrappers::draw_all_ligs,
     file_io::managed_mols,
     mol_manip::ManipMode,
     prefs::OpenType,
@@ -51,6 +51,9 @@ pub struct StructureLookup {
 /// joining a different atom. This workflow deliberately leaves Selection's format unchanged.
 pub struct JoinLigand {
     pub endpoint: (usize, usize),
+    pub add_bond: bool,
+    pub replace_existing: bool,
+    pub optimize_geometry: bool,
     atoms: Vec<(u32, Element)>,
     bonds: Vec<(usize, usize, BondType)>,
 }
@@ -59,6 +62,9 @@ impl JoinLigand {
     pub fn new(lig: &MoleculeSmall, endpoint: (usize, usize)) -> Self {
         Self {
             endpoint,
+            add_bond: true,
+            replace_existing: true,
+            optimize_geometry: true,
             atoms: lig
                 .common
                 .atoms
@@ -94,66 +100,74 @@ fn build_joined(
     ligands: &[MoleculeSmall],
     first: (usize, usize),
     second: (usize, usize),
+    add_bond: bool,
 ) -> io::Result<MoleculeSmall> {
     if first.0 == second.0 {
         return Err(io::Error::other("Select an atom in a different ligand."));
     }
 
-    let mut parts = Vec::new();
-    for (mol_i, atom_i) in [first, second] {
+    let copy_ligand = |(mol_i, atom_i): (usize, usize)| {
         let lig = ligands
             .get(mol_i)
             .ok_or_else(|| io::Error::other("The selected ligand is no longer open."))?;
+
         if atom_i >= lig.common.atoms.len() {
             return Err(io::Error::other("The selected atom no longer exists."));
         }
-        let indices: Vec<_> = (0..lig.common.atoms.len()).collect();
-        parts.push(lig.common.subset(&indices)?);
-    }
 
-    let b = parts.pop().unwrap();
-    let mut a = parts.pop().unwrap();
+        let indices: Vec<_> = (0..lig.common.atoms.len()).collect();
+
+        lig.common.subset(&indices)
+    };
+
+    let mut a = copy_ligand(first)?;
+    let b = copy_ligand(second)?;
     let offset = a.atoms.len();
     a.atoms.extend(b.atoms);
     a.bonds.extend(b.bonds.into_iter().map(|mut bond| {
         bond.atom_0 += offset;
         bond.atom_1 += offset;
+
         bond
     }));
-    a.bonds.push(Bond {
-        bond_type: BondType::Single,
-        atom_0: first.1,
-        atom_1: offset + second.1,
-        atom_0_sn: 0,
-        atom_1_sn: 0,
-        non_integer_bond_order: None,
-        is_backbone: false,
-    });
-    a.reassign_sns();
+
+    if add_bond {
+        a.bonds.push(Bond {
+            bond_type: BondType::Single,
+            atom_0: first.1,
+            atom_1: offset + second.1,
+            atom_0_sn: 0,
+            atom_1_sn: 0,
+            non_integer_bond_order: None,
+            is_backbone: false,
+        });
+    }
+
     for atom in &mut a.atoms {
         atom.force_field_type = None;
         atom.partial_charge = None;
     }
 
-    let common = MoleculeCommon::new(
+    let mut common = MoleculeCommon::new(
         format!("{} + {}", a.ident, b.ident),
         a.atoms,
         a.bonds,
         Default::default(),
         None,
     );
+    common.reassign_sns();
+
     let smiles = create_smiles(&common);
-    let idents = match smiles.is_empty() {
-        true => Vec::new(),
-        false => vec![MolIdent::Smiles(smiles)],
-    };
-    let mut joined = MoleculeSmall {
+    let mut idents = Vec::new();
+    if !smiles.is_empty() {
+        idents.push(MolIdent::Smiles(smiles));
+    }
+
+    Ok(MoleculeSmall {
         common,
         idents,
         ..Default::default()
-    };
-    joined.common.reassign_sns();
-    Ok(joined)
+    })
 }
 
 /// Only two degrees of freedom: separation along the original joining axis and twist
@@ -442,22 +456,17 @@ fn position_join(
     }
 }
 
-/// Join two distinct ligands with a single bond and rigid-fragment relaxation. Build the complete replacement
-/// before modifying state; molecule-specific identifiers and cached chemistry start fresh.
+/// Build and activate the joined ligand. Only close the originals after a successful join.
 pub fn join_ligands(
     state: &mut State,
-    first: (usize, usize),
+    join: &JoinLigand,
     second: (usize, usize),
     scene: &mut Scene,
+    redraw: &mut RedrawFlags,
     updates: &mut EngineUpdates,
-) {
-    let mut joined = match build_joined(&state.ligands, first, second) {
-        Ok(mol) => mol,
-        Err(e) => {
-            handle_err(&mut state.ui, format!("Unable to join ligands: {e}"));
-            return;
-        }
-    };
+) -> io::Result<()> {
+    let first = join.endpoint;
+    let mut joined = build_joined(&state.ligands, first, second, join.add_bond)?;
 
     // Joining keeps both fragments rigid, so a flat one stays flat.
     joined.common.is_2d =
@@ -479,79 +488,92 @@ pub fn join_ligands(
         suffix += 1;
     }
 
-    if let Some(params) = &state.ff_param_set.amber().unwrap().small_mol {
+    if let Some(params) = state
+        .ff_param_set
+        .amber()
+        .and_then(|ff| ff.small_mol.as_ref())
+    {
         joined.update_ff_related(&mut state.mol_specific_params, params, false);
     }
-    let offset = state.ligands[first.0].common.atoms.len();
-    let specific = state.mol_specific_params.get(&joined.common.ident);
-    let warning = match position_join(
-        &mut joined,
-        first.1,
-        offset + second.1,
-        offset,
-        &state.ff_param_set,
-        specific,
-    ) {
-        Ok(warning) => warning,
-        Err(e) => {
-            handle_err(&mut state.ui, format!("Unable to join ligands: {e}"));
-            return;
-        }
+
+    let warning = if join.add_bond {
+        let offset = state.ligands[first.0].common.atoms.len();
+        let specific = state.mol_specific_params.get(&joined.common.ident);
+
+        position_join(
+            &mut joined,
+            first.1,
+            offset + second.1,
+            offset,
+            &state.ff_param_set,
+            specific,
+        )?
+    } else {
+        None
     };
+
     joined.update_characterization();
 
-    // Closing through the existing path also updates open-file history and audio state.
-    // Remove from the end first so the original endpoint indices remain valid.
-    let orbit_before = state.volatile.orbit_center;
-    let mut redraw = RedrawFlags::default();
-    for i in [first.0.max(second.0), first.0.min(second.0)] {
-        close_mol(MolType::Ligand, i, state, scene, &mut redraw, updates);
-        for lig in &mut state.ligands {
-            lig.common.copy_for_md = lig.common.copy_for_md.and_then(|parent| {
-                if parent == i {
-                    None
-                } else {
-                    Some(parent - usize::from(parent > i))
-                }
-            });
+    if join.replace_existing {
+        let orbit_before = state.volatile.orbit_center;
+
+        // Close the higher index first so the other stays valid.
+        for i in [first.0.max(second.0), first.0.min(second.0)] {
+            close_mol(MolType::Ligand, i, state, scene, redraw, updates);
+            for lig in &mut state.ligands {
+                lig.common.copy_for_md = lig
+                    .common
+                    .copy_for_md
+                    .filter(|&parent| parent != i)
+                    .map(|parent| parent - usize::from(parent > i));
+            }
         }
+
+        state.volatile.orbit_center = match orbit_before {
+            Some((MolType::Ligand, i)) if i == first.0 || i == second.0 => {
+                Some((MolType::Ligand, state.ligands.len()))
+            }
+            Some((MolType::Ligand, i)) => Some((
+                MolType::Ligand,
+                i - usize::from(i > first.0) - usize::from(i > second.0),
+            )),
+            other => other,
+        };
+
+        state.volatile.thread_receivers.therapeutic_properties_avail = None;
+        state.volatile.thread_receivers.amber_geostd_data_avail = None;
+        state.volatile.thread_receivers.all_idents_avail = None;
+        state.volatile.md_local.mol_dynamics = None;
     }
 
-    state.volatile.thread_receivers.therapeutic_properties_avail = None;
-    state.volatile.thread_receivers.amber_geostd_data_avail = None;
-    state.volatile.thread_receivers.all_idents_avail = None;
-    state.volatile.md_local.mol_dynamics = None;
     state.volatile.mol_manip.mode = ManipMode::None;
     state.ui.selection = Selection::None;
-    state.ui.join_ligand = None;
     state.ui.visibility.hide_ligand = false;
+
+    let joined_i = state.ligands.len();
     state.ligands.push(joined);
-    let joined_i = state.ligands.len() - 1;
     state.volatile.active_mol = Some((MolType::Ligand, joined_i));
-    state.volatile.orbit_center = match orbit_before {
-        Some((MolType::Ligand, i)) if i == first.0 || i == second.0 => state.volatile.active_mol,
-        Some((MolType::Ligand, i)) => Some((
-            MolType::Ligand,
-            i - usize::from(i > first.0) - usize::from(i > second.0),
-        )),
-        other => other,
-    };
+
     if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut() {
         *center = orbit_center(state);
     }
-    // The joined structure has its own SMILES and may resolve to a known compound.
+
     start_structure_lookup(state, joined_i, None);
     state.update_save_prefs();
-    draw_all_pockets(state, scene, updates);
-    draw_all_ligs(state, scene, updates);
+    redraw.pocket = true;
+    redraw.ligand = true;
+
     let message = if let Some(warning) = warning {
         eprintln!("{warning}");
         warning
+    } else if join.add_bond {
+        "Joined ligands with a single bond.".to_owned()
     } else {
-        "Joined ligands; relaxed the new bond length and twist with both fragments rigid."
-            .to_owned()
+        "Joined ligands without adding a bond.".to_owned()
     };
     handle_success(&mut state.ui, message);
+
+    Ok(())
 }
 
 /// Break a ligand apart at one or more of its bonds, as separate molecules. The largest bonded
@@ -858,7 +880,11 @@ fn name_structure_mol(
     // them under the new name. (The ones under the old name may be for the molecule before the
     // edit.)
     lig.frcmod_loaded = false;
-    if let Some(params) = &state.ff_param_set.amber().unwrap().small_mol {
+    if let Some(params) = state
+        .ff_param_set
+        .amber()
+        .and_then(|ff| ff.small_mol.as_ref())
+    {
         lig.update_ff_related(&mut state.mol_specific_params, params, false);
     }
 

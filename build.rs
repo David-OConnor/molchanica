@@ -2,11 +2,18 @@
 
 use std::env;
 
-#[cfg(feature = "cuda")]
+#[cfg(
+    feature = "cuda"
+)]
 use cuda_setup::{GpuArchitecture, build_ptx};
 use winresource::WindowsResource;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(cuest)");
+    if cfg!(feature = "cuda") && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-cfg=cuest");
+    }
+
     #[cfg(feature = "cuda")]
     build_ptx(
         // Select the min supported GPU architecture.

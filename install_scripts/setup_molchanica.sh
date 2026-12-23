@@ -14,9 +14,7 @@ DESKTOP_PATH="$HOME/.local/share/applications/${NAME}.desktop"
 
 chmod +x $NAME
 
-if [ ! -d "$APP_DIR" ]; then
-  mkdir "$APP_DIR"
-fi
+mkdir -p "$APP_DIR" "$(dirname "$DESKTOP_PATH")"
 
 cp "$NAME" "$APP_DIR"
 cp icon.png "$APP_DIR/icon.png"
@@ -44,15 +42,13 @@ EOF
 
 chmod +x "$DESKTOP_PATH"
 
-# If the cuda FFT lib is packaged with the download, place it beside the executable. Molchanica
-# loads cuFFT at runtime and looks in its own directory, so this needs neither root nor a
-# system-wide install. Machines that already have CUDA use their own copy, and machines without an
-# Nvidia driver ignore it and fall back to the CPU.
-cufft_lib="libcufft.so.12"
-if [ -f "./$cufft_lib" ]; then
-  cp "./$cufft_lib" "$APP_DIR/$cufft_lib"
-  printf "Copied %s (the cuFFT dependency) to %s.\n" "$cufft_lib" "$APP_DIR"
-fi
+# The full archive includes both runtime-loaded libraries.
+for file in libcufft.so.12 libcuest.so.0 LICENSE-cuEST.txt; do
+  if [ -f "./$file" ]; then
+    cp "./$file" "$APP_DIR/$file" || exit 1
+    printf "Copied %s to %s.\n" "$file" "$APP_DIR"
+  fi
+done
 
 # Optional third-party tools are installed in-process from Molchanica's Tools panel. Each recipe
 # keeps its environment and assets under $APP_DIR/process_executables, along with everything else.
