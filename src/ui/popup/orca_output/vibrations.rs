@@ -20,7 +20,10 @@ use egui_plot::{Line, PlotPoints, Points};
 use super::{chart, table};
 use crate::{
     quantum_chem::vibrations::{Analysis, Mode},
-    ui::{COLOR_ACTION, COLOR_ACTIVE, COLOR_AMBER, COLOR_HIGHLIGHT, COLOR_REMOVE},
+    ui::{
+        COL_SPACING, COLOR_ACTION, COLOR_ACTIVE, COLOR_AMBER, COLOR_HIGHLIGHT, COLOR_REMOVE,
+        ROW_SPACING, misc::wrap_together,
+    },
 };
 
 #[derive(Default)]
@@ -132,6 +135,14 @@ impl Default for Controls {
             message: None,
         }
     }
+}
+
+fn labeled_slider(ui: &mut Ui, text: &str, slider: Slider<'_>) -> egui::Response {
+    wrap_together(ui, text, |ui| {
+        let label = ui.label(text);
+
+        ui.add(slider).labelled_by(label.id) | label
+    })
 }
 
 impl Controls {
@@ -382,7 +393,9 @@ impl Controls {
             self.energy(ui, a, mode, (height - h - 34.).max(120.));
         }
 
+        ui.add_space(ROW_SPACING / 2.);
         self.playback(ui);
+        ui.add_space(ROW_SPACING / 2.);
         self.export(ui, a, mode);
     }
 
@@ -395,22 +408,30 @@ impl Controls {
             {
                 self.playing = !self.playing;
             }
-            ui.add(
+
+            ui.add_space(COL_SPACING / 2.);
+            labeled_slider(
+                ui,
+                "Amplitude:",
                 Slider::new(&mut self.amplitude, 0.01..=1.5)
-                    .text("Amplitude")
                     .suffix(" Å")
                     .fixed_decimals(2),
             )
             .on_hover_text(
                 "Maximum displacement of the most mobile atom from its reference position.",
             );
-            ui.add(
+
+            ui.add_space(COL_SPACING / 2.);
+            labeled_slider(
+                ui,
+                "Speed:",
                 Slider::new(&mut self.speed, 0.05..=3.)
-                    .text("Speed")
                     .suffix(" cycles/s")
                     .fixed_decimals(2),
             );
         });
+
+        ui.add_space(ROW_SPACING / 2.);
         ui.horizontal_wrapped(|ui| {
             for (label, value) in [("−A", -1.), ("Center", 0.), ("+A", 1.)] {
                 if ui
@@ -423,33 +444,39 @@ impl Controls {
                 }
             }
 
+            ui.add_space(COL_SPACING / 2.);
             let mut frame = self.phase.sin() * self.amplitude;
-            if ui
-                .add(
-                    Slider::new(&mut frame, -self.amplitude..=self.amplitude)
-                        .clamping(egui::SliderClamping::Edits)
-                        .text("Displacement")
-                        .suffix(" Å")
-                        .fixed_decimals(3),
-                )
-                .changed()
+            if labeled_slider(
+                ui,
+                "Displacement:",
+                Slider::new(&mut frame, -self.amplitude..=self.amplitude)
+                    .clamping(egui::SliderClamping::Edits)
+                    .suffix(" Å")
+                    .fixed_decimals(3),
+            )
+            .changed()
             {
                 self.phase = (frame / self.amplitude).clamp(-1., 1.).asin();
                 self.playing = false;
             }
         });
+
+        ui.add_space(ROW_SPACING / 2.);
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.preview.arrows, "Displacement vectors");
             if self.preview.arrows {
-                ui.add(
-                    Slider::new(&mut self.preview.scale, 0.1..=4.)
-                        .text("Scale")
-                        .suffix("×"),
+                ui.add_space(COL_SPACING / 2.);
+                labeled_slider(
+                    ui,
+                    "Scale:",
+                    Slider::new(&mut self.preview.scale, 0.1..=4.).suffix("×"),
                 );
-                ui.add(
-                    Slider::new(&mut self.preview.cutoff, 0..=100)
-                        .text("Cutoff")
-                        .suffix("%"),
+
+                ui.add_space(COL_SPACING / 2.);
+                labeled_slider(
+                    ui,
+                    "Cutoff:",
+                    Slider::new(&mut self.preview.cutoff, 0..=100).suffix("%"),
                 )
                 .on_hover_text("Hide arrows shorter than this fraction of the longest one.");
             }

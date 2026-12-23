@@ -1210,10 +1210,11 @@ impl State {
             }
         };
 
-        // Saving an application-managed molecule promotes the user-selected file to its source.
-        // Remove the managed history entry and update the live molecule's path so a subsequent
-        // close marks the correct entry inactive and a restart cannot open both copies.
-        let previous_managed_path = match open_type {
+        // Saving an application-managed molecule, or one without a file, promotes the user-selected
+        // file to its source. Remove any managed history entry and update the live molecule's path
+        // so a subsequent close marks the correct entry inactive and a restart cannot open both
+        // copies.
+        let previous_path = match open_type {
             OpenType::Peptide => self
                 .peptide_for_tools()
                 .and_then(|mol| mol.common.path.clone()),
@@ -1221,15 +1222,17 @@ impl State {
                 self.active_mol().and_then(|mol| mol.common().path.clone())
             }
             _ => None,
-        }
-        .filter(|old_path| {
+        };
+        let promote = previous_path.as_ref().is_none_or(|old_path| {
             old_path != path && managed_mols::is_managed_path(&self.volatile.prefs_dir, old_path)
         });
 
-        if let Some(old_path) = &previous_managed_path {
-            self.to_save
-                .open_history
-                .retain(|history| history.path != *old_path);
+        if promote {
+            if let Some(old_path) = &previous_path {
+                self.to_save
+                    .open_history
+                    .retain(|history| history.path != *old_path);
+            }
 
             match open_type {
                 OpenType::Peptide => {

@@ -27,7 +27,7 @@ use crate::{
         popup::pharmacophore,
         sidebar,
     },
-    util::{RedrawFlags, close_mol, handle_err, handle_success, orbit_center},
+    util::{RedrawFlags, close_mol, handle_err, orbit_center},
 };
 
 /// Molecule types shown in the picker, in their default order.
@@ -697,7 +697,7 @@ fn project_row(
 
                     save = ui
                         .button(RichText::new("Save").color(crate::ui::COLOR_ACTION))
-                        .on_hover_text("Save the project to its file.")
+                        .on_hover_text("(Hotkey: Ctrl + S) Save the project to its file.")
                         .clicked();
 
                     let hint = project.file_stem();
@@ -726,11 +726,7 @@ fn project_row(
     ui.add_space(COL_SPACING / 4.);
 
     if save {
-        let path = project.path.clone();
-        match crate::project::save(state, scene, &path) {
-            Ok(()) => handle_success(&mut state.ui, format!("Saved project: {}", path.display())),
-            Err(e) => handle_err(&mut state.ui, format!("Error saving project: {e}")),
-        }
+        sidebar::save_project(state, scene);
     }
 
     if close && let Err(e) = crate::project::close(state, scene, redraw, updates) {

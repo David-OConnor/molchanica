@@ -4,6 +4,7 @@ use bio_apis::pubchem;
 use bio_files::md_params::ForceFieldParams;
 use dynamics::merge_params;
 use egui::{CollapsingHeader, Color32, Label, RichText, TextEdit, Ui};
+use egui_file_dialog::DialogState;
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::{
@@ -137,29 +138,44 @@ fn active_sequence(state: &State) -> Option<usize> {
 }
 
 pub(super) fn can_save_active(state: &State) -> bool {
-    active_sequence(state).is_some() || state.active_mol().is_some()
+    state.volatile.operating_mode == OperatingMode::MolEditor
+        || active_sequence(state).is_some()
+        || state.active_mol().is_some()
 }
 
 pub(super) fn save_active(state: &mut State) {
-    if let Some(i) = active_sequence(state) {
+    let (common, mol_type) = if state.volatile.operating_mode == OperatingMode::MolEditor {
+        // Name the file after the molecule being edited, if it was opened from one.
+        let source = state
+            .mol_editor
+            .mol_i_in_state
+            .and_then(|i| state.ligands.get(i));
+        let common = source.map_or(&state.mol_editor.mol.common, |mol| &mol.common);
+
+        (common.clone(), MolType::Ligand)
+    } else if let Some(i) = active_sequence(state) {
         save_seq_dialog(state, i);
+
+        return;
     } else if let Some(mol) = state.active_mol() {
-        let common = mol.common().clone();
-        let mol_type = mol.mol_type();
-        if let Err(error) = save_mol(&common, mol_type, &mut state.volatile.dialogs.save) {
-            handle_err(&mut state.ui, format!("Problem saving this file: {error}"));
-        }
+        (mol.common().clone(), mol.mol_type())
+    } else {
+        return;
+    };
+
+    if let Err(error) = save_mol(&common, mol_type, &mut state.volatile.dialogs.save) {
+        handle_err(&mut state.ui, format!("Problem saving this file: {error}"));
     }
 }
 
 /// The active molecule's source file, if it can be overwritten in its own format. Excludes
 /// downloaded (managed) files.
 fn in_place_save_path(state: &State) -> Option<PathBuf> {
-    if active_sequence(state).is_some() {
+    let edit_mode = state.volatile.operating_mode == OperatingMode::MolEditor;
+    if !edit_mode && active_sequence(state).is_some() {
         return None;
     }
 
-    let edit_mode = state.volatile.operating_mode == OperatingMode::MolEditor;
     let (path, peptide) = if edit_mode {
         (state.mol_editor.mol.common.path.clone()?, false)
     } else {
@@ -204,6 +220,40 @@ pub(super) fn save_in_place(state: &mut State) {
     match result {
         Ok(()) => handle_success(&mut state.ui, format!("Saved {}", path.display())),
         Err(e) => handle_err(&mut state.ui, format!("Problem saving this file: {e}")),
+    }
+}
+
+/// Save the open project to its file.
+fn save_project(state: &mut State, scene: &Scene) {
+    let Some(path) = state.project.as_ref().map(|project| project.path.clone()) else {
+        return;
+    };
+
+    match crate::project::save(state, scene, &path) {
+        Ok(()) => handle_success(&mut state.ui, format!("Saved project: {}", path.display())),
+        Err(e) => handle_err(&mut state.ui, format!("Error saving project: {e}")),
+    }
+}
+
+/// For the Ctrl + S hotkey. Saves the open project; otherwise the active molecule, prompting for a
+/// location if it has no file to overwrite. Projects can't be saved from the molecule editor, so
+/// there, this saves the molecule being edited.
+pub(super) fn save_current(state: &mut State, scene: &Scene) {
+    let dialogs = &state.volatile.dialogs;
+    let dialog_open = [&dialogs.save, &dialogs.save_seq, &dialogs.project_save]
+        .iter()
+        .any(|dialog| *dialog.state() == DialogState::Open);
+    if dialog_open {
+        return;
+    }
+
+    let edit_mode = state.volatile.operating_mode == OperatingMode::MolEditor;
+    if state.project.is_some() && !edit_mode {
+        save_project(state, scene);
+    } else if can_save_in_place(state) {
+        save_in_place(state);
+    } else {
+        save_active(state);
     }
 }
 
@@ -569,7 +619,10 @@ pub(in crate::ui) fn sidebar(
                             "The active molecule has no file to overwrite. Use Save mol as.",
                         );
                     if let Some(path) = &in_place {
-                        save = save.on_hover_text(format!("Overwrite {}", path.display()));
+                        save = save.on_hover_text(format!(
+                            "(Hotkey: Ctrl + S, if no project is open) Overwrite {}",
+                            path.display()
+                        ));
                     }
                     if save.clicked() {
                         save_in_place(state);

@@ -400,7 +400,7 @@ fn params(
 pub(crate) fn preview(p: &Prepared, model: &Model) -> io::Result<String> {
     Ok(
         params(&p.settings, model, p.force_field.clone(), &model.atoms, 0)?
-            .make_input_abridged("Pocket reaction", 8),
+            .make_input_abridged("Pocket or TS reaction", 8),
     )
 }
 

@@ -4,8 +4,8 @@ use egui::{
     Align2, Color32, ComboBox, FontId, Mesh, Pos2, Sense, Shape, Slider, Stroke, Ui, Vec2, vec2,
 };
 
-use super::{Analysis, Mode, preview::Preview};
-use crate::quantum_chem::vibrations::HarmonicPlane;
+use super::{Analysis, Mode, labeled_slider, preview::Preview};
+use crate::{quantum_chem::vibrations::HarmonicPlane, ui::COL_SPACING};
 
 pub(in crate::ui::popup::orca_output) const X: Color32 = Color32::from_rgb(100, 211, 255);
 pub(in crate::ui::popup::orca_output) const Y: Color32 = Color32::from_rgb(255, 193, 108);
@@ -103,9 +103,17 @@ impl Surface {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.add(Slider::new(&mut self.span, 0.01..=0.30).text("Range").suffix(" Å").fixed_decimals(2))
-                .on_hover_text("Peak atom displacement per mode. When one direction is much stiffer, its range shrinks to keep both directions visible.");
-            ui.label(format!("X ±{:.3} Å  ·  Y ±{:.3} Å",range[0],range[1]));
+            labeled_slider(
+                ui,
+                "Range:",
+                Slider::new(&mut self.span, 0.01..=0.30)
+                    .suffix(" Å")
+                    .fixed_decimals(2),
+            )
+            .on_hover_text("Peak atom displacement per mode. When one direction is much stiffer, its range shrinks to keep both directions visible.");
+
+            ui.add_space(COL_SPACING / 2.);
+            ui.label(format!("X ±{:.3} Å  ·  Y ±{:.3} Å", range[0], range[1]));
         });
         preview.draw(ui, height * 0.39, a, &a.modes[i], x, Some((&a.modes[j], y)));
         ui.weak("Local harmonic estimate · other modes held fixed")

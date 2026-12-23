@@ -752,6 +752,10 @@ fn handle_physical_key(
 
             return true;
         }
+        // Save; handled in the UI. Not a camera movement.
+        if (modifiers.control_key() || modifiers.super_key()) && code == KeyCode::KeyS {
+            return true;
+        }
         if state.volatile.region_selection.tool != crate::region_select::RegionTool::Off
             && code == KeyCode::Escape
         {
