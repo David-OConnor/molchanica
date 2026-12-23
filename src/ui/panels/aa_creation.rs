@@ -12,7 +12,7 @@ use super::sequence_input::{
     INVALID_LETTER_COLOR, create_button, layout, letter_counts, status_label,
 };
 use crate::{
-    cam::{move_cam_to_mol_front, move_mol_to_cam},
+    cam::move_cam_to_mol_front,
     drawing::aa_highlight::AMINO_ACIDS,
     file_io::managed_mols,
     peptide_creation::{PeptideGeometry, build_peptide},
@@ -169,8 +169,6 @@ pub(in crate::ui) fn create_peptide(
         state.ui.aa_geometry_to_create,
     ) {
         Ok(mut mol) => {
-            move_mol_to_cam(&mut mol.common, &scene.camera);
-
             // Kept in a managed file, so it reopens next session; as for a downloaded protein.
             let result = managed_mols::store_created(
                 &state.volatile.prefs_dir,

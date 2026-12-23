@@ -1773,43 +1773,11 @@ impl OrcaParams {
         if let Some(name) = value_after("ORCAFFFilename") {
             params.qmmm_ff = name.trim_matches('"').to_owned();
         }
-
-        // E.g. `B 0 6 = 1.45, 3.0, 40`.
-        let scan: Vec<ScanCoord> = input
-            .lines()
-            .filter_map(|line| {
-                let (name, range) = line.split_once('=')?;
-                let mut names = name.split_whitespace();
-                let kind = names.next()?;
-                let kind = ScanKind::ALL
-                    .iter()
-                    .copied()
-                    .find(|k| k.keyword() == kind)?;
-                let atoms: Vec<u32> = names.map(str::parse).collect::<Result<_, _>>().ok()?;
-                let range: Vec<&str> = range.split(',').map(str::trim).collect();
-                let [start, end, steps] = range.as_slice() else {
-                    return None;
-                };
-
-                let mut coord = ScanCoord {
-                    kind,
-                    start: start.parse().ok()?,
-                    end: end.parse().ok()?,
-                    steps: steps.parse().ok()?,
-                    ..Default::default()
-                };
-                if atoms.len() != kind.atom_count() {
-                    return None;
-                }
-                coord.atoms_mut().copy_from_slice(&atoms);
-
-                Some(coord)
-            })
-            .collect();
+        let (scan, simultaneous) = scan_coordinates(input);
         if !scan.is_empty() {
             params.scan = scan;
         }
-        params.scan_simultaneous = flag("Simul_Scan");
+        params.scan_simultaneous = simultaneous;
 
         params.plots.wavefunction = input.lines().any(|line| line.trim() == MOLDEN_REQUEST);
         if let Some(points) = input
@@ -2736,13 +2704,65 @@ fn xyz_energy(path: &Path) -> Option<f64> {
         .lines()
         .nth(1)?
         .ok()?;
+
+    frame_energy(&comment)
+}
+
+pub(super) fn scan_coordinates(input: &str) -> (Vec<ScanCoord>, bool) {
+    // E.g. `B 0 6 = 1.45, 3.0, 40`.
+    let scan: Vec<ScanCoord> = input
+        .lines()
+        .filter_map(|line| {
+            let (name, range) = line.split_once('=')?;
+            let mut names = name.split_whitespace();
+            let kind = names.next()?;
+            let kind = ScanKind::ALL
+                .iter()
+                .copied()
+                .find(|k| k.keyword() == kind)?;
+            let atoms: Vec<u32> = names.map(str::parse).collect::<Result<_, _>>().ok()?;
+            let range: Vec<&str> = range.split(',').map(str::trim).collect();
+            let [start, end, steps] = range.as_slice() else {
+                return None;
+            };
+
+            let mut coord = ScanCoord {
+                kind,
+                start: start.parse().ok()?,
+                end: end.parse().ok()?,
+                steps: steps.parse().ok()?,
+                ..Default::default()
+            };
+            if atoms.len() != kind.atom_count() {
+                return None;
+            }
+            coord.atoms_mut().copy_from_slice(&atoms);
+
+            Some(coord)
+        })
+        .collect();
+
+    let simultaneous = input.lines().any(|line| {
+        let mut words = line.split_whitespace();
+
+        words
+            .next()
+            .is_some_and(|k| k.eq_ignore_ascii_case("simul_scan"))
+            && words.next().is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    });
+
+    (scan, simultaneous)
+}
+
+pub(super) fn frame_energy(comment: &str) -> Option<f64> {
     let mut words = comment.split_whitespace();
     if let Some(energy) = words.clone().next().and_then(|word| word.parse().ok()) {
         return Some(energy);
     }
+
     words.find(|word| matches!(*word, "E" | "Energy" | "Energy:"))?;
 
-    words.next()?.parse().ok()
+    words.find(|word| *word != "=")?.parse().ok()
 }
 
 /// Read the corrected scan energies and the geometry at their maximum.

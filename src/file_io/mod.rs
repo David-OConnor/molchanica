@@ -577,14 +577,18 @@ pub(crate) fn parse_session_history(
     Ok(SessionRestoreItem { history, payload })
 }
 
-/// Shared between loading protein from file, and from RCSB.
-pub(in crate::file_io) fn load_peptide(
+/// Shared by downloaded and local structures.
+fn load_peptide(
     state: &mut State,
     scene: &mut Scene,
-    mol: MoleculePeptide,
+    mut mol: MoleculePeptide,
     updates: &mut EngineUpdates,
-    draw_now: bool,
+    mode: MolLoad,
 ) -> (String, Vec3) {
+    if mode == MolLoad::Open {
+        place_mol_in_view(&mut mol.common, state, &scene.camera);
+    }
+
     state.volatile.set_aa_seq(Some(&mol));
 
     state.volatile.flags.ss_mesh_created = false;
@@ -598,7 +602,7 @@ pub(in crate::file_io) fn load_peptide(
     state.volatile.active_peptide = Some(peptide_i);
     state.volatile.orbit_center = Some((MolType::Peptide, peptide_i));
 
-    if draw_now {
+    if mode != MolLoad::Restore {
         draw_peptide(state, scene, updates);
     }
 
@@ -654,7 +658,10 @@ impl State {
             return self.open_sequences(path);
         }
 
-        if crate::quantum_chem::orca::is_output_file(path) {
+        if crate::quantum_chem::vibrations::standalone(path)
+            || crate::quantum_chem::pes::is_pes_file(path)
+            || crate::quantum_chem::orca::is_output_file(path)
+        {
             self.ui.browse_orca(Some(path.to_owned()));
             return Ok(());
         }
@@ -1470,10 +1477,7 @@ impl State {
         };
 
         let (ident, centroid) = match mol {
-            MoleculeGeneric::Peptide(m) => {
-                // Shared fn, as this is shared with loading mol from RCSB.
-                load_peptide(self, scene, m, updates, draw_now)
-            }
+            MoleculeGeneric::Peptide(m) => load_peptide(self, scene, m, updates, mode),
             MoleculeGeneric::Small(mut mol) => {
                 if matches!(mode, MolLoad::Open | MolLoad::Restore) && is_xyz_geometry(&mol.common)
                 {
@@ -1899,6 +1903,8 @@ impl Default for FileDialogs {
                 Filter::new(move |path: &Path| {
                     bio_files::molden::is_molden(path)
                         || crate::quantum_chem::runs::is_run_file(path)
+                        || crate::quantum_chem::vibrations::standalone(path)
+                        || crate::quantum_chem::pes::is_pes_file(path)
                         || path
                             .extension()
                             .and_then(|ext| ext.to_str())
@@ -1929,7 +1935,11 @@ impl Default for FileDialogs {
             )
             .add_file_filter(
                 "Quantum chemistry run or ORCA input/output",
-                Filter::new(crate::quantum_chem::runs::is_run_file),
+                Filter::new(|path| {
+                    crate::quantum_chem::runs::is_run_file(path)
+                        || crate::quantum_chem::vibrations::standalone(path)
+                        || crate::quantum_chem::pes::is_pes_file(path)
+                }),
             )
             //
             .add_save_extension("Protein (CIF)", "cif")

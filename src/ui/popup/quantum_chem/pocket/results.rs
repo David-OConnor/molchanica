@@ -138,6 +138,15 @@ impl Window {
                 {
                     self.results.export = Some((poses::export_dialog(&stage_name(r, 2)), 2));
                 }
+
+                if ui.button("Vibrations").clicked() {
+                    state.ui.view_vibrations(ts.dir.join("input.out"));
+                }
+                if r.ends().is_some()
+                    && ui.button(RichText::new("Reaction profile").color(COLOR_ACTION)).clicked()
+                {
+                    state.ui.view_reaction(self.report.as_ref().unwrap().clone());
+                }
             }
             if let Some(f) = r.frequency {
                 ui.label(format!("Imaginary frequency   {:.2}i cm^-1", -f))
@@ -216,7 +225,24 @@ impl Window {
 
         if !r.energies.is_empty() {
             ui.add_space(ROW_SPACING);
-            ui.strong("Constrained scan");
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Constrained scan");
+                if let Some(dir) = &r.scan_dir {
+                    if ui.button("Inspect scan").clicked() {
+                        state.ui.browse_orca(Some(dir.join("input.relaxscanact.dat")));
+                    }
+
+                    if r.pairs.len() == 2 && ui.button("Set up 2D scan…")
+                        .on_hover_text("Prepare an 11 × 11 grid in Single calculation. The ranges include both checked endpoints with 0.1 Å padding when available.")
+                        .clicked()
+                    {
+                        match state.ui.tool_windows.quantum_chem().prepare_grid(r) {
+                            Ok(()) => self.visible = false,
+                            Err(e) => self.message = e,
+                        }
+                    }
+                }
+            });
             if r.mode.is_some() {
                 ui.weak("The scan uses constrained geometries. The horizontal line marks the optimized transition state energy.");
             }

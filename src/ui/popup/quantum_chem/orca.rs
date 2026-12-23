@@ -2399,7 +2399,7 @@ fn scan_ui(params: &mut OrcaParams, atoms: &Atoms, ui: &mut Ui) {
         params.scan.remove(i);
     }
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(
                 params.scan.len() < MAX_SCAN_COORDS,
@@ -2417,6 +2417,16 @@ fn scan_ui(params: &mut OrcaParams, atoms: &Atoms, ui: &mut Ui) {
                     "Step every coordinate together, e.g. one bond breaking as another forms. \
                     Otherwise, every combination is scanned, as a grid.",
                 );
+            if params.scan_simultaneous {
+                ui.weak("One path");
+            } else if let [x, y] = params.scan.as_slice() {
+                ui.weak(format!(
+                    "3D PES  ·  {} × {} = {} optimizations",
+                    x.steps,
+                    y.steps,
+                    u64::from(x.steps) * u64::from(y.steps)
+                ));
+            }
         }
     });
 }
@@ -2513,6 +2523,9 @@ pub(in crate::ui::popup) fn output_name(path: &Path) -> Option<&'static str> {
         "input.relaxscanact.dat" => "Scan energies",
         "input.relaxscanscf.dat" => "Scan SCF energies",
         "input.hess" => "Hessian",
+        name if name.ends_with(".hess") => "Hessian",
+        name if name.ends_with(".carthess") => "Optimizer Hessian (approximate)",
+        name if name.ends_with("g98.out") => "Frequencies, Gaussian format",
         "input.engrad" => "Energy and gradient",
         "input.property.txt" => "Properties",
         "input.gbw" => "Wavefunction (GBW)",

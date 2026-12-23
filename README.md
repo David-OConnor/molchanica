@@ -14,6 +14,8 @@ Molchanica is a molecule visualization, editing, and computation tool. It combin
 
 Molchanica includes Computer Aided Drug Design (CADD) tools. For example, molecule screening and generation based on pharmacophores, machine-learning from empirical binding data and more. It estimates ADME and toxicity parameters using a neural network trained on [Therapeutic data commons (TDC)](https://tdcommons.ai/) data.
 
+It includes high-level workflows for modeling chemical reactions using quantum chemistry packages (e.g. ORCA) and viewing their results. View vibrational modes and PESs, find and view transition states (TS), and step through reactions as bonds break and form.  With and without enzyme catalysts.
+
 Molchanica is intuitive enough that formal documentation isn't required to get started. As a reference, see [the documentation](https://www.athanorlab.com/docs).
 
 
@@ -27,7 +29,7 @@ Molchanica is intuitive enough that formal documentation isn't required to get s
 - **Linux**: Unzip, and run `setup_molchanica.sh` (Without `sudo`).
 - **Mac**: Unzip and run `molchanica`.
 
-The "nocufft" downloads leave out the *cuFFT* library, only relevant for the *Dynamics* MD backend's long-range SPME computations. Leaving this out saves drive space, at the cost of the *Dynamics* MD engine using CPU for the long-range SPME force.
+The "nocufft" downloads leave out the *cuFFT* library, only relevant for the *Dynamics* MD backend's long-range SPME computations. Leaving this out reduces download and storage size, at the cost of the *Dynamics* MD engine using CPU for the long-range SPME force.
 
 ![Ribbon view with SIFTS coloring](screenshots/ribbon_sifts_res_color.png)
 

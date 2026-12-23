@@ -588,22 +588,24 @@ pub fn place_mol_in_view(mol: &mut MoleculeCommon, state: &State, cam: &Camera) 
         return;
     }
 
+    let target = placement_target(state, cam, mol.bounding_radius() as f32);
+
+    mol.move_to(target.into());
+}
+
+fn placement_target(state: &State, cam: &Camera, radius: f32) -> Vec3 {
     let fwd = cam.orientation.rotate_vec(FWD_VEC);
     let start = cam.position + fwd * MOVE_TO_CAM_DIST;
-    mol.move_to(start.into());
-
-    let radius = mol.bounding_radius() as f32;
     let dist = frame_dist(cam, radius);
 
-    // Only atoms this close to the start can collide with a candidate, or block the view of it.
+    // Only atoms this close can collide with or obscure a candidate in the search shells.
     let reach = PLACEMENT_STEP * PLACEMENT_SHELLS as f32 + radius + dist + OCCLUDER_RADIUS;
     let obstacles: Vec<_> = obstacle_posits(state, None)
-        .into_iter()
         .filter(|p| (*p - start).magnitude_squared() < reach * reach)
         .collect();
 
     if obstacles.is_empty() {
-        return;
+        return start;
     }
 
     let min_sep = radius + OPEN_CLEARANCE;
@@ -640,14 +642,32 @@ pub fn place_mol_in_view(mol: &mut MoleculeCommon, state: &State, cam: &Camera) 
 
     // If no spot has a clear view from the current camera direction, `frame_mol` turns the
     // camera to find one.
-    let posit = candidates
+    if let Some(p) = candidates
         .iter()
         .find(|p| is_free(p) && is_clear(p))
-        .or_else(|| candidates.iter().find(|p| is_free(p)));
-
-    if let Some(p) = posit {
-        mol.move_to((*p).into());
+        .or_else(|| candidates.iter().find(|p| is_free(p)))
+    {
+        return *p;
     }
+
+    // A protein may fill the entire search area. Find the first gap to the camera's right
+    // wide enough for it, including obstacles beyond the outer shell.
+    let right = cam.orientation.rotate_vec(RIGHT_VEC);
+    let mut offsets: Vec<_> = obstacle_posits(state, None)
+        .map(|p| (p - start).dot(right))
+        .collect();
+    offsets.sort_unstable_by(f32::total_cmp);
+
+    let mut offset = 0_f32;
+    for x in offsets {
+        if x > offset + min_sep {
+            break;
+        }
+
+        offset = offset.max(x + min_sep + PLACEMENT_STEP);
+    }
+
+    start + right * offset
 }
 
 /// Point the camera at a molecule, from far enough away to see all of it. E.g. for one that was
@@ -675,7 +695,7 @@ pub fn frame_mol(
     let dist = frame_dist(cam, radius);
     let fwd = cam.orientation.rotate_vec(FWD_VEC);
 
-    let obstacles = obstacle_posits(state, Some(molecule));
+    let obstacles: Vec<_> = obstacle_posits(state, Some(molecule)).collect();
     let dir = clear_view_dir(&obstacles, center, radius, dist, fwd);
 
     // A relative rotation preserves the camera's roll.
@@ -763,7 +783,7 @@ pub fn zoom_selection(
 
 /// Heavy-atom positions of visible molecules, other than `exclude`. Omits water, which is
 /// often hidden.
-fn obstacle_posits(state: &State, exclude: Option<(MolType, usize)>) -> Vec<Vec3> {
+fn obstacle_posits(state: &State, exclude: Option<(MolType, usize)>) -> impl Iterator<Item = Vec3> {
     fn tagged<'a>(
         mol_type: MolType,
         mols: impl Iterator<Item = &'a MoleculeCommon> + 'a,
@@ -788,11 +808,10 @@ fn obstacle_posits(state: &State, exclude: Option<(MolType, usize)>) -> Vec<Vec3
             MolType::Pocket,
             state.pockets.iter().map(|m| &m.common),
         ))
-        .filter(|(id, mol)| mol.visible() && Some(*id) != exclude)
+        .filter(move |(id, mol)| mol.visible() && Some(*id) != exclude)
         .flat_map(|(_, mol)| mol.atoms.iter().zip(&mol.atom_posits))
         .filter(|(atom, _)| atom.element != Element::Hydrogen && atom.role != Some(AtomRole::Water))
         .map(|(_, posit)| (*posit).into())
-        .collect()
 }
 
 /// The number of obstacle atoms blocking the view of a sphere, from a camera `dist` behind its

@@ -54,6 +54,7 @@ use crate::{
         orca::MolTarget,
         pocket,
         runs::{self, RecentRun, SavedInput},
+        vibrations,
         xtb_qc::XtbProgram,
     },
     state::{ComputationGuard, ComputationType, Computations, State},
@@ -2599,7 +2600,7 @@ impl ToolWindow {
 
     /// The window after a run: its results only, and a way back to the job setup form.
     fn results_page(&mut self, heading: &str, ui: &mut Ui) -> Option<PathBuf> {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             self.back_to_setup_btn(ui);
             ui.add_space(COL_SPACING);
 
@@ -2624,6 +2625,66 @@ impl ToolWindow {
                     .unwrap_or_else(|| result.directory.join("input.out"));
 
                 self.request = Some(QcRequest::BrowseOrcaOutput(path));
+            }
+
+            if let Some((tool, result, _)) = self.results.get(self.selected_result)
+                && matches!(tool, Tool::Orca | Tool::Xtb | Tool::Gxtb)
+            {
+                let standalone = result
+                    .files
+                    .iter()
+                    .find(|p| p.ends_with("input.hess"))
+                    .or_else(|| {
+                        result
+                            .files
+                            .iter()
+                            .rev()
+                            .find(|p| vibrations::standalone(p) && !vibrations::is_carthess(p))
+                    })
+                    .or_else(|| result.files.iter().find(|p| vibrations::is_carthess(p)));
+                let log = result
+                    .files
+                    .iter()
+                    .find(|p| p.ends_with("input.out"))
+                    .filter(|_| {
+                        result.details["vibrational_modes"].is_array()
+                            || result.files.iter().any(|p| p.ends_with("input.001.hess"))
+                    });
+                if let Some(path) = log.or(standalone)
+                    && ui
+                        .button(RichText::new("Vibrations").color(COLOR_ACTION))
+                        .on_hover_text(
+                            "Animate modes, inspect the Hessian and export displaced geometries.",
+                        )
+                        .clicked()
+                {
+                    self.request = Some(QcRequest::ViewVibrations(path.clone()));
+                }
+
+                if *tool == Tool::Orca {
+                    let file = |suffix: &str| {
+                        result
+                            .files
+                            .iter()
+                            .find(|p| p.to_string_lossy().ends_with(suffix))
+                    };
+                    if let Some(path) = file("_IRC_Full_trj.xyz")
+                        .or_else(|| file("_IRC_F_trj.xyz"))
+                        .or_else(|| file("_IRC_B_trj.xyz"))
+                        && ui
+                            .button(RichText::new("IRC profile").color(COLOR_ACTION))
+                            .clicked()
+                    {
+                        self.request = Some(QcRequest::BrowseOrcaOutput(path.clone()));
+                    }
+                    if let Some(path) = file(".relaxscanact.dat").or_else(|| file(".allxyz"))
+                        && ui
+                            .button(RichText::new("Relaxed scan / PES").color(COLOR_ACTION))
+                            .clicked()
+                    {
+                        self.request = Some(QcRequest::BrowseOrcaOutput(path.clone()));
+                    }
+                }
             }
         });
 
@@ -2702,6 +2763,57 @@ impl ToolWindow {
         self.error = None;
         self.message = (!notes.is_empty()).then(|| notes.join(" "));
         self.results_heading = Some("Saved run loaded");
+    }
+
+    pub(super) fn prepare_grid(&mut self, report: &pocket::Report) -> Result<(), String> {
+        if self.busy() {
+            return Err("Finish the current calculation before setting up a grid.".into());
+        }
+
+        let dir = report.scan_dir.as_ref().ok_or("Missing scan directory.")?;
+        let saved = SavedInput::read(dir);
+        let mut form = OrcaForm::default();
+        form.params.nprocs = self.orca.params.nprocs;
+        form.restore(&saved);
+        let p = &mut form.params;
+        if p.scan.len() != 2
+            || p.calculation() != crate::quantum_chem::orca::OrcaTask::Scan
+            || p.geometry.is_empty()
+        {
+            return Err(
+                "Could not restore both scan coordinates and the starting geometry.".into(),
+            );
+        }
+
+        p.scan_simultaneous = false;
+        for (i, c) in p.scan.iter_mut().enumerate() {
+            c.steps = 11;
+            if let Some((a, b)) = report.ends() {
+                let min = c.start.min(c.end).min(a.distances[i]).min(b.distances[i]) - 0.1;
+                let max = c.start.max(c.end).max(a.distances[i]).max(b.distances[i]) + 0.1;
+                (c.start, c.end) = if c.start < c.end {
+                    (min, max)
+                } else {
+                    (max, min)
+                };
+            }
+        }
+
+        form.refresh();
+        if let Some(reason) = form.not_ready() {
+            return Err(reason.to_owned());
+        }
+
+        form.set_text_from_params();
+        self.set_tool(Tool::Orca);
+        self.orca = form;
+        self.results_heading = None;
+        self.error = None;
+        self.message = Some(
+            "New 11 × 11 pocket scan. Review the settings and bond ranges before running 121 optimizations.".into(),
+        );
+
+        Ok(())
     }
 
     /// Set `tool`'s form as the run in `directory` had it. Returns a note on what couldn't be.
@@ -3178,6 +3290,10 @@ impl ToolWindow {
         lists.show(ui, "tool_result_files", 180.0, |ui| {
             for path in &result.files {
                 ui.horizontal(|ui| {
+                    if vibrations::standalone(path) && ui.button("Vibrations").clicked() {
+                        self.request = Some(QcRequest::ViewVibrations(path.clone()));
+                    }
+
                     if bio_files::molden::is_molden(path)
                         && ui
                             .button(

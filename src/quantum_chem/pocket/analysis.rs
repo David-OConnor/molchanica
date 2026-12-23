@@ -2,8 +2,10 @@
 
 use std::{fs, io, path::Path};
 
-use bio_files::orca::output;
-use lin_alg::f64::Vec3;
+use bio_files::orca::output::{
+    self,
+    hessian::{Hess, atom_map},
+};
 
 use super::{Atoms, Model, Settings, validate};
 use crate::quantum_chem::{KCAL_PER_HARTREE, orca};
@@ -167,56 +169,6 @@ pub(super) fn peak(energies: &[f64], choice: Option<usize>) -> io::Result<usize>
     Ok(i + 1)
 }
 
-fn section<'a>(hess: &'a str, name: &str) -> io::Result<std::str::Lines<'a>> {
-    let (_, rest) = hess
-        .split_once(name)
-        .ok_or_else(|| io::Error::other(format!("Missing {name}.")))?;
-
-    Ok(rest.split('$').next().unwrap_or_default().trim().lines())
-}
-
-fn numbers(line: Option<&str>) -> io::Result<Vec<f64>> {
-    line.unwrap_or_default()
-        .split_whitespace()
-        .map(|v| {
-            v.parse::<f64>()
-                .ok()
-                .filter(|v| v.is_finite())
-                .ok_or_else(|| io::Error::other("Invalid Hessian value."))
-        })
-        .collect()
-}
-
-/// Read one column of ORCA's block-formatted normal mode matrix.
-fn mode_column(hess: &str, dim: usize, index: usize) -> io::Result<Vec<f64>> {
-    let mut lines = section(hess, "$normal_modes")?;
-    validate(
-        numbers(lines.next())? == [dim as f64, dim as f64],
-        "Hessian dimensions disagree.",
-    )?;
-
-    while let Some(header) = lines.next() {
-        let cols = numbers(Some(header))?;
-        if let Some(col) = cols.iter().position(|&v| v == index as f64) {
-            let mut vector = Vec::with_capacity(dim);
-            for i in 0..dim {
-                let row = numbers(lines.next())?;
-                validate(
-                    row.len() == cols.len() + 1 && row[0] == i as f64,
-                    "Malformed normal mode.",
-                )?;
-                vector.push(row[col + 1]);
-            }
-
-            return Ok(vector);
-        }
-
-        lines.nth(dim - 1);
-    }
-
-    Err(io::Error::other("Missing imaginary mode vector."))
-}
-
 pub(super) fn displacements(
     dir: &Path,
     text: &str,
@@ -224,62 +176,26 @@ pub(super) fn displacements(
     s: &Settings,
     ts: &Atoms,
 ) -> io::Result<(f64, [Atoms; 2])> {
-    let hess = fs::read_to_string(dir.join("input.hess"))?;
-    let mut rows = section(&hess, "$atoms")?;
-    let n = rows
-        .next()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or_default();
+    let hess = Hess::load(&dir.join("input.hess"))?;
+    let n = hess.atoms.len();
     validate(
         n >= model.active.len() && n <= ts.len(),
         "Hessian does not cover the movable atoms.",
     )?;
 
-    let mut map = Vec::new();
-    let mut seen = vec![false; ts.len()];
-
-    // Partial Hessians also include fixed neighbors. Match the final geometry in bohr.
-    for row in rows {
-        let mut fields = row.split_whitespace();
-        let el = fields.next().unwrap_or_default();
-        let coords = numbers(Some(&fields.collect::<Vec<_>>().join(" ")))?;
-        validate(coords.len() == 4, "Malformed Hessian atom.")?;
-        let pos = Vec3::new(coords[1], coords[2], coords[3]) * 0.529177210903;
-        let mut matches = ts.iter().enumerate().filter(|(_, (e, p))| {
-            (*p - pos).magnitude_squared() < 1e-8 && e.to_letter().eq_ignore_ascii_case(el)
-        });
-        let (i, _) = matches
-            .next()
-            .ok_or_else(|| io::Error::other("Hessian does not match the final TS."))?;
-        validate(
-            matches.next().is_none() && !seen[i],
-            "Ambiguous Hessian atom mapping.",
-        )?;
-        seen[i] = true;
-        map.push(i);
-    }
-
+    let map = atom_map(&hess.atoms, ts)?;
     validate(
-        map.len() == n && model.active.iter().all(|&i| seen[i]),
+        model.active.iter().all(|i| map.contains(i)),
         "Incomplete Hessian atom map.",
     )?;
 
-    let mut frequencies = section(&hess, "$vibrational_frequencies")?;
-    validate(
-        numbers(frequencies.next())? == [(3 * n) as f64],
-        "Unexpected frequency count.",
-    )?;
-    let mut imaginary = Vec::new();
-    for i in 0..3 * n {
-        let f = numbers(frequencies.next())?;
-        validate(
-            f.len() == 2 && f[0] == i as f64,
-            "Incomplete frequency list.",
-        )?;
-        if f[1] < -0.01 {
-            imaginary.push((i, f[1]));
-        }
-    }
+    let imaginary: Vec<_> = hess
+        .frequencies
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, frequency)| frequency < -0.01)
+        .collect();
 
     let &[(index, frequency)] = imaginary.as_slice() else {
         return Err(io::Error::other(format!(
@@ -300,12 +216,12 @@ pub(super) fn displacements(
         "Very soft imaginary mode. Inspect the proposed saddle.",
     )?;
 
-    let vector = mode_column(&hess, 3 * n, index)?;
+    let vector = hess.mode_column(index)?;
     let mut plus = ts.clone();
     let mut minus = ts.clone();
     for (j, &i) in map.iter().enumerate() {
         if model.active.contains(&i) {
-            let delta = Vec3::new(vector[j * 3], vector[j * 3 + 1], vector[j * 3 + 2]) * 0.2;
+            let delta = vector[j] * 0.2;
             plus[i].1 += delta;
             minus[i].1 -= delta;
         }
