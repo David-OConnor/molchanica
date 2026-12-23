@@ -117,6 +117,11 @@ dynamics = { path = "../dynamics" }
 mol_defs = { path = "../mol_defs" }
 ewald = { path = "../ewald" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Load cuEST only when a native DFT job starts.
+libloading = { version = "0.9", optional = true }
+faer = { version = "0.24.4", default-features = false, features = ["std", "linalg", "rayon"], optional = true }
+
 
 [build-dependencies]
 cuda_setup = { version = "0.1.10", optional = true }
@@ -130,7 +135,7 @@ winresource = "0.1"
 default = ["cuda"]
 
 #cuda = ["cuda_setup", "cudarc", "lin_alg/cuda", "dynamics/cuda", "dynamics/vkfft", "ewald/vkfft"]
-cuda = ["cuda_setup", "cudarc", "nvml-wrapper", "lin_alg/cuda", "dynamics/cuda", "dynamics/cufft", "ewald/cufft"]
+cuda = ["cuda_setup", "cudarc", "nvml-wrapper", "lin_alg/cuda", "dynamics/cuda", "dynamics/cufft", "ewald/cufft", "dep:libloading", "dep:faer"]
 
 # `adme` and `synthesis` features are implicit, from their optional deps above. We still feature-gate
 # code out based on them, but can't include them here as they're not published.

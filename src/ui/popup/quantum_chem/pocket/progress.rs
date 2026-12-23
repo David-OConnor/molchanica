@@ -134,7 +134,7 @@ fn calculation(run: &RunStatus, i: usize) -> (&'static str, String) {
             .into(),
         ),
         1 => (
-            "Part 2  Relaxed bond scan",
+            "Part 2  Relaxed bond scan for TS candidate",
             if run.stages[i] == StageStatus::Skipped {
                 "Using a transition state guess in place of the scan.".into()
             } else if complete && let Some(frame) = run.frame {
@@ -144,8 +144,9 @@ fn calculation(run: &RunStatus, i: usize) -> (&'static str, String) {
                 )
             } else {
                 format!(
-                    "Vary the selected bond distances over {} points. Each point has its own \
-                     optimization cycles. The scan peak provides a transition state guess.",
+                    "Vary the selected bond distances over {} points and perform a geometry \
+                     optimization at each point. The highest-energy geometry in the scan is \
+                     a TS candidate.",
                     run.steps
                 )
             },

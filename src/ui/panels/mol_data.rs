@@ -32,7 +32,7 @@ use crate::{
     peptide_ligands::{LigAttachUi, detach_het_res, remove_het_res},
     render::MESH_POCKET_START,
     selection::{SelAtom, Selection},
-    split_join::{JoinLigand, join_ligands, split_lig_at_bonds},
+    split_join::split_lig_at_bonds,
     state::{MetadataTarget, State},
     ui::{
         COL_SPACING, COLOR_ACTION, COLOR_HIGHLIGHT, MAX_TITLE_LEN, load_all_idents_button, popup,
@@ -983,6 +983,8 @@ pub(in crate::ui) fn display_mol_data(
         }
 
         if active_mol_type == MolType::Ligand {
+            popup::join_mols::button(state, active_mol_i, ui, redraw_lig);
+
             if !state.peptides.is_empty()
                 && button!(
                     ui,
@@ -1049,8 +1051,6 @@ pub(in crate::ui) fn display_mol_data(
         let mut update_cid = None; // to avoid a borrow error.
 
         let mut split_at: Option<Vec<usize>> = None;
-        let mut join_clicked = false;
-        let mut cancel_join = false;
         let mut make_3d = false;
         let mut quick_run = None;
         let mut load_all_idents = false;
@@ -1145,42 +1145,6 @@ pub(in crate::ui) fn display_mol_data(
                         load_all_idents = true;
                     }
 
-                    if let Some(pending) = &state.ui.join_ligand {
-                        ui.label(format!(
-                            "Join: ligand {}, atom {}. Select an atom in another ligand.",
-                            pending.endpoint.0 + 1,
-                            pending.endpoint.1 + 1,
-                        ));
-                        let ready = matches!(
-                            state.ui.selection,
-                            Selection::AtomLig((i, _)) if i != pending.endpoint.0
-                        );
-                        join_clicked = ui
-                            .add_enabled(
-                                ready,
-                                egui::Button::new(RichText::new("Join ligands").color(COLOR_ACTION)),
-                            )
-                            .on_hover_text(
-                                "Optimize the single bond length and twist, keeping each ligand rigid. \
-                                No atoms or hydrogens are removed. Falls back to element-based geometry \
-                                if force-field relaxation is unavailable.",
-                            )
-                            .clicked();
-                        cancel_join = ui.button("Cancel join").clicked();
-                    } else if matches!(
-                        state.ui.selection,
-                        Selection::AtomLig((i, _)) if i == active_mol_i
-                    ) {
-                        join_clicked = button!(
-                            ui,
-                            "Join ligands",
-                            COLOR_ACTION,
-                            "Remember this atom, then click an atom in another ligand \
-                            (without Shift) to join with a single bond."
-                        )
-                        .clicked();
-                    }
-
                     // Only the active molecule's own bonds can split it.
                     let split_at_bonds = match &state.ui.selection {
                         Selection::BondLig((mol_i, bond_i)) if *mol_i == active_mol_i => {
@@ -1261,29 +1225,6 @@ pub(in crate::ui) fn display_mol_data(
                 &mut state.ui,
                 "Loading molecule identifiers from PubChem and ChEBI...".to_owned(),
             );
-        }
-
-        if cancel_join {
-            state.ui.join_ligand = None;
-        } else if join_clicked
-            && let Selection::AtomLig(endpoint) = state.ui.selection
-        {
-            if let Some(pending) = state.ui.join_ligand.take() {
-                if pending.is_current(state) {
-                    join_ligands(state, pending.endpoint, endpoint, scene, updates);
-                } else {
-                    handle_err(
-                        &mut state.ui,
-                        "The first ligand changed. Select its atom and start the join again.".to_owned(),
-                    );
-                }
-            } else if let Some(lig) = state.ligands.get(endpoint.0) {
-                state.ui.join_ligand = Some(JoinLigand::new(lig, endpoint));
-            }
-        }
-
-        if cancel_join || join_clicked {
-            drawing::wrappers::draw_all_ligs(state, scene, updates);
         }
 
         if let Some(bond_indexes) = split_at {

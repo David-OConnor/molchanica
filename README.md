@@ -59,6 +59,7 @@ Allows one-click installation of external tools. Click the **Tools button** in t
 - ORCA
 - Psi4
 - xTB
+- cuEST
 - PySCF
 
 
@@ -78,7 +79,7 @@ Allows one-click installation of external tools. Click the **Tools button** in t
 - Pymol-like selection syntax
 - Molecular dynamics, using Amber, OPLS, GFN-FF, or [SURFF](https://www.faccts.de/docs/orca/7.0/manual/contents/modelchemistries/surff.html#sec-modelchemistries-surff) force fields
 - Run [GROMACS](https://www.gromacs.org/) MD, and view trajectories using the same GUI as our native MD
-- Run [ORCA](https://www.faccts.de/orca/), [Psi4](https://psicode.org/), and [xTB](https://xtb-docs.readthedocs.io/en/latest/) quantum chemistry procedures on molecules
+- Run [ORCA](https://www.faccts.de/orca/), [Psi4](https://psicode.org/), [cuEST](https://developer.nvidia.com/cuda/cuda-x-libraries/cuest) and [xTB](https://xtb-docs.readthedocs.io/en/latest/) quantum chemistry procedures on molecules
 - Run structure prediction with [OpenFold3](https://github.com/aqlaboratory/openfold-3), [OpenDDE](https://github.com/aurekaresearch/OpenDDE), [Boltz-2](https://github.com/jwohlwend/boltz), and [Chai-1](https://github.com/chaidiscovery/chai-lab)
 - Run sequence prediction with [ProteinMPNN](https://github.com/dauparas/ProteinMPNN) and [LigandMPNN](https://github.com/dauparas/LigandMPNN)
 - Scan every point mutation at every position for stability (ΔΔG), in a single pass, natively — no Python needed at run time

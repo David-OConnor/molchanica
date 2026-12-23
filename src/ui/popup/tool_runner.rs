@@ -202,16 +202,7 @@ impl ToolWindowKind {
             ],
             Self::SequenceDesign => &[Tool::ProteinMpnn, Tool::LigandMpnn],
             Self::BackboneDesign => &[Tool::RfDiffusion3],
-            Self::QuantumChemistry => &[
-                Tool::Psi4,
-                Tool::PyScf,
-                Tool::Orca,
-                Tool::Xtb,
-                Tool::Gxtb,
-                Tool::Axtb,
-                Tool::RustIq,
-                Tool::Hartree,
-            ],
+            Self::QuantumChemistry => quantum_chem::BACKENDS,
         }
     }
 }
@@ -222,6 +213,8 @@ pub(crate) struct ToolWindows {
     sequence_design: ToolWindow,
     backbone_design: ToolWindow,
     quantum_chem: ToolWindow,
+    /// Keep this identifier stable until Quick geom opt applies its result.
+    pub(crate) optimizing_ligand: Option<String>,
 }
 
 impl Default for ToolWindows {
@@ -231,6 +224,7 @@ impl Default for ToolWindows {
             sequence_design: ToolWindow::new(ToolWindowKind::SequenceDesign),
             backbone_design: ToolWindow::new(ToolWindowKind::BackboneDesign),
             quantum_chem: ToolWindow::new(ToolWindowKind::QuantumChemistry),
+            optimizing_ligand: None,
         }
     }
 }
@@ -298,6 +292,8 @@ pub(in crate::ui) fn poll_quantum_chem(
     let Some(quick) = state.ui.tool_windows.quantum_chem().poll() else {
         return;
     };
+
+    state.ui.tool_windows.optimizing_ligand = None;
 
     match quick {
         QuickFinish::Density(result) => match result.and_then(|path| {
@@ -1310,6 +1306,8 @@ pub(crate) struct ToolWindow {
     pub(super) axtb: AxtbForm,
     pub(super) rustiq: RustiqForm,
     pub(super) hartree: HartreeForm,
+    #[cfg(cuest)]
+    pub(super) cuest: quantum_chem::cuest::Form,
     /// For the quantum chemistry window, which sets it each frame.
     pub(super) sources: GeometrySources,
     /// Work for the quantum chemistry window, which has the rest of the program's state.
@@ -1375,6 +1373,8 @@ impl ToolWindow {
             axtb: AxtbForm::default(),
             rustiq: RustiqForm::default(),
             hartree: HartreeForm::default(),
+            #[cfg(cuest)]
+            cuest: Default::default(),
             sources: GeometrySources::default(),
             request: None,
             python_preview: PythonPreview::default(),
@@ -1405,6 +1405,11 @@ impl ToolWindow {
 
         let mut added = false;
         for &tool in ToolWindowKind::QuantumChemistry.tools() {
+            #[cfg(cuest)]
+            if tool == Tool::Cuest {
+                continue;
+            }
+
             let threads = *saved.entry(tool).or_insert_with(|| {
                 added = true;
                 default(tool)
@@ -1484,6 +1489,13 @@ impl ToolWindow {
 
     /// Replace the selected form's geometry, e.g. with the active molecule's.
     pub(super) fn set_form_geometry(&mut self, source: GeometrySource) {
+        #[cfg(cuest)]
+        if self.tool == Tool::Cuest {
+            self.cuest.set_geometry(source);
+            self.error = None;
+            return;
+        }
+
         let Some(form) = self.forms.get_mut(&self.tool) else {
             return;
         };
@@ -1925,6 +1937,11 @@ impl ToolWindow {
         }
         if self.tool == Tool::Hartree {
             self.draw_hartree(remote, ui);
+            return None;
+        }
+        #[cfg(cuest)]
+        if self.tool == Tool::Cuest {
+            self.draw_cuest(remote, ui);
             return None;
         }
 
@@ -2407,6 +2424,25 @@ impl ToolWindow {
         }
     }
 
+    #[cfg(cuest)]
+    fn draw_cuest(&mut self, remote: bool, ui: &mut Ui) {
+        let busy = self.busy();
+        self.progress_ui(ui);
+
+        let (from, blocker) = ui
+            .add_enabled_ui(!busy, |ui| {
+                self.cuest.draw(&self.sources, self.footer_height, ui)
+            })
+            .inner;
+        if let Some(from) = from {
+            self.request = Some(QcRequest::FormGeometry(from));
+        }
+
+        if self.qc_footer(remote, busy, blocker, ui) {
+            self.request = Some(QcRequest::CuestRun);
+        }
+    }
+
     /// The Hartree backend's form and controls.
     fn draw_hartree(&mut self, remote: bool, ui: &mut Ui) {
         let busy = self.busy();
@@ -2514,7 +2550,12 @@ impl ToolWindow {
             } else if remote {
                 ui.label(RichText::new(REMOTE_NOTE).small());
             } else {
-                ui.label(RichText::new("Runs locally on the CPU.").small());
+                let note = match tool {
+                    #[cfg(cuest)]
+                    Tool::Cuest => "Runs locally on NVIDIA GPU 0.",
+                    _ => "Runs locally on the CPU.",
+                };
+                ui.label(RichText::new(note).small());
             }
         });
 
@@ -2827,6 +2868,8 @@ impl ToolWindow {
             Tool::Axtb => self.axtb.restore(&saved),
             Tool::RustIq => self.rustiq.restore(&saved),
             Tool::Hartree => self.hartree.restore(&saved),
+            #[cfg(cuest)]
+            Tool::Cuest => self.cuest.restore(&saved),
             Tool::Psi4 | Tool::PyScf => {
                 if let Entry::Vacant(entry) = self.forms.entry(tool) {
                     let mut form = Form::new(tool).ok()?;
@@ -2912,9 +2955,9 @@ impl ToolWindow {
 
         if open
             && let Some(folder) = folder
-            && let Err(error) = open_dir(&folder)
+            && let Err(error) = open_run_folder(&folder)
         {
-            self.error = Some(format!("Could not open the run folder: {error}"));
+            self.error = Some(error);
         }
     }
 
@@ -3074,7 +3117,7 @@ impl ToolWindow {
                         .on_hover_text(folder.display().to_string())
                         .clicked()
                 {
-                    open_error = open_dir(&folder).err();
+                    open_error = open_run_folder(&folder).err();
                 }
                 ui.add_space(COL_SPACING);
 
@@ -3091,7 +3134,7 @@ impl ToolWindow {
             }
         });
         if let Some(error) = open_error {
-            self.error = Some(format!("Could not open the run folder: {error}"));
+            self.error = Some(error);
         }
 
         ui.ctx().request_repaint_after(Duration::from_millis(500));
@@ -3211,6 +3254,15 @@ impl ToolWindow {
             }
             quantum_chem::rustiq::details_ui(&result.details, lists, ui);
         }
+        #[cfg(cuest)]
+        if *tool == Tool::Cuest {
+            if let Some(request) =
+                quantum_chem::orca::summary_ui(&result.details, "cuEST calculation", lists, ui)
+            {
+                self.request = Some(request);
+            }
+            quantum_chem::cuest::details_ui(&result.details, lists, ui);
+        }
         if *tool == Tool::Hartree {
             if let Some(request) =
                 quantum_chem::orca::summary_ui(&result.details, "Hartree calculation", lists, ui)
@@ -3278,9 +3330,9 @@ impl ToolWindow {
             // The quantum chemistry window has this in its top row; see `saved_run_btns`.
             if self.kind != ToolWindowKind::QuantumChemistry
                 && ui.button("Open run folder").clicked()
-                && let Err(error) = open_dir(&result.directory)
+                && let Err(error) = open_run_folder(&result.directory)
             {
-                self.error = Some(error.to_string());
+                self.error = Some(error);
             }
             if let Some(url) = remote_results_url(result) {
                 ui.hyperlink_to("View on athanortools.com", url);
@@ -3694,6 +3746,8 @@ fn output_label(tool: Tool, result: &AdapterResult, path: &Path) -> String {
         Tool::Axtb => Some(quantum_chem::axtb::output_name(path)),
         Tool::RustIq => Some(quantum_chem::rustiq::output_name(path)),
         Tool::Hartree => Some(quantum_chem::hartree::output_name(path)),
+        #[cfg(cuest)]
+        Tool::Cuest => Some(quantum_chem::cuest::output_name(path)),
         _ => None,
     };
     if let Some(label) = native_label {
@@ -3786,6 +3840,15 @@ fn optimized_geometry(result: &AdapterResult) -> Result<(PathBuf, String), Strin
     ))
 }
 
+fn open_run_folder(folder: &Path) -> Result<(), String> {
+    open_dir(folder).map_err(|error| {
+        format!(
+            "Could not open the run folder.\n{}\n{error}",
+            folder.display()
+        )
+    })
+}
+
 fn primary_file(tool: Tool, result: &AdapterResult) -> Option<PathBuf> {
     if tool == Tool::Orca {
         return quantum_chem::orca::primary_file(&result.details, &result.files);
@@ -3801,6 +3864,14 @@ fn primary_file(tool: Tool, result: &AdapterResult) -> Option<PathBuf> {
     }
     if tool == Tool::Hartree {
         return quantum_chem::hartree::primary_file(&result.files);
+    }
+    #[cfg(cuest)]
+    if tool == Tool::Cuest {
+        return result
+            .files
+            .iter()
+            .find(|path| path.ends_with(crate::quantum_chem::cuest::OUTPUT))
+            .cloned();
     }
 
     if matches!(tool, Tool::Psi4 | Tool::PyScf)
@@ -4300,7 +4371,7 @@ fn draw_field(
                 let response = ComboBox::from_id_salt("choice")
                     .selected_text(current.map_or(value.as_str(), |option| option.label.as_str()))
                     .show_ui(ui, |ui| {
-                        // Grouped as in `quantum_chem::choice_override`.
+                        // Grouped as in `quantum_chem_native::choice_override`.
                         let mut group = None;
                         for option in &field.options {
                             if group != Some(&option.group) {

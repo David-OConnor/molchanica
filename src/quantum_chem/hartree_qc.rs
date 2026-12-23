@@ -1,5 +1,5 @@
 //! Hartree's HF, DFT, MP2, and coupled cluster, run in-process, with results in a kept run folder.
-//! The UI is in `ui::popup::quantum_chem::hartree`.
+//! The UI is in `ui::popup::quantum_chem_native::hartree`.
 //!
 //! Hartree has no input-file format: its CLI takes an XYZ file and flags. So there's only "Set
 //! parameters here", and the equivalent CLI command is shown and logged.

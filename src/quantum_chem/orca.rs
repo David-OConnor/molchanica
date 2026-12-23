@@ -1,5 +1,5 @@
 //! ORCA quantum chemistry: inputs built from parameters, runs in a kept results folder, and reading
-//! results back from ORCA's output. The UI is in `ui::popup::quantum_chem::orca`.
+//! results back from ORCA's output. The UI is in `ui::popup::quantum_chem_native::orca`.
 //!
 //! [ORCA manual](https://www.faccts.de/docs/orca/7.0/manual/)
 //! [Recommendations for methods, basis sets etc](https://www.faccts.de/docs/orca/7.0/manual/contents/quickstartguide/recommendations.html)

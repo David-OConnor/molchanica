@@ -106,7 +106,53 @@ pub(in crate::ui) fn display_path(path: &Path) -> String {
 }
 
 pub(in crate::ui) fn open_dir(folder: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some() {
+        let folder = folder.canonicalize()?;
+        if !folder.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                folder.display().to_string(),
+            ));
+        }
+
+        return open_wsl_dir(&folder).or_else(|explorer| {
+            open_in_default_app(&folder).map_err(|xdg| {
+                io::Error::other(format!(
+                    "Windows Explorer failed ({explorer}). xdg-open failed ({xdg})."
+                ))
+            })
+        });
+    }
+
     open_in_default_app(folder)
+}
+
+/// WSLg can run the GUI without a Linux desktop file manager.
+#[cfg(target_os = "linux")]
+fn open_wsl_dir(folder: &Path) -> io::Result<()> {
+    // wslpath handles both Linux filesystems and mounted Windows drives.
+    let output = Command::new("wslpath").arg("-w").arg(folder).output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "wslpath failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+
+    let path = String::from_utf8(output.stdout).map_err(io::Error::other)?;
+    let path = path.trim_end_matches(['\r', '\n']);
+    if path.is_empty() {
+        return Err(io::Error::other("wslpath returned an empty path."));
+    }
+
+    let mut child = Command::new("explorer.exe").arg(path).spawn()?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+
+    Ok(())
 }
 
 /// Open a file or folder with the system's default application.

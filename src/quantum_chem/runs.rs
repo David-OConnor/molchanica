@@ -34,7 +34,7 @@ const REMOTE: &str = "remote";
 const MAX_DEPTH: usize = 6;
 
 /// Files a native backend writes as its run starts.
-const INPUT_FILES: [&str; 7] = [
+const INPUT_FILES: [&str; 8] = [
     "input.inp",
     "calculation.toml",
     "geometry.xyz",
@@ -42,6 +42,7 @@ const INPUT_FILES: [&str; 7] = [
     "xtb.out",
     "axtb.out",
     "hartree.out",
+    "cuest.out",
 ];
 
 /// How many runs the dropdown lists.
@@ -201,10 +202,16 @@ fn entry(stamp: u64, tool: Tool, directory: PathBuf) -> Option<RecentRun> {
 
 /// The tool whose runs are kept under `slug`.
 pub fn tool_for_slug(slug: &str) -> Option<Tool> {
-    // axtb, RustiQ, and Hartree are built in, so not in `Tool::ALL`.
+    // Built-in backends aren't in `Tool::ALL`.
     Tool::ALL
         .into_iter()
-        .chain([Tool::Axtb, Tool::RustIq, Tool::Hartree])
+        .chain([
+            Tool::Axtb,
+            Tool::RustIq,
+            Tool::Hartree,
+            #[cfg(cuest)]
+            Tool::Cuest,
+        ])
         .find(|tool| {
             let spec = tool.spec();
             spec.catalog_slug == slug || spec.adapter_slug() == Some(slug)
@@ -356,6 +363,10 @@ fn run_tool(dir: &Path) -> Option<Tool> {
     }
     if has("hartree.out") {
         return Some(Tool::Hartree);
+    }
+    #[cfg(cuest)]
+    if has("cuest.out") {
+        return Some(Tool::Cuest);
     }
     if has("xtb.out") {
         let gxtb = details["summary"]["method"] == "g-xTB";

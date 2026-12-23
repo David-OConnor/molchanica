@@ -1,5 +1,7 @@
 pub mod atom_order;
 pub mod axtb_qc;
+#[cfg(cuest)]
+pub mod cuest;
 pub mod hartree_qc;
 pub mod input_geometry;
 pub mod orca;

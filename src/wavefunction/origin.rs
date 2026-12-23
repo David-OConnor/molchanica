@@ -47,13 +47,14 @@ fn program(slug: &str) -> Option<&'static str> {
         "axtb" => "axtb",
         "psi4" => "Psi4",
         "pyscf" => "PySCF",
+        "cuest" => "cuEST",
         _ => return None,
     })
 }
 
 const BUILT_IN: &str = "Built-in basis";
 
-/// ORCA, xtb, g-xTB, and axtb runs: `result.json` beside the Molden file.
+/// Read `result.json` beside the Molden file.
 fn from_result(dir: &Path) -> Option<Origin> {
     let envelope: Value = serde_json::from_slice(&fs::read(dir.join("result.json")).ok()?).ok()?;
     let result = &envelope["result"];

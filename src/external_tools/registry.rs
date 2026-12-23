@@ -46,6 +46,8 @@ pub enum Tool {
     Hartree,
     /// axtb's GFN2-xTB, compiled in. Not in [`Self::ALL`], as with [`Self::RustIq`].
     Axtb,
+    #[cfg(cuest)]
+    Cuest,
 }
 
 impl Tool {
@@ -219,12 +221,27 @@ const AXTB: LibraryInfo = LibraryInfo {
     license_details: "LGPL-3.0-or-later.",
 };
 
+#[cfg(cuest)]
+const CUEST: LibraryInfo = LibraryInfo {
+    name: "cuEST (native HF / DFT)",
+    summary: "Closed-shell HF and DFT single points on an NVIDIA GPU, with optional implicit solvent. Experimental.",
+    links: &[
+        ("Docs", "https://docs.nvidia.com/cuda/cuest/"),
+        ("Download", "https://developer.nvidia.com/cuest-downloads"),
+        ("License", "https://docs.nvidia.com/cuda/cuest/license.html"),
+    ],
+    license: License::Other,
+    license_details: "NVIDIA cuEST Software License Agreement.",
+};
+
 impl ToolSpec {
     fn library(&self) -> Option<&'static LibraryInfo> {
         match self.tool {
             Tool::RustIq => Some(&RUSTIQ),
             Tool::Hartree => Some(&HARTREE),
             Tool::Axtb => Some(&AXTB),
+            #[cfg(cuest)]
+            Tool::Cuest => Some(&CUEST),
             _ => None,
         }
     }
@@ -789,7 +806,7 @@ pub static REGISTRY: &[ToolSpec] = &[
         version_marker: "GEMMI library",
         slow_probe: false,
     },
-    // HF and MP2 in the quantum chemistry window; see `quantum_chem::rustiq`.
+    // HF and MP2 in the quantum chemistry window; see `quantum_chem_native::rustiq`.
     ToolSpec {
         tool: Tool::RustIq,
         catalog_slug: "rustiq",
@@ -807,7 +824,7 @@ pub static REGISTRY: &[ToolSpec] = &[
         version_marker: "",
         slow_probe: false,
     },
-    // HF, DFT, and post-HF in the quantum chemistry window; see `quantum_chem::hartree_qc`.
+    // HF, DFT, and post-HF in the quantum chemistry window; see `quantum_chem_native::hartree_qc`.
     ToolSpec {
         tool: Tool::Hartree,
         catalog_slug: "hartree",
@@ -825,7 +842,7 @@ pub static REGISTRY: &[ToolSpec] = &[
         version_marker: "",
         slow_probe: false,
     },
-    // GFN2-xTB and g-xTB in the quantum chemistry window; see `quantum_chem::axtb_qc`.
+    // GFN2-xTB and g-xTB in the quantum chemistry window; see `quantum_chem_native::axtb_qc`.
     ToolSpec {
         tool: Tool::Axtb,
         catalog_slug: "axtb",
@@ -839,6 +856,24 @@ pub static REGISTRY: &[ToolSpec] = &[
         required_assets: &[],
         molchanica_managed: false,
         install_hint: "Built into Molchanica.",
+        version_args: &[],
+        version_marker: "",
+        slow_probe: false,
+    },
+    #[cfg(cuest)]
+    ToolSpec {
+        tool: Tool::Cuest,
+        catalog_slug: "cuest",
+        kind: ToolKind::Library,
+        adapter: ToolAdapter::External,
+        executable: "",
+        exe_override_env: None,
+        root_override_env: None,
+        bundle_root_override_env: None,
+        bundle_subdir: None,
+        required_assets: &[],
+        molchanica_managed: false,
+        install_hint: "Requires NVIDIA cuEST 0.3. D3 and gCP use libs-dftd3.so. D4 uses libdftd4.so.",
         version_args: &[],
         version_marker: "",
         slow_probe: false,
