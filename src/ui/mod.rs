@@ -6,8 +6,8 @@ use std::{
 use bio_apis::{pdbe, rcsb};
 use chrono::Local;
 use egui::{
-    Color32, ComboBox, CornerRadius, Event, FocusDirection, Frame, Key, Margin, Panel, RichText,
-    Sense, Slider, Stroke, TextEdit, Ui,
+    Color32, ComboBox, CornerRadius, Event, FocusDirection, Frame, Key, Margin, Modifiers, Panel,
+    RichText, Sense, Slider, Stroke, TextEdit, Ui,
 };
 use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::{MolGenericRef, MolType};
@@ -36,7 +36,7 @@ use crate::{
         misc::section_box,
         mol_type_tools::mol_type_toolbars,
         panels::aa_seq,
-        sidebar::sidebar,
+        sidebar::{save_current, sidebar},
         util::{QUERY_ENTER_LEN_MIN, handle_redraw, load_mol_from_query, update_file_dialogs},
     },
     util::{
@@ -195,6 +195,28 @@ where
     });
 }
 
+/// Whether Ctrl + S was pressed, including in text fields. Holding it counts once.
+fn save_hotkey_pressed(ui: &Ui) -> bool {
+    ui.input_mut(|input| {
+        let mut pressed = false;
+        input.events.retain(|event| match event {
+            Event::Key {
+                key: Key::S,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } if modifiers.matches_exact(Modifiers::COMMAND) => {
+                pressed |= !repeat;
+                false
+            }
+            _ => true,
+        });
+
+        pressed
+    })
+}
+
 /// Handles keyboard and mouse input not associated with a widget.
 pub fn handle_input(
     state: &mut State,
@@ -204,6 +226,10 @@ pub fn handle_input(
 ) {
     if ui.ctx().memory(|memory| memory.top_modal_layer().is_some()) {
         return;
+    }
+
+    if save_hotkey_pressed(ui) {
+        save_current(state, scene);
     }
 
     // EGUI records Tab focus navigation before this handler runs. Clear it before

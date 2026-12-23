@@ -185,7 +185,7 @@ pub(super) fn window(
         .horizontal(|ui| {
             ui.add_enabled_ui(!busy, |ui| {
                 ui.selectable_value(&mut qc.pocket.visible, false, "Single calculation");
-                ui.selectable_value(&mut qc.pocket.visible, true, "Pocket reaction");
+                ui.selectable_value(&mut qc.pocket.visible, true, "Pocket or TS reaction");
             });
 
             ui.button("Open output / Hessian / PES…")

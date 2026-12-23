@@ -1605,7 +1605,7 @@ impl ToolWindow {
         let guard = computations.start(
             ComputationType::QuantumMechanics,
             "ORCA",
-            Some("Pocket reaction".into()),
+            Some("Pocket or TS reaction".into()),
         );
         let control = RunControl::default();
         let progress = pocket::Progress::default();

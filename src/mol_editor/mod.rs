@@ -1099,6 +1099,16 @@ pub fn save(state: &mut State, path: &Path) -> io::Result<()> {
         }
     }
 
+    // As in `State::save`: a molecule without a file of its own takes this one.
+    let common = &mut state.mol_editor.mol.common;
+    let promote = common
+        .path
+        .as_ref()
+        .is_none_or(|old| managed_mols::is_managed_path(&state.volatile.prefs_dir, old));
+    if promote {
+        common.update_path(path);
+    }
+
     Ok(())
 }
 
