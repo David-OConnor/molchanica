@@ -20,7 +20,7 @@ use crate::{
     cam,
     drawing::EntityClass,
     file_io::{
-        load_peptide,
+        MolLoad, load_peptide,
         managed_mols::{self, ManagedMolProvider},
     },
     prefs::OpenType,
@@ -231,7 +231,7 @@ pub fn open_atom_coords(
                 return false;
             }
 
-            let (loaded_ident, centroid) = load_peptide(state, scene, mol, updates, true);
+            let (loaded_ident, centroid) = load_peptide(state, scene, mol, updates, MolLoad::Open);
             state.update_history(&cache_path, OpenType::Peptide, Some(loaded_ident.clone()));
             if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut() {
                 *center = centroid.into();

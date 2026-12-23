@@ -3,11 +3,13 @@ pub mod axtb_qc;
 pub mod hartree_qc;
 pub mod input_geometry;
 pub mod orca;
+pub(crate) mod pes;
 pub(crate) mod pocket;
 pub mod progress;
 pub mod runs;
 pub mod rustiq;
 pub mod trajectory;
+pub(crate) mod vibrations;
 pub mod xtb;
 pub mod xtb_qc;
 

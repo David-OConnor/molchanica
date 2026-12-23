@@ -237,16 +237,16 @@ impl State {
             return Ok(i);
         }
 
-        let atoms: Vec<_> = peptide_i
-            .and_then(|i| self.peptides.get(i))
+        let peptide = peptide_i.and_then(|i| self.peptides.get(i));
+        let atoms: Vec<_> = peptide
             .into_iter()
             .flat_map(|mol| &mol.common.atoms)
             .filter(|atom| atom.element != Element::Hydrogen)
             .map(|atom| atom.posit)
             .collect();
-        let grid = if atoms.is_empty() {
-            DensityGrid::from_map(&map)?
-        } else {
+        let grid = if let Some(mol) = peptide
+            && !atoms.is_empty()
+        {
             let resources = self.computation_resources();
             let rect = DensityRect::new(&atoms, &map, DENSITY_CELL_MARGIN);
             let points = rect.make_densities(
@@ -257,8 +257,11 @@ impl State {
                 &map.hdr.inner.cell,
                 DENSITY_MAX_DIST,
             );
+
+            // Sample in file coordinates, then translate the grid with the protein.
+            let offset = mol.common.centroid() - mol.common.centroid_local();
             let grid = DensityGrid {
-                origin: rect.origin_cart,
+                origin: rect.origin_cart + offset,
                 step: rect.step,
                 dims: rect.dims,
                 values: points.into_iter().map(|p| p.density as f32).collect(),
@@ -266,6 +269,8 @@ impl State {
             grid.validate()?;
 
             grid
+        } else {
+            DensityGrid::from_map(&map)?
         };
         let view = DensityMapView::new(name, path, map, grid, DensityDisplay::default());
         let i = self.density_maps.push(view);

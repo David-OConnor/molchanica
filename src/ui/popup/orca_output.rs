@@ -1,22 +1,29 @@
 //! Interactive browser for ORCA text output.
 
+mod pes;
 mod source;
+mod vibrations;
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     thread::{self, JoinHandle},
     time::Duration,
 };
 
-use bio_files::orca::output::index::{Energy, Mode, Output, Step, StepKind};
+use bio_files::orca::output::index::{Energy, Output, Step, StepKind};
 use egui::{Button, Grid, Id, RichText, ScrollArea, Ui};
-use egui_file_dialog::FileDialog;
+use egui_file_dialog::{FileDialog, Filter};
 use egui_plot::{Line, Plot, PlotPoints, Points};
 
-use super::{popup, quantum_chem::orca::filter_extension, show_popup};
+use super::{popup, show_popup};
 use crate::{
-    quantum_chem::KCAL_PER_HARTREE,
+    quantum_chem::{
+        KCAL_PER_HARTREE,
+        pes::Source,
+        pocket::Report,
+        vibrations::{companion_files, standalone},
+    },
     state::StateUi,
     ui::{
         COLOR_ACTION, COLOR_ACTIVE, COLOR_AMBER, COLOR_HIGHLIGHT, COLOR_REMOVE,
@@ -26,15 +33,19 @@ use crate::{
 
 const TITLE: &str = "ORCA output";
 
+type Indexed = (Output, Vec<PathBuf>, Vec<Source>);
+
 #[derive(Default)]
 pub(crate) struct Browser {
     open: bool,
     foreground: bool,
     dialog: Option<FileDialog>,
     path: PathBuf,
-    loading: Option<JoinHandle<std::io::Result<Output>>>,
+    loading: Option<JoinHandle<std::io::Result<Indexed>>>,
     error: Option<String>,
     output: Option<Arc<Output>>,
+    open_modes: bool,
+    pes: pes::Viewer,
     view: View,
 }
 
@@ -43,34 +54,80 @@ impl StateUi {
         self.popup.focus_window = Some(Id::unique(TITLE));
         self.orca_output.open = true;
         if let Some(path) = path {
-            self.orca_output.load(path);
+            self.orca_output.open_modes = false;
+            self.orca_output.load(path, None);
         } else {
             self.orca_output.pick();
         }
+    }
+
+    pub(crate) fn view_vibrations(&mut self, path: PathBuf) {
+        self.browse_orca(Some(path));
+        self.orca_output.open_modes = true;
+    }
+
+    pub(crate) fn view_reaction(&mut self, report: Arc<Report>) {
+        self.popup.focus_window = Some(Id::unique(TITLE));
+        self.orca_output.open = true;
+        self.orca_output
+            .load(report.root.join("pocket.json"), Some(report));
     }
 }
 
 impl Browser {
     pub(crate) fn source_active(&self) -> bool {
-        self.foreground && self.view.page == Page::Source
+        self.foreground && !self.pes.active() && self.view.page == Page::Source
     }
 
     fn pick(&mut self) {
         let dialog = self.dialog.get_or_insert_with(|| {
             let mut dialog = FileDialog::new().id(Id::unique("pick_orca_output"));
-            filter_extension(dialog.config_mut(), "out");
+            let config = dialog.config_mut();
+            let label = "ORCA and xTB outputs, Hessians, scans and trajectories";
+            *config = std::mem::take(config).add_file_filter(
+                label,
+                Filter::new(|path: &Path| {
+                    standalone(path)
+                        || Source::direct(path).is_some()
+                        || path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("out"))
+                }),
+            );
+            config.default_file_filter = Some(label.into());
 
             dialog
         });
         dialog.pick_file();
     }
 
-    fn load(&mut self, path: PathBuf) {
+    fn load(&mut self, path: PathBuf, report: Option<Arc<Report>>) {
         self.path = path.clone();
         self.error = None;
         self.output = None;
         self.view = View::default();
-        self.loading = Some(thread::spawn(move || Output::load(&path)));
+        self.pes = pes::Viewer::default();
+
+        if let Some(source) = Source::direct(&path) {
+            self.loading = None;
+            self.pes.sources.push(source);
+            self.pes.select(0, None, report);
+        } else if standalone(&path) {
+            self.loading = None;
+            self.pes.sources = Source::companions(&path, false);
+            self.view.player.load(path, None);
+        } else {
+            self.loading = Some(thread::spawn(move || {
+                let out = Output::load(&path)?;
+                let files = companion_files(&path, &out);
+
+                let scan = out
+                    .raw(0..out.line_count())
+                    .contains("RELAXED SURFACE SCAN RESULTS");
+
+                Ok((out, files, Source::companions(&path, scan)))
+            }));
+        }
     }
 
     pub(super) fn show(&mut self, ctx: &egui::Context) {
@@ -81,14 +138,19 @@ impl Browser {
         if let Some(dialog) = &mut self.dialog {
             dialog.update(ctx);
             if let Some(path) = dialog.take_picked() {
-                self.load(path);
+                self.open_modes = false;
+                self.load(path, None);
             }
         }
 
         if self.loading.as_ref().is_some_and(JoinHandle::is_finished) {
             match self.loading.take().unwrap().join() {
-                Ok(Ok(out)) => {
-                    self.view = View::new(&out);
+                Ok(Ok((out, files, sources))) => {
+                    self.pes.sources = sources;
+                    self.view = View::new(&out, files);
+                    if self.open_modes && self.view.analysis_count(&out) > 0 {
+                        self.view.page = Page::Frequencies;
+                    }
                     self.output = Some(Arc::new(out));
                 }
                 Ok(Err(e)) => self.error = Some(format!("Couldn't read output. {e}")),
@@ -104,25 +166,31 @@ impl Browser {
         self.foreground = false;
         self.open = show_popup(window, ctx, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Open .out…").clicked() {
+                if ui.button("Open output / Hessian / PES…")
+                    .on_hover_text("ORCA .out, .hess, .carthess, *_trj.xyz, .relaxscanact.dat, .allxyz or pocket.json")
+                    .clicked()
+                {
                     self.pick();
                 }
                 if !self.path.as_os_str().is_empty() {
                     if ui
-                        .add_enabled(self.loading.is_none(), Button::new("Reload"))
+                        .add_enabled(
+                            self.loading.is_none() && !self.view.player.loading(),
+                            Button::new("Reload"),
+                        )
                         .clicked()
                     {
-                        self.load(self.path.clone());
+                        self.load(self.path.clone(), None);
                     }
 
                     if ui
-                        .add_enabled(self.output.is_some(), Button::new("Open raw"))
-                        .on_hover_text("Open this .out file in the system's default application.")
+                        .add_enabled(self.loading.is_none(), Button::new("Open raw"))
+                        .on_hover_text("Open this file in the system's default application.")
                         .clicked()
                     {
                         self.error = open_in_default_app(&self.path)
                             .err()
-                            .map(|e| format!("Couldn't open the .out file. {e}"));
+                            .map(|e| format!("Couldn't open the file. {e}"));
                     }
 
                     let path = self.path.display().to_string();
@@ -135,7 +203,13 @@ impl Browser {
                 ui.colored_label(COLOR_REMOVE, error);
             }
 
-            if let Some(out) = &self.output {
+            if self.output.is_some() || standalone(&self.path) {
+                self.pes.tabs(ui, self.output.as_ref());
+            }
+
+            if self.pes.active() {
+                self.pes.show(ui);
+            } else if let Some(out) = &self.output {
                 self.foreground = ui.memory(|mem| {
                     let top = mem
                         .layer_ids()
@@ -156,7 +230,10 @@ impl Browser {
                     self.view.source.arrow_keys(ui, out);
                 }
 
-                self.view.show(ui, out);
+                self.view.show(ui, out, &self.path);
+            } else if standalone(&self.path) {
+                ui.separator();
+                self.view.player.show(ui);
             } else if self.loading.is_some() {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -164,7 +241,7 @@ impl Browser {
                 });
                 ctx.request_repaint_after(Duration::from_millis(100));
             } else if self.error.is_none() {
-                ui.weak("Open an ORCA .out file to inspect the calculation.");
+                ui.weak("Open .out, .hess, .carthess, *_trj.xyz, .relaxscanact.dat, .allxyz or pocket.json.");
             }
         });
 
@@ -194,13 +271,14 @@ struct View {
     scf: usize,
     iteration: usize,
     spectrum: usize,
-    mode: usize,
+    companions: Vec<PathBuf>,
+    player: vibrations::Viewer,
     center_row: bool,
     source: source::Source,
 }
 
 impl View {
-    fn new(out: &Output) -> Self {
+    fn new(out: &Output, companions: Vec<PathBuf>) -> Self {
         let links = [
             ("CARTESIAN COORDINATES (ANG", "Coordinates"),
             ("BASIS SET INFORMATION", "Basis"),
@@ -227,7 +305,13 @@ impl View {
         let mut view = Self {
             links,
             step: out.steps.len().saturating_sub(1),
-            spectrum: out.spectra.len().saturating_sub(1),
+            spectrum: out
+                .spectra
+                .iter()
+                .rposition(|s| !s.modes.is_empty() && s.modes.iter().all(|m| m.vectors.is_some()))
+                .map(|i| companions.len() + i)
+                .unwrap_or_else(|| (companions.len() + out.spectra.len()).saturating_sub(1)),
+            companions,
             ..Self::default()
         };
         if !out.scf.is_empty() {
@@ -292,7 +376,7 @@ impl View {
         }
     }
 
-    fn show(&mut self, ui: &mut Ui, out: &Arc<Output>) {
+    fn show(&mut self, ui: &mut Ui, out: &Arc<Output>, path: &Path) {
         let last_cycle = out
             .steps
             .iter()
@@ -339,7 +423,7 @@ impl View {
                 (Page::Overview, "Overview", 1),
                 (Page::Geometry, "Steps", out.steps.len()),
                 (Page::Scf, "SCF", out.scf.len()),
-                (Page::Frequencies, "Frequencies", out.spectra.len()),
+                (Page::Frequencies, "Frequencies", self.analysis_count(out)),
                 (Page::Messages, "Messages", out.diagnostics.len()),
                 (Page::Source, "Source", out.sections.len()),
             ] {
@@ -363,7 +447,7 @@ impl View {
             Page::Overview => self.overview(ui, out),
             Page::Geometry => self.geometry(ui, out),
             Page::Scf => self.scf(ui, out),
-            Page::Frequencies => self.frequencies(ui, out),
+            Page::Frequencies => self.frequencies(ui, out, path),
             Page::Messages => self.messages(ui, out),
             Page::Source => {
                 if self.source.show(ui, out) {
@@ -446,39 +530,40 @@ impl View {
                     });
                 }
 
+                if !self.companions.is_empty()
+                    && ui.button("View vibrations from companion files").clicked()
+                {
+                    self.spectrum = self.companions.len() - 1;
+                    self.page = Page::Frequencies;
+                }
                 if let Some(spec) = out.spectra.last() {
                     ui.horizontal_wrapped(|ui| {
                         let imaginary = spec.modes.iter().filter(|m| m.data.imaginary).count();
                         let label = format!(
-                            "{} nonzero modes  ·  {imaginary} imaginary",
+                            "View vibrations  ·  {} nonzero modes  ·  {imaginary} imaginary",
                             spec.modes.len()
                         );
                         if ui.button(label).clicked() {
-                            self.spectrum = out.spectra.len() - 1;
-                            self.mode = 0;
-                            self.center_row = true;
+                            self.spectrum = self.analysis_count(out) - 1;
+                            self.player.requested = None;
                             self.page = Page::Frequencies;
                         }
                         if spec.partial {
                             ui.colored_label(COLOR_AMBER, "Partial Hessian");
                         }
-                        for (i, m) in spec
-                            .modes
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, m)| m.data.imaginary)
-                            .take(5)
-                        {
+                        for m in spec.modes.iter().filter(|m| m.data.imaginary).take(5) {
                             if ui
                                 .link(
-                                    RichText::new(format!("{:.2} cm⁻¹", m.data.frequency_cm1))
-                                        .color(COLOR_AMBER),
+                                    RichText::new(format!(
+                                        "{:.2}i cm^-1",
+                                        m.data.frequency_cm1.abs()
+                                    ))
+                                    .color(COLOR_AMBER),
                                 )
                                 .clicked()
                             {
-                                self.spectrum = out.spectra.len() - 1;
-                                self.mode = i;
-                                self.center_row = true;
+                                self.spectrum = self.analysis_count(out) - 1;
+                                self.player.requested = Some(m.data.mode);
                                 self.page = Page::Frequencies;
                             }
                         }
@@ -733,134 +818,60 @@ impl View {
         );
     }
 
-    fn frequencies(&mut self, ui: &mut Ui, out: &Output) {
-        if navigate(ui, "Analysis", &mut self.spectrum, out.spectra.len()) {
-            self.mode = 0;
-            self.center_row = true;
+    fn analysis_count(&self, out: &Output) -> usize {
+        self.companions.len() + out.spectra.len()
+    }
+
+    fn frequencies(&mut self, ui: &mut Ui, out: &Arc<Output>, path: &Path) {
+        let count = self.analysis_count(out);
+        if navigate(ui, "Analysis", &mut self.spectrum, count) {
+            self.player.requested = None;
         }
 
-        let spec = &out.spectra[self.spectrum];
-        let modes = &spec.modes;
+        // Finish the previous read before starting another large matrix.
+        if self.player.index != Some(self.spectrum) && self.player.loading() {
+            ui.spinner();
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+
+        if let Some(file) = self.companions.get(self.spectrum) {
+            if self.player.index != Some(self.spectrum) {
+                self.player.load(file.clone(), None);
+                self.player.index = Some(self.spectrum);
+            }
+
+            ui.weak("Modes from a companion file. Check the geometry before interpreting a saddle point.");
+            self.player.show(ui);
+            return;
+        }
+
+        let i = self.spectrum - self.companions.len();
+        if self.player.index != Some(self.spectrum) {
+            self.player.load(path.to_owned(), Some((out.clone(), i)));
+            self.player.index = Some(self.spectrum);
+        }
+
+        let spec = &out.spectra[i];
         ui.horizontal_wrapped(|ui| {
             self.link(ui, out, spec.line, "Raw frequencies");
             if spec.partial {
                 ui.colored_label(COLOR_AMBER, "Partial Hessian");
             }
-            let imaginary = modes.iter().filter(|m| m.data.imaginary).count();
-            ui.label(format!(
-                "{} nonzero modes  ·  {imaginary} imaginary",
-                modes.len()
-            ));
-            if imaginary > 0 && ui.button("Next imaginary").clicked() {
-                self.mode = (self.mode + 1..modes.len())
-                    .chain(0..=self.mode)
-                    .find(|&i| modes[i].data.imaginary)
-                    .unwrap();
-                self.center_row = true;
-            }
-        });
-        if modes.is_empty() {
-            return;
-        }
-
-        let intensities = modes
-            .iter()
-            .filter_map(|m| Some([m.data.frequency_cm1, m.data.ir_intensity_km_mol?]));
-        let spectrum = PlotPoints::from_iter(intensities);
-        if !spectrum.is_empty() {
-            chart("Frequency (cm⁻¹)", "IR (km/mol)", ui)
-                .include_y(0.)
-                .show(ui, |plot| {
-                    plot.points(
-                        Points::new("IR", spectrum)
-                            .stems(0.)
-                            .radius(1.8)
-                            .color(COLOR_HIGHLIGHT),
-                    );
-                    let mode = &modes[self.mode].data;
-                    if let Some(ir) = mode.ir_intensity_km_mol {
-                        plot.points(
-                            Points::new("Selected", vec![[mode.frequency_cm1, ir]])
-                                .stems(0.)
-                                .radius(5.)
-                                .color(COLOR_ACTION),
-                        );
-                    }
-
-                    if plot.response().clicked()
-                        && let Some(pos) = plot.pointer_coordinate()
-                    {
-                        let distance = |m: &Mode| (m.data.frequency_cm1 - pos.x).abs();
-                        if let Some((i, _)) = modes
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, m)| m.ir_line.is_some())
-                            .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
-                        {
-                            self.mode = i;
-                            self.center_row = true;
-                        }
-                    }
-                });
-        }
-
-        self.center_row |= navigate(ui, "Row", &mut self.mode, modes.len());
-        let current = &modes[self.mode];
-        ui.horizontal_wrapped(|ui| {
-            self.link(ui, out, current.line, format!("Mode {}", current.data.mode));
-            ui.colored_label(
-                if current.data.imaginary {
-                    COLOR_AMBER
-                } else {
-                    COLOR_ACTION
-                },
-                format!("{:.2} cm⁻¹", current.data.frequency_cm1),
-            );
-            if let Some(line) = current.ir_line {
-                self.link(
-                    ui,
-                    out,
-                    line,
-                    format!(
-                        "IR   {:.2} km/mol",
-                        current.data.ir_intensity_km_mol.unwrap()
-                    ),
-                );
-            }
-            if let Some(line) = current.vectors {
-                self.link(ui, out, line, "Displacement columns");
-            }
-        });
-        ui.separator();
-        ui.monospace(format!(
-            "{:>7}   {:>18}   {:>15}",
-            "Mode", "Frequency (cm⁻¹)", "IR (km/mol)"
-        ));
-        table(
-            ui,
-            "modes",
-            modes.len(),
-            self.mode,
-            &mut self.center_row,
-            |ui, i| {
-                let m = &modes[i].data;
-                let ir = m
-                    .ir_intensity_km_mol
-                    .map_or_else(|| "—".into(), |v| format!("{v:.2}"));
-                let text = format!("{:>7}   {:>18.2}   {ir:>15}", m.mode, m.frequency_cm1);
-                let label = if m.imaginary {
-                    RichText::new(format!("{text}   imaginary")).color(COLOR_AMBER)
-                } else {
-                    RichText::new(text)
-                };
-                if ui
-                    .selectable_label(i == self.mode, label.monospace())
-                    .clicked()
-                {
-                    self.mode = i;
+            if let Some(id) = self.player.selected_number()
+                && let Some(m) = spec.modes.iter().find(|m| m.data.mode == id)
+            {
+                self.link(ui, out, m.line, format!("Mode {id}"));
+                if let Some(line) = m.ir_line {
+                    self.link(ui, out, line, "IR intensity");
                 }
-            },
-        );
+                if let Some(line) = m.vectors {
+                    self.link(ui, out, line, "Displacement columns");
+                }
+            }
+        });
+
+        self.player.show(ui);
     }
 
     fn messages(&mut self, ui: &mut Ui, out: &Output) {
