@@ -8,9 +8,9 @@ use na_seq::Element;
 use super::{Placement, RigidFit};
 
 pub(super) struct Hinge {
-    axis: [usize; 2],
-    moving: Vec<usize>,
-    ring: bool,
+    pub(super) axis: [usize; 2],
+    pub(super) moving: Vec<usize>,
+    pub(super) ring: bool,
     rigid_dihedrals: Vec<([usize; 4], f64)>,
 }
 

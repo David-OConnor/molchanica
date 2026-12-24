@@ -38,13 +38,12 @@ pub enum Tool {
     /// g-xTB's release: a modified xtb, also named `xtb`, installed beside xTB.
     Gxtb,
     Gemmi,
-    /// RustiQ's Hartree–Fock and MP2, compiled in. Not in [`Self::ALL`]: there is nothing to
-    /// install or probe.
+    #[cfg(feature = "rustiq")]
+    /// Built-in RustiQ HF and MP2.
     RustIq,
-    /// Hartree's HF, DFT, MP2, and coupled cluster, compiled in. Not in [`Self::ALL`], as with
-    /// [`Self::RustIq`].
+    /// Built-in Hartree HF, DFT, MP2, and coupled cluster.
     Hartree,
-    /// axtb's GFN2-xTB, compiled in. Not in [`Self::ALL`], as with [`Self::RustIq`].
+    /// Built-in axtb GFN2-xTB.
     Axtb,
     #[cfg(cuest)]
     Cuest,
@@ -186,6 +185,7 @@ struct LibraryInfo {
     license_details: &'static str,
 }
 
+#[cfg(feature = "rustiq")]
 const RUSTIQ: LibraryInfo = LibraryInfo {
     name: "RustiQ",
     summary: "Hartree–Fock and MP2, in Rust. Built in; experimental.",
@@ -237,6 +237,7 @@ const CUEST: LibraryInfo = LibraryInfo {
 impl ToolSpec {
     fn library(&self) -> Option<&'static LibraryInfo> {
         match self.tool {
+            #[cfg(feature = "rustiq")]
             Tool::RustIq => Some(&RUSTIQ),
             Tool::Hartree => Some(&HARTREE),
             Tool::Axtb => Some(&AXTB),
@@ -806,7 +807,7 @@ pub static REGISTRY: &[ToolSpec] = &[
         version_marker: "GEMMI library",
         slow_probe: false,
     },
-    // HF and MP2 in the quantum chemistry window; see `quantum_chem_native::rustiq`.
+    #[cfg(feature = "rustiq")]
     ToolSpec {
         tool: Tool::RustIq,
         catalog_slug: "rustiq",

@@ -9,6 +9,7 @@ use na_seq::Element;
 use crate::superposition::fit_rotation;
 
 mod conformation;
+pub(crate) mod pocket;
 
 struct Site {
     index: usize,

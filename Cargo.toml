@@ -39,27 +39,20 @@ mol_defs = { version = "0.1.1", features = ["render"] }
 #adme = { path = "../adme", optional = true }
 #synthesis = { path = "../synthesis", optional = true }
 
-# For RustiQ: its runfiles are TOML, its MP2 memory limit a byte size, and its basis sets are
-# downloaded from the Basis Set Exchange. All three are already in the dependency tree.
-toml = "1.1"
-bytesize = "2.7"
+# Molecule database downloads and RustiQ basis sets.
 ureq = "3.6"
 
 
 # Rust-native quantum chemistry libraries here
-# Native HF, DFT, MP2, and coupled cluster, for the quantum chemistry window.
+# Native HF, DFT, MP2, and coupled cluster. We also use its gaussian wave functions for our native
+# cuEST-based implementation.
 hartree = "0.2.3"
 
+# todo: Consider removing rustiq; not in a usable state, and vibe-coded.
 # Native Hartree–Fock and MP2, for the quantum chemistry window.
-# Temporarily testing cooperative cancellation from RustiQ's develop branch.
-#rustiq-chem-core = "=0.1.0-beta.2"
-rustiq-chem-core = { git = "https://github.com/mveril/RustiQ", branch = "develop" }
-
-## Experimental / no crate yet. GPU-enabled alternative to axtb (And xTB)
-# Not ready yet; wait for a release
-#tb = { git = "https://github.com/atomag/tb.rs/" }
-
-# todo: Consider also tblite??
+rustiq-chem-core = { version = "=0.1.0-beta.2", optional = true }
+toml = { version = "1.1", optional = true }
+bytesize = { version = "2.7", optional = true }
 
 # Shared updater for the About popup, without the optional `gui` feature.
 software_manager = "0.1.2"
@@ -134,12 +127,14 @@ winresource = "0.1"
 #default = ["cuda", "synthesis", "adme"]
 default = ["cuda"]
 
-#cuda = ["cuda_setup", "cudarc", "lin_alg/cuda", "dynamics/cuda", "dynamics/vkfft", "ewald/vkfft"]
-cuda = ["cuda_setup", "cudarc", "nvml-wrapper", "lin_alg/cuda", "dynamics/cuda", "dynamics/cufft", "ewald/cufft", "dep:libloading", "dep:faer"]
+cuda = ["cuda_setup", "cudarc", "nvml-wrapper", "lin_alg/cuda", "dynamics/cuda", "dynamics/cufft", "ewald/cufft", "libloading", "faer"]
 
 # `adme` and `synthesis` features are implicit, from their optional deps above. We still feature-gate
 # code out based on them, but can't include them here as they're not published.
 sonification = ["rodio"]
+
+# todo: Remove A/R
+rustiq = ["dep:rustiq-chem-core", "dep:toml", "dep:bytesize"]
 
 [lints.rust]
 # Declares the `adme` and `synthesis` features while their deps are commented out.

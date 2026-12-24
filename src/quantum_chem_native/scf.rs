@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, io};
+use std::{collections::VecDeque, fmt, io};
 
 use faer::{Col, Mat, Side, linalg::solvers::Solve};
 use serde::Serialize;
@@ -15,7 +15,7 @@ const RESIDUAL_TOLERANCE: f64 = 1e-6;
 #[derive(Debug)]
 struct Unconverged(u32);
 
-impl std::fmt::Display for Unconverged {
+impl fmt::Display for Unconverged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "SCF did not converge in {} iterations.", self.0)
     }

@@ -47,7 +47,7 @@ pub(crate) fn matches_rows(inputs: &[Source], rows: &str) -> bool {
         return false;
     }
 
-    let Some(atoms) = crate::quantum_chem::orca::geometry_atoms(rows) else {
+    let Some(atoms) = crate::quantum_chem::input_geometry::geometry_atoms(rows) else {
         return false;
     };
     let mut atoms = atoms.into_iter();

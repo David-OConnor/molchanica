@@ -3,7 +3,10 @@
 use egui::{Id, TextEdit, Ui};
 
 use super::{ChoiceItem, Dropdown};
-use crate::quantum_chem::{axtb_qc::AxtbMethod, rustiq::RustiqMethod, xtb_qc::XtbMethod};
+use crate::quantum_chem::{axtb_qc::AxtbMethod, xtb_qc::XtbMethod};
+
+#[cfg(feature = "rustiq")]
+use crate::quantum_chem::rustiq::RustiqMethod;
 
 const GROUPS: &[&str] = &[
     "Composite (built-in basis)",
@@ -151,6 +154,7 @@ macro_rules! keyword_method {
 
 keyword_method!(XtbMethod);
 keyword_method!(AxtbMethod);
+#[cfg(feature = "rustiq")]
 keyword_method!(RustiqMethod);
 
 pub(super) fn keyword<C: ChoiceItem + Copy>(ui: &mut Ui, choices: &[C], current: &mut C) {

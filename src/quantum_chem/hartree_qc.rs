@@ -28,13 +28,13 @@ use na_seq::Element;
 use serde_json::{Value, json};
 
 use crate::{
-    external_tools::{RunControl, shared_adapter::AdapterResult},
+    external_tools::{
+        RunControl,
+        shared_adapter::{AdapterResult, collect_files},
+    },
     quantum_chem::{
-        orca::{
-            Choice, MolTarget, collect_files, create_results_dir, electron_count, keyword_enum,
-            overridden,
-        },
-        runs, xtb_qc,
+        Choice, electron_count, input_geometry, keyword_enum, overridden,
+        runs::{self, MolTarget, create_results_dir},
     },
 };
 
@@ -670,7 +670,7 @@ impl HartreeParams {
         format!(
             "# Equivalent hartree CLI command\n{}\n\n# {GEOMETRY}\n{}",
             self.commands().join("\n"),
-            xtb_qc::xyz(&self.geometry, title, max_atoms),
+            input_geometry::xyz(&self.geometry, title, max_atoms),
         )
     }
 
@@ -778,17 +778,12 @@ pub struct HartreeJob {
 impl HartreeJob {
     /// `target`: the molecule the geometry came from, if it still matches it.
     pub fn new(params: &HartreeParams, title: &str, target: Option<MolTarget>) -> io::Result<Self> {
-        if xtb_qc::geometry_rows(&params.geometry).next().is_none() {
-            return Err(io::Error::other("Enter a geometry."));
-        }
-        if let Some(error) = xtb_qc::geometry_error(&params.geometry) {
-            return Err(io::Error::other(error));
-        }
+        let xyz = input_geometry::checked_xyz(&params.geometry, title)?;
 
         let resolved = params.resolve().map_err(io::Error::other)?;
         let job = Self {
             params: params.clone(),
-            xyz: xtb_qc::xyz(&params.geometry, title, usize::MAX),
+            xyz,
             target,
             inputs: Default::default(),
             activity: format!("{} of {title}", resolved.label),

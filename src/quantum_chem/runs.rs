@@ -5,17 +5,18 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use bio_apis::athanortools;
 use chrono::{DateTime, Local};
+use mol_defs::molecules::MolType;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::orca::{MolTarget, collect_files};
 use crate::external_tools::{
     Tool, process_executables_dir,
+    registry::REGISTRY,
     shared_adapter::{self, AdapterResult},
 };
 
@@ -32,9 +33,12 @@ const REMOTE: &str = "remote";
 /// How far above a chosen file or folder its run is looked for.
 const MAX_DEPTH: usize = 6;
 
-/// Files a native backend writes as its run starts.
-const INPUT_FILES: [&str; 8] = [
+/// Files written when a run starts.
+const INPUT_FILES: &[&str] = &[
+    FORM_FILE,
+    SUBMITTED_FILE,
     "input.inp",
+    #[cfg(feature = "rustiq")]
     "calculation.toml",
     "geometry.xyz",
     "molecule.xyz",
@@ -46,6 +50,73 @@ const INPUT_FILES: [&str; 8] = [
 
 /// How many runs the dropdown lists.
 const MAX_RUNS: usize = 40;
+
+/// The molecule a run was made from, to apply its results to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MolTarget {
+    pub mol_type: MolType,
+    pub index: usize,
+    /// Confirms the molecule at `index` is still the one the run was for.
+    pub ident: String,
+    pub atom_count: usize,
+    pub atom_ids: Vec<(u32, u8)>,
+}
+
+impl MolTarget {
+    pub fn to_json(&self) -> Value {
+        let mol_type = match self.mol_type {
+            MolType::Peptide => "peptide",
+            MolType::Ligand => "ligand",
+            MolType::NucleicAcid => "nucleic_acid",
+            MolType::Lipid => "lipid",
+            MolType::Pocket => "pocket",
+            MolType::Water => "water",
+        };
+
+        json!({
+            "mol_type": mol_type,
+            "index": self.index,
+            "ident": self.ident,
+            "atom_count": self.atom_count,
+            "atom_ids": self.atom_ids,
+        })
+    }
+
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let mol_type = match value["mol_type"].as_str()? {
+            "peptide" => MolType::Peptide,
+            "ligand" => MolType::Ligand,
+            "nucleic_acid" => MolType::NucleicAcid,
+            "lipid" => MolType::Lipid,
+            "pocket" => MolType::Pocket,
+            _ => return None,
+        };
+
+        Some(Self {
+            mol_type,
+            index: value["index"].as_u64()? as usize,
+            ident: value["ident"].as_str()?.to_owned(),
+            atom_count: value["atom_count"].as_u64()? as usize,
+            atom_ids: serde_json::from_value(value["atom_ids"].clone()).unwrap_or_default(),
+        })
+    }
+}
+
+/// `<process_executables>/results/<slug>/<timestamp>-<pid>`, created fresh.
+pub(crate) fn create_results_dir(slug: &str) -> io::Result<PathBuf> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let directory = process_executables_dir()?
+        .join("results")
+        .join(slug)
+        .join(format!("{stamp}-{}", std::process::id()));
+
+    fs::create_dir_all(&directory)?;
+
+    Ok(directory)
+}
 
 pub struct RecentRun {
     pub directory: PathBuf,
@@ -201,20 +272,10 @@ fn entry(stamp: u64, tool: Tool, directory: PathBuf) -> Option<RecentRun> {
 
 /// The tool whose runs are kept under `slug`.
 pub fn tool_for_slug(slug: &str) -> Option<Tool> {
-    // Built-in backends aren't in `Tool::ALL`.
-    Tool::ALL
-        .into_iter()
-        .chain([
-            Tool::Axtb,
-            Tool::RustIq,
-            Tool::Hartree,
-            #[cfg(cuest)]
-            Tool::Cuest,
-        ])
-        .find(|tool| {
-            let spec = tool.spec();
-            spec.catalog_slug == slug || spec.adapter_slug() == Some(slug)
-        })
+    REGISTRY
+        .iter()
+        .find(|spec| spec.catalog_slug == slug || spec.adapter_slug() == Some(slug))
+        .map(|spec| spec.tool)
 }
 
 /// A saved run, as found from one of its files or folders.
@@ -262,8 +323,9 @@ pub fn is_run_file(path: &Path) -> bool {
 
     matches!(
         name.as_str(),
-        RESULT_FILE | SUBMITTED_FILE | FORM_FILE | ARCHIVE | "calculation.toml" | "input.toml"
-    ) || name.ends_with(".inp")
+        RESULT_FILE | SUBMITTED_FILE | FORM_FILE | ARCHIVE
+    ) || (cfg!(feature = "rustiq") && matches!(name.as_str(), "calculation.toml" | "input.toml"))
+        || name.ends_with(".inp")
         || name.ends_with(".out")
 }
 
@@ -290,10 +352,7 @@ fn is_run_dir(dir: &Path) -> bool {
         .and_then(|name| name.to_str())
         .and_then(tool_for_slug)
         .is_some();
-    let started = [FORM_FILE, SUBMITTED_FILE]
-        .into_iter()
-        .chain(INPUT_FILES)
-        .any(|name| dir.join(name).is_file());
+    let started = INPUT_FILES.iter().any(|name| dir.join(name).is_file());
 
     in_tool_folder && run_stamp(dir).is_some() && started
 }
@@ -354,6 +413,7 @@ fn run_tool(dir: &Path) -> Option<Tool> {
     if has("input.inp") {
         return Some(Tool::Orca);
     }
+    #[cfg(feature = "rustiq")]
     if has("calculation.toml") || has("rustiq.out") {
         return Some(Tool::RustIq);
     }
@@ -621,7 +681,7 @@ pub(super) fn save_parameter_result(
     mut details: Value,
 ) -> io::Result<AdapterResult> {
     let mut files = Vec::new();
-    collect_files(&directory, &mut files)?;
+    shared_adapter::collect_files(&directory, &mut files)?;
     files.retain(|path| is_output(path));
     files.sort();
 

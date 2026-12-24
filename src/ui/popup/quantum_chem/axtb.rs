@@ -1,6 +1,4 @@
-//! The axtb backend of the quantum chemistry window, for GFN2-xTB and g-xTB: its input form, and
-//! how its results are listed. Runs are in [`crate::quantum_chem::axtb_qc`]; the results summary
-//! is shared with ORCA's.
+//! axtb GFN2-xTB and g-xTB form and results.
 
 use std::path::{Path, PathBuf};
 
@@ -9,28 +7,24 @@ use na_seq::Element;
 use serde_json::Value;
 
 use super::{
-    Dropdown, GeometryFrom, InputPreview, TWO_COLUMN_MIN_WIDTH, input_preview_ui,
-    orca::{
-        GeometryInfo, GeometrySource, GeometrySources, heading, keyword_combo, molecule_heading,
-        molecule_ui,
+    Dropdown, GeometryFrom, InputPreview, TWO_COLUMN_MIN_WIDTH,
+    forms::{
+        GEOMETRY_HELP, GeometryInfo, GeometrySource, GeometrySources, PREVIEW_MAX_ATOMS, heading,
+        keyword_combo, molecule_heading, molecule_ui,
     },
-    rustiq::orbital_energies_ui,
+    input_preview_ui,
+    results::orbital_energies_ui,
     zero_is_default,
 };
 use crate::{
     quantum_chem::{
         axtb_qc::{AxtbConventions, AxtbMethod, AxtbParams, AxtbTask, DOCS, GXTB_DOCS},
-        orca::{MolTarget, geometry_elements},
-        runs::SavedInput,
+        input_geometry::geometry_elements,
+        runs::{MolTarget, SavedInput},
         xtb_qc::{self, GFN_SOLVATIONS, OptLevel, SOLVENTS, XtbSolvation},
     },
     ui::{COLOR_AMBER, popup::flex_lists::PageLists},
 };
-
-/// Atoms beyond this are left out of the preview.
-const PREVIEW_MAX_ATOMS: usize = 300;
-
-const GEOMETRY_HELP: &str = "One atom per row: element, then x, y, z in Å.";
 
 /// The axtb form's state.
 #[derive(Default)]

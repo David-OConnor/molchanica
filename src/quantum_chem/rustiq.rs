@@ -1,6 +1,6 @@
 //! RustiQ's Hartree–Fock and MP2, run in-process: runfiles made from parameters or given as text,
 //! basis sets from the Basis Set Exchange, and results in a kept run folder. The UI is in
-//! `ui::popup::quantum_chem_native::rustiq`.
+//! `ui::popup::quantum_chem::rustiq`.
 //!
 //! [RustiQ manual](https://mveril.github.io/RustiQ/)
 
@@ -16,13 +16,13 @@ use std::{
 };
 
 use bytesize::ByteSize;
+use hartree::core::units::HARTREE_TO_EV;
 use na_seq::Element;
 use rustiq_core::{
     basis::{BasisFile, BasisId},
     calculation::{
-        AnyHfSolution, CalculationBuilder, CalculationError, CalculationEvent,
-        CalculationExecution, ExecutionContext, HfOutcome, MoCoefficients, OrbitalEnergies,
-        PreparedCalculation, Restricted, ScfSetupStep,
+        AnyHfSolution, CalculationBuilder, CalculationEvent, HfOutcome, MoCoefficients,
+        OrbitalEnergies, PreparedCalculation, Restricted, ScfSetupStep,
     },
     config::{
         DensityGuessConfig, DiisSize, DistributionConfig, GuessPerturbationConfig, HfConfig,
@@ -37,13 +37,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    external_tools::{RunControl, paths::require_data_root, shared_adapter::AdapterResult},
+    external_tools::{
+        RunControl,
+        paths::require_data_root,
+        shared_adapter::{AdapterResult, collect_files},
+    },
     quantum_chem::{
-        orca::{
-            Choice, MolTarget, collect_files, create_results_dir, electron_count, keyword_enum,
-            overridden,
-        },
-        runs, xtb_qc,
+        Choice, electron_count, input_geometry, keyword_enum, overridden,
+        runs::{self, MolTarget, create_results_dir},
     },
 };
 
@@ -59,7 +60,6 @@ const SOURCE: &str = "input.toml";
 const OUTPUT: &str = "rustiq.out";
 const MOLDEN: &str = "orbitals.molden";
 
-const EV_PER_HARTREE: f64 = 27.211_386_245_988;
 const MAX_BASIS_BYTES: u64 = 200 * 1024 * 1024;
 
 keyword_enum! {
@@ -695,7 +695,7 @@ fn inline_xyz(text: &str) -> String {
         .is_some_and(|line| line.trim().parse::<usize>().is_ok());
 
     if !complete {
-        return xtb_qc::xyz(text, "Molecule", usize::MAX);
+        return input_geometry::xyz(text, "Molecule", usize::MAX);
     }
 
     let mut xyz = lines.join("\n");
@@ -818,13 +818,13 @@ impl RustiqParams {
         format!(
             "# {RUNFILE}\n{}\n# {GEOMETRY}\n{}",
             self.runfile().to_toml(GEOMETRY),
-            xtb_qc::xyz(&self.geometry, title, max_atoms),
+            input_geometry::xyz(&self.geometry, title, max_atoms),
         )
     }
 
     /// A runfile with the geometry inline, for Enter input.
     pub fn text(&self, title: &str) -> String {
-        let xyz = xtb_qc::xyz(&self.geometry, title, usize::MAX);
+        let xyz = input_geometry::xyz(&self.geometry, title, usize::MAX);
 
         self.runfile().to_toml(&xyz)
     }
@@ -987,19 +987,14 @@ impl RustiqJob {
         title: &str,
         target: Option<MolTarget>,
     ) -> io::Result<Self> {
-        if xtb_qc::geometry_rows(&params.geometry).next().is_none() {
-            return Err(io::Error::other("Enter a geometry."));
-        }
-        if let Some(error) = xtb_qc::geometry_error(&params.geometry) {
-            return Err(io::Error::other(error));
-        }
+        let xyz = input_geometry::checked_xyz(&params.geometry, title)?;
 
         let runfile = params.runfile();
         runfile.settings().map_err(io::Error::other)?;
 
         Ok(Self {
             runfile,
-            xyz: xtb_qc::xyz(&params.geometry, title, usize::MAX),
+            xyz,
             source: None,
             input_mode: "parameters",
             threads: params.threads.max(1) as usize,
@@ -1047,6 +1042,9 @@ impl RustiqJob {
     }
 }
 
+/// Unwind to `compute` when a beta 2 progress callback sees cancellation.
+struct Cancelled;
+
 /// RustiQ's output as it goes: in `rustiq.out`, and the status note.
 struct Progress<'a> {
     log: File,
@@ -1062,6 +1060,10 @@ impl Progress<'_> {
     }
 
     fn event(&mut self, event: CalculationEvent) {
+        if self.control.is_abort_requested() && !matches!(event, CalculationEvent::HfCompleted(_)) {
+            panic::resume_unwind(Box::new(Cancelled));
+        }
+
         match event {
             CalculationEvent::BasisStarted => self.control.set_note("Building the basis"),
             CalculationEvent::BasisReady { basis, elapsed } => self.line(format!(
@@ -1118,11 +1120,6 @@ impl Progress<'_> {
                     scf.total_energy
                 ));
             }
-            CalculationEvent::Mp2Planned(_) => self.control.set_note("MP2"),
-            CalculationEvent::Mp2Completed { result, .. } => self.line(format!(
-                "MP2 correlation energy: {:.12} E_h",
-                result.correlation_energy
-            )),
             _ => {}
         }
     }
@@ -1217,11 +1214,9 @@ fn compute(
     directory: &Path,
     progress: &mut Progress,
 ) -> io::Result<Value> {
-    progress
-        .control
-        .rustiq_token()
-        .check()
-        .map_err(|error| calculation_error(error.into()))?;
+    if progress.control.is_abort_requested() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "Run cancelled"));
+    }
 
     let geometry = Geometry::from_source(GEOMETRY, &job.xyz)
         .map_err(|error| io::Error::other(format!("Invalid geometry: {error}")))?;
@@ -1239,6 +1234,9 @@ fn compute(
 
     match outcome {
         Ok(result) => result,
+        Err(payload) if payload.is::<Cancelled>() => {
+            Err(io::Error::new(io::ErrorKind::Interrupted, "Run cancelled"))
+        }
         Err(payload) => {
             let message = payload
                 .downcast_ref::<&str>()
@@ -1250,14 +1248,6 @@ fn compute(
                 "RustiQ stopped unexpectedly. {message}"
             )))
         }
-    }
-}
-
-fn calculation_error(error: CalculationError) -> io::Error {
-    if error.is_cancelled() {
-        io::Error::new(io::ErrorKind::Interrupted, "Run cancelled")
-    } else {
-        io::Error::other(error.to_string())
     }
 }
 
@@ -1278,42 +1268,46 @@ fn calculate(
     } = settings;
     let error = |error: &dyn std::fmt::Display| io::Error::other(error.to_string());
 
-    let token = progress.control.rustiq_token();
-    let prepare_context = ExecutionContext::builder()
-        .with_token(token)
-        .with_event(|event| progress.event(event))
-        .build();
     let prepared = CalculationBuilder::new(geometry, basis)
         .with_molecule_config(molecule)
         .with_hf(hf)
         .with_integrals(integrals)
         .with_mp2(mp2)
         .with_basis_label(job.runfile.basis.name.clone())
-        .prepare_with_context(prepare_context)
-        .map_err(calculation_error)?;
+        .prepare_with_events(|event| progress.event(event))
+        .map_err(|e| error(&e))?;
 
-    let execute_context = ExecutionContext::builder()
-        .with_token(token)
-        .with_event(|event| progress.event(event))
-        .build();
-    let (hf, mp2, cancelled) = match prepared.execute_with_context(execute_context) {
-        Ok(result) => (result.hf, result.mp2, false),
-        Err(execution) => {
-            let (cause, hf) = execution.into_parts();
-            let Some(hf) = hf else {
-                return Err(calculation_error(cause));
-            };
+    // Keep HF results if MP2 fails or is cancelled.
+    let hf = prepared
+        .run_hf_with_events(|event| progress.event(event))
+        .map_err(|e| error(&e))?;
 
-            let cancelled = cause.is_cancelled();
-            warnings.push(if cancelled {
-                "MP2 cancelled. Completed Hartree–Fock results were kept.".into()
-            } else {
-                cause.to_string()
-            });
+    if mp2.is_none() && progress.control.is_abort_requested() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "Run cancelled"));
+    }
 
-            (hf, None, cancelled)
+    let mut correlation = None;
+    if let (Some(config), Some(solution)) = (mp2, hf.as_converged())
+        && !progress.control.is_abort_requested()
+    {
+        progress.control.set_note("MP2");
+        let result = match solution {
+            AnyHfSolution::Restricted(hf) => hf.mp2(config),
+            AnyHfSolution::Unrestricted(hf) => hf.mp2(config),
+            _ => return Err(io::Error::other("Unsupported HF reference for MP2.")),
+        };
+
+        match result {
+            Ok(result) => correlation = Some(result.correlation_energy),
+            Err(error) => warnings.push(error.to_string()),
         }
-    };
+    }
+
+    let cancelled = mp2.is_some() && progress.control.is_abort_requested();
+    if cancelled {
+        correlation = None;
+        warnings.push("MP2 cancelled. Completed Hartree–Fock results were kept.".into());
+    }
 
     let scf = &hf.summary().scf;
     if !hf.is_converged() {
@@ -1325,12 +1319,11 @@ fn calculate(
     }
 
     let reference = hf.method().to_string();
-    let method = match &mp2 {
+    let method = match correlation {
         Some(_) if reference == "UHF" => "UMP2".to_owned(),
         Some(_) => "MP2".to_owned(),
         None => reference,
     };
-    let correlation = mp2.as_ref().map(|mp2| mp2.correlation_energy);
     let energy = scf.total_energy + correlation.unwrap_or_default();
     let charge = job.runfile.molecule.charge;
     let multiplicity = job.runfile.molecule.multiplicity;
@@ -1356,6 +1349,7 @@ fn calculate(
     }
     if let Some(correlation) = correlation {
         details["mp2_correlation_hartree"] = json!(correlation);
+        progress.line(format!("MP2 correlation energy: {correlation:.12} E_h"));
         progress.line(format!("MP2 total energy: {energy:.12} E_h"));
     }
     if let Some(spin) = &scf.spin {
@@ -1466,7 +1460,7 @@ fn frontier_orbitals(channels: &[Channel]) -> Option<(f64, f64)> {
         .filter_map(|channel| channel.energies.as_slice().get(channel.occupied).copied())
         .reduce(f64::min)?;
 
-    Some((homo * EV_PER_HARTREE, lumo * EV_PER_HARTREE))
+    Some((homo * HARTREE_TO_EV, lumo * HARTREE_TO_EV))
 }
 
 fn orbital_energies(channels: &[Channel]) -> Value {

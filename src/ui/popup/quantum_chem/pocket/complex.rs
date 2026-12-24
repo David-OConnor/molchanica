@@ -94,11 +94,11 @@ fn reference_filter(p: &MoleculePeptide) -> impl FnMut(&Target) -> bool + '_ {
 
 #[derive(Default)]
 pub(super) struct Placement {
-    slot: usize,
-    target: Option<Target>,
-    placed: bool,
+    pub(super) slot: usize,
+    pub(super) target: Option<Target>,
+    pub(super) placed: bool,
     search: String,
-    omitted: Vec<Target>,
+    pub(super) omitted: Vec<Target>,
 }
 
 fn ligand_name(state: &State, i: usize) -> String {
@@ -230,6 +230,7 @@ impl Window {
 
         if protein != self.protein {
             self.placement = Placement::default();
+            self.sterics = Default::default();
             self.settings.include.clear();
             self.settings.exclude.clear();
             self.settings.quantum.clear();
@@ -294,6 +295,7 @@ impl Window {
         }
 
         if previous != self.ligands {
+            self.sterics = Default::default();
             self.comparison = None;
             self.placement.placed = false;
             self.placement.slot = self
@@ -368,6 +370,7 @@ impl Window {
                 redraw,
                 ui,
             );
+            self.steric_controls(state, scene, updates, redraw, ui);
         }
 
         ui.horizontal_wrapped(|ui| {

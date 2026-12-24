@@ -7,13 +7,13 @@ use serde_json::Value;
 
 use super::{
     ChoiceItem, Dropdown, GeometryFrom,
-    orca::{GeometryInfo, GeometrySource, GeometrySources, molecule_heading, molecule_ui},
-    rustiq::orbital_energies_ui,
+    forms::{GeometryInfo, GeometrySource, GeometrySources, molecule_heading, molecule_ui},
+    results::orbital_energies_ui,
 };
 use crate::{
     quantum_chem::{
         cuest::{GRADIENT, LAST, MOLDEN, OPTIMIZED, OUTPUT, Params, TRAJECTORY, Task},
-        orca::geometry_elements,
+        input_geometry::geometry_elements,
         runs::SavedInput,
     },
     quantum_chem_native::{Basis, Grid, Method, Solvation},
@@ -189,20 +189,16 @@ fn settings_ui(params: &mut Params, ui: &mut Ui) {
             ui.end_row();
         }
 
-        let previous = settings.method;
         ui.label("Method");
         ui.horizontal(|ui| {
             if let Some(&method) =
-                Dropdown::Method.show(ui, "functional", Method::ALL, previous.name(), false)
+                Dropdown::Method.show(ui, "functional", Method::ALL, settings.method.name(), false)
             {
                 settings.method = method;
             }
         });
         ui.end_row();
 
-        if settings.method != previous && settings.method.range_separated() {
-            settings.density_fitting = false;
-        }
         if settings.method.vv10() {
             ui.label("Nonlocal XC");
             ui.label("Self-consistent VV10")
@@ -236,6 +232,22 @@ fn settings_ui(params: &mut Params, ui: &mut Ui) {
                 Basis::name,
             );
         }
+
+        if settings.fitting_basis().is_some() {
+            let hint = if settings.method.range_separated() {
+                "Programs can fit range-separated exchange differently. Uncheck for direct comparisons."
+            } else {
+                "Fit Coulomb and applicable exchange integrals. Uncheck for direct integrals."
+            };
+
+            ui.checkbox(&mut settings.density_fitting, "Density fitting")
+                .on_hover_text(hint);
+        } else {
+            ui.add_enabled(false, egui::Checkbox::new(&mut false, "Density fitting"))
+                .on_disabled_hover_text("No fitting basis is available for this basis set.");
+        }
+        ui.weak(settings.auxiliary_basis().unwrap_or("Direct integrals"));
+        ui.end_row();
 
         ui.label("Implicit solvent");
         choice(
@@ -277,9 +289,7 @@ fn settings_ui(params: &mut Params, ui: &mut Ui) {
         let dft = settings.method != Method::Rhf;
         ui.label("Presets");
         ui.horizontal(|ui| {
-            let interactive = if settings.method.range_separated() {
-                "Medium grid, angular pruning and direct integrals for range-separated exchange."
-            } else if dft {
+            let interactive = if dft {
                 "Medium grid, angular pruning and density fitting where available."
             } else {
                 "Density fitting where available."
@@ -297,21 +307,6 @@ fn settings_ui(params: &mut Params, ui: &mut Ui) {
                 settings.set_reference();
             }
         });
-        ui.end_row();
-
-        ui.label("Density fitting");
-        if let Some(aux) = settings.fitting_basis() {
-            let hint = if settings.method.range_separated() {
-                "Programs can fit range-separated exchange differently. Uncheck for direct comparisons."
-            } else {
-                "Fit Coulomb and applicable exchange integrals. Uncheck for direct integrals."
-            };
-
-            ui.checkbox(&mut settings.density_fitting, aux)
-                .on_hover_text(hint);
-        } else {
-            ui.weak("Direct integrals only");
-        }
         ui.end_row();
 
         if dft {
@@ -341,10 +336,6 @@ fn settings_ui(params: &mut Params, ui: &mut Ui) {
         ui.add(DragValue::new(&mut settings.max_iterations).range(2..=1000));
         ui.end_row();
     });
-
-    if settings.method.range_separated() && settings.auxiliary_basis().is_some() {
-        ui.colored_label(COLOR_AMBER, "Range-separated fitting can shift energies and gradients. Use direct integrals for comparison.");
-    }
 }
 
 pub(in crate::ui::popup) fn output_name(path: &Path) -> Option<&'static str> {

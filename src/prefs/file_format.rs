@@ -234,6 +234,7 @@ impl PrefsByte for Option<Tool> {
             Some(Tool::PyScf) => 2,
             Some(Tool::Orca) => 3,
             Some(Tool::Xtb) => 4,
+            #[cfg(feature = "rustiq")]
             Some(Tool::RustIq) => 5,
             Some(Tool::Hartree) => 6,
             Some(Tool::Axtb) => 7,
@@ -250,6 +251,7 @@ impl PrefsByte for Option<Tool> {
             2 => Some(Tool::PyScf),
             3 => Some(Tool::Orca),
             4 => Some(Tool::Xtb),
+            #[cfg(feature = "rustiq")]
             5 => Some(Tool::RustIq),
             6 => Some(Tool::Hartree),
             7 => Some(Tool::Axtb),

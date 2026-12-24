@@ -5,6 +5,7 @@ mod complex;
 pub(in crate::ui::popup) mod progress;
 mod regions;
 mod results;
+mod sterics;
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -26,7 +27,7 @@ use crate::{
     external_tools::Tool,
     quantum_chem::{
         atom_order,
-        orca::OrcaParams,
+        orca::{MAX_SCAN_COORDS, OrcaParams},
         pocket::{self, Change, Method, Model, Prepared, Report, Request, Settings, Site, Until},
     },
     selection::Selection,
@@ -60,6 +61,49 @@ struct Review {
     model: Model,
     preview: String,
     mm_charge: Option<f64>,
+}
+
+enum Comparison {
+    Applied(usize),
+    Choose(Vec<Suggestion>),
+    Error(String),
+}
+
+struct Suggestion {
+    reactant: [Site; 2],
+    product: [Site; 2],
+    forming: bool,
+    start: f64,
+    product_distance: Option<f64>,
+    selected: bool,
+}
+
+impl Suggestion {
+    fn into_draft(self, state: &State, reactants: &[usize], coupled: bool) -> ChangeDraft {
+        let mut target = self.product_distance;
+
+        // Limit distant heavy-atom contacts only when the chosen step also forms a bond.
+        if coupled
+            && !self.forming
+            && let Some(d) = target
+            && let [Some(x), Some(y)] = self.reactant.map(|s| site_element(state, reactants, s))
+            && [x, y]
+                .iter()
+                .all(|e| *e != Element::Hydrogen && e.covalent_radius() > 0.)
+        {
+            let limit = 2. * (x.covalent_radius() + y.covalent_radius());
+            if d > limit {
+                target = Some(crate::quantum_chem::orca::round_to(limit, 2));
+            }
+        }
+
+        ChangeDraft {
+            pair: self.reactant.map(Some),
+            forming: self.forming,
+            end: target.map(|d| d.to_string()).unwrap_or_default(),
+            product_distance: self.product_distance,
+        }
+    }
 }
 
 /// Atom picks and distances can be incomplete until review.
@@ -142,8 +186,9 @@ pub(in crate::ui::popup) struct Window {
     protein: usize,
     ligands: Vec<usize>,
     products: Vec<usize>,
-    comparison: Option<Result<usize, String>>,
+    comparison: Option<Comparison>,
     placement: complex::Placement,
+    sterics: sterics::Panel,
     catalytic: catalytic::Controls,
     initialized: bool,
     settings: Settings,
@@ -203,12 +248,14 @@ impl Window {
         self.manual_electronic.qm = false;
         self.catalytic = Default::default();
         self.placement.clear_target();
+        self.sterics = Default::default();
         self.message.clear();
     }
 
     pub fn use_scene(&mut self) {
         self.run_name.clear();
         self.placement = complex::Placement::default();
+        self.sterics = Default::default();
         self.visible = true;
         self.report = None;
         self.review = None;
@@ -437,29 +484,196 @@ impl Window {
 
         if ui
             .button(RichText::new(label).color(COLOR_HIGHLIGHT))
-            .on_hover_text("Match atoms and replace the rows below with suggested bond changes.")
+            .on_hover_text(
+                "Match atoms and suggest scan rows. If there are too many, choose a subset first.",
+            )
             .clicked()
         {
-            let result = propose(state, &self.ligands, &self.products, heavy_only);
-            self.comparison = Some(result.map(|changes| {
-                self.message.clear();
-                self.changes = changes;
+            self.message.clear();
 
-                self.changes.len()
-            }));
+            match propose(state, &self.ligands, &self.products, heavy_only) {
+                Ok(changes) if changes.len() > MAX_SCAN_COORDS => {
+                    self.comparison = Some(Comparison::Choose(changes));
+                }
+                Ok(changes) => self.apply_suggestions(state, changes),
+                Err(message) => self.comparison = Some(Comparison::Error(message)),
+            }
         }
 
         match &self.comparison {
-            Some(Ok(n)) => {
+            Some(Comparison::Applied(n)) => {
                 let noun = if *n == 1 { "change" } else { "changes" };
                 ui.colored_label(COLOR_ACTIVE, format!(
                     "Suggested {n} bond {noun}. Review the atom pairs and target distances below."
                 ));
             }
-            Some(Err(message)) => {
+            Some(Comparison::Error(message)) => {
                 ui.colored_label(COLOR_AMBER, message);
             }
-            None => (),
+            _ => (),
+        }
+    }
+
+    fn apply_suggestions(&mut self, state: &State, changes: Vec<Suggestion>) {
+        let coupled = changes.iter().any(|c| c.forming);
+
+        self.changes = changes
+            .into_iter()
+            .map(|c| c.into_draft(state, &self.ligands, coupled))
+            .collect();
+        self.comparison = Some(Comparison::Applied(self.changes.len()));
+    }
+
+    fn choose_changes(&mut self, state: &State, ui: &mut Ui) {
+        let Some(Comparison::Choose(changes)) = &mut self.comparison else {
+            return;
+        };
+
+        ui.label(format!(
+            "Found {} bond changes. Choose 1–{MAX_SCAN_COORDS} for this step, then edit the scan targets.",
+            changes.len()
+        ));
+
+        let pair = |sites: [Site; 2], molecules: &[usize]| {
+            let [a, b] = sites.map(|site| site_name(state, molecules, site, molecules.len() > 1));
+
+            format!("{a} – {b}")
+        };
+
+        let mut count = changes.iter().filter(|c| c.selected).count();
+        egui::ScrollArea::both()
+            .id_salt("bond_suggestions")
+            .max_height(240.)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                egui::Grid::new("bond_choices")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.strong("Change");
+                        ui.strong("Reactant atoms");
+                        ui.strong("Start").on_hover_text(
+                            "Distance when the atoms were matched, before relaxation.",
+                        );
+                        ui.strong("Product atoms").on_hover_text(
+                            "The number before · is the product number shown above.",
+                        );
+                        ui.strong("Product distance");
+                        ui.end_row();
+
+                        for c in changes.iter_mut() {
+                            let action = if c.forming { "Form" } else { "Break" };
+                            let enabled = c.selected || count < MAX_SCAN_COORDS;
+                            if ui
+                                .add_enabled(enabled, egui::Checkbox::new(&mut c.selected, action))
+                                .on_disabled_hover_text("Uncheck another change first.")
+                                .changed()
+                            {
+                                if c.selected {
+                                    count += 1;
+                                } else {
+                                    count -= 1;
+                                }
+                            }
+
+                            ui.label(pair(c.reactant, &self.ligands));
+                            ui.label(format!("{:.3} Å", c.start));
+                            ui.label(pair(c.product, &self.products));
+                            if let Some(d) = c.product_distance {
+                                ui.label(format!("{d:.3} Å"));
+                            } else if c.product[0].ligand != c.product[1].ligand {
+                                ui.weak("Separate products");
+                            } else {
+                                ui.weak("Unavailable");
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+
+        let picks = changes
+            .iter()
+            .filter(|c| c.selected)
+            .map(|c| (c.forming, c.reactant.map(Some)));
+        if let Some([released, attached]) = different_hydrogens(state, &self.ligands, picks) {
+            let name = |site| site_name(state, &self.ligands, site, self.ligands.len() > 1);
+            ui.colored_label(
+                COLOR_AMBER,
+                format!(
+                    "Break uses {} and Form uses {}. For one H transfer, match them in the editor.",
+                    name(released),
+                    name(attached)
+                ),
+            );
+        }
+
+        let (apply, cancel) = ui
+            .horizontal_wrapped(|ui| {
+                ui.label(format!("{count} / {MAX_SCAN_COORDS} selected"));
+                let label = if self.changes.is_empty() {
+                    "Use selected changes"
+                } else {
+                    "Replace rows with selection"
+                };
+
+                let apply = ui
+                    .add_enabled(
+                        count > 0,
+                        egui::Button::new(RichText::new(label).color(COLOR_ACTION)),
+                    )
+                    .clicked();
+
+                (apply, ui.button("Cancel").clicked())
+            })
+            .inner;
+
+        if apply {
+            changes.retain(|c| c.selected);
+            let selected = std::mem::take(changes);
+            self.apply_suggestions(state, selected);
+        } else if cancel {
+            self.comparison = None;
+        }
+    }
+
+    fn check_hydrogen_transfer(&mut self, state: &State, ui: &mut Ui) {
+        let pairs = self.changes.iter().map(|c| (c.forming, c.pair));
+        let Some([released, attached]) = different_hydrogens(state, &self.ligands, pairs) else {
+            return;
+        };
+
+        let name = |site| site_name(state, &self.ligands, site, self.ligands.len() > 1);
+        let use_released = ui
+            .horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    COLOR_AMBER,
+                    format!(
+                        "Break uses {} and Form uses {}. Transferring one hydrogen?",
+                        name(released),
+                        name(attached)
+                    ),
+                );
+
+                ui.small_button(format!("Use {} for Form", name(released)))
+                    .on_hover_text(
+                        "Use the released H in both rows. Clears both H targets for review.",
+                    )
+                    .clicked()
+            })
+            .inner;
+
+        if use_released {
+            for c in &mut self.changes {
+                if let Some(i) = c.pair.iter().position(|&s| s == Some(attached)) {
+                    c.pair[i] = Some(released);
+                }
+
+                if c.pair.contains(&Some(released)) {
+                    c.product_distance = None;
+                    c.end.clear();
+                }
+            }
+
+            self.comparison = None;
         }
     }
 
@@ -467,6 +681,11 @@ impl Window {
         if !section_header(ui, "3   Bonds: Breaking and forming", |ui, open| {
             if open && ui.button("Clear").clicked() {
                 self.clear_reaction();
+            }
+
+            if matches!(self.comparison, Some(Comparison::Choose(_))) {
+                ui.colored_label(COLOR_AMBER, "Choose bond changes for this step");
+                return;
             }
 
             let mut bonds = Vec::new();
@@ -503,6 +722,11 @@ impl Window {
             .default_open(true)
             .show(ui, |ui| self.suggest_changes(state, ui));
         ui.add_space(ROW_SPACING);
+
+        if matches!(self.comparison, Some(Comparison::Choose(_))) {
+            self.choose_changes(state, ui);
+            return;
+        }
 
         let picked = selected_sites(state, &self.ligands);
         let mut remove = None;
@@ -608,7 +832,9 @@ impl Window {
             self.comparison = None;
         }
 
-        ui.add_enabled_ui(self.changes.len() < 3, |ui| {
+        self.check_hydrogen_transfer(state, ui);
+
+        ui.add_enabled_ui(self.changes.len() < MAX_SCAN_COORDS, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (forming, label) in [(false, "+ Break bond"), (true, "+ Form bond")] {
                     if ui.button(label).clicked() {
@@ -838,12 +1064,20 @@ impl Window {
         self.electronic_state(state, site.as_ref(), ui);
 
         if ui
-            .button(RichText::new("Prepare and review").color(COLOR_ACTION))
+            .add_enabled(
+                !matches!(self.comparison, Some(Comparison::Choose(_))),
+                egui::Button::new(RichText::new("Prepare and review").color(COLOR_ACTION)),
+            )
+            .on_disabled_hover_text("Use or cancel the suggested changes in section 3 first.")
             .clicked()
         {
             self.message.clear();
             if let Some(params) = &self.method_form {
                 self.settings.method = Method::from_params(params);
+            }
+
+            if !self.settings.water {
+                self.check_clashes(state, true);
             }
 
             match self.prepare(state) {
@@ -862,6 +1096,7 @@ impl Window {
         ui.label(&p.name);
         if !s.water {
             self.placement.review_omissions(ui);
+            self.sterics.summary(ui);
         }
         ui.label(format!(
             "{} total atoms  ·  {} movable  ·  {} QM  ·  {} link atoms",
@@ -1043,6 +1278,33 @@ fn site_name(state: &State, ligands: &[usize], site: Site, show_ligand: bool) ->
     }
 }
 
+/// A single H transfer must break and form bonds to the same atom.
+fn different_hydrogens(
+    state: &State,
+    ligands: &[usize],
+    pairs: impl Iterator<Item = (bool, [Option<Site>; 2])>,
+) -> Option<[Site; 2]> {
+    let mut hydrogens = [None; 2];
+    for (forming, pair) in pairs {
+        for site in pair {
+            let site = site?;
+            if site_element(state, ligands, site)? != Element::Hydrogen {
+                continue;
+            }
+
+            if hydrogens[usize::from(forming)].replace(site).is_some() {
+                return None;
+            }
+        }
+    }
+
+    let [Some(released), Some(attached)] = hydrogens else {
+        return None;
+    };
+
+    (released != attached).then_some([released, attached])
+}
+
 fn selected_sites(state: &State, ligands: &[usize]) -> Vec<Site> {
     let mut sites = Vec::new();
     let mut add = |i: usize, a: usize| {
@@ -1087,7 +1349,7 @@ fn propose(
     reactants: &[usize],
     products: &[usize],
     heavy_only: bool,
-) -> Result<Vec<ChangeDraft>, String> {
+) -> Result<Vec<Suggestion>, String> {
     let collect = |indices: &[usize]| -> Result<_, String> {
         let mut atoms = Vec::new();
         let mut sites = Vec::new();
@@ -1157,11 +1419,13 @@ fn propose(
                 None
             };
 
-            changes.push(ChangeDraft {
-                pair: [Some(sites[a]), Some(sites[b])],
+            changes.push(Suggestion {
+                reactant: [sites[a], sites[b]],
+                product: [product_sites[i], product_sites[j]],
                 forming,
-                end: product_distance.map(|d| d.to_string()).unwrap_or_default(),
+                start: (r[a].1 - r[b].1).magnitude(),
                 product_distance,
+                selected: false,
             });
         }
     }
@@ -1171,42 +1435,6 @@ fn propose(
             "No bonds formed or broke. Check the products. Bond-order changes alone are ignored."
                 .into(),
         );
-    }
-
-    if changes.len() > 3 {
-        return Err(format!(
-            "Found {} bond changes. Choose one step with up to three changes or enter them manually.",
-            changes.len()
-        ));
-    }
-
-    // A distant product contact can stretch a coupled scan far past bond cleavage.
-    if changes.iter().any(|c| c.forming) {
-        for c in &mut changes {
-            let (false, Some(d), [Some(a), Some(b)]) = (c.forming, c.product_distance, c.pair)
-            else {
-                continue;
-            };
-
-            let (Some(x), Some(y)) = (
-                site_element(state, reactants, a),
-                site_element(state, reactants, b),
-            ) else {
-                continue;
-            };
-
-            if [x, y]
-                .iter()
-                .any(|e| *e == Element::Hydrogen || e.covalent_radius() <= 0.)
-            {
-                continue;
-            }
-
-            let limit = 2. * (x.covalent_radius() + y.covalent_radius());
-            if d > limit {
-                c.end = crate::quantum_chem::orca::round_to(limit, 2).to_string();
-            }
-        }
     }
 
     Ok(changes)

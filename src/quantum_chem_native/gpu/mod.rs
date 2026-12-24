@@ -470,6 +470,11 @@ impl JkPlan {
             params.set(ffi::DF_LRC_EXCHANGE_FRACTION, long)?;
             params.set(ffi::DF_LRC_OMEGA, omega)?;
 
+            // Only fitted exchange needs the three-index tensor in GPU memory.
+            if !hybrid {
+                params.set(ffi::DF_THREE_INDEX_INTEGRAL_DIRECT, 1_i32)?;
+            }
+
             let plan = plan!(
                 s,
                 cuestDFIntPlanCreateWorkspaceQuery,

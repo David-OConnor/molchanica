@@ -12,7 +12,7 @@ use lin_alg::f64::Vec3;
 use mol_defs::molecules::small::MoleculeSmall;
 use na_seq::Element;
 
-use crate::quantum_chem::{KCAL_PER_HARTREE, orca::xyz_rows};
+use crate::quantum_chem::{KCAL_PER_HARTREE, input_geometry::xyz_rows};
 
 fn calculate(geometry: &str) -> io::Result<f32> {
     const R: f64 = 0.001_987_204_1; // kcal/(mol K)

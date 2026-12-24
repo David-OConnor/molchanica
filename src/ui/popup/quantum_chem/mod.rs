@@ -5,11 +5,14 @@ pub(super) mod bond_orders;
 #[cfg(cuest)]
 pub(super) mod cuest;
 mod electronic;
+pub(super) mod forms;
 pub(super) mod hartree;
 mod methods;
 pub(super) mod orca;
 pub(super) mod pocket;
 mod qmmm;
+pub(super) mod results;
+#[cfg(feature = "rustiq")]
 pub(super) mod rustiq;
 pub(super) mod xtb;
 
@@ -40,6 +43,7 @@ use mol_defs::molecules::{
 use na_seq::Element;
 use serde_json::Value;
 
+use self::forms::InputMode;
 use super::{
     compute_selector,
     external_tools::{install_btn, tool_links},
@@ -53,20 +57,19 @@ use crate::{
         self, RunControl, Tool,
         remote::ComputeTarget,
         shared_adapter::AdapterResult,
-        tool_form::{FieldKind, FieldOption, FormField},
+        tool_form::{FieldKind, FieldOption, FormContract, FormField},
     },
     mol_editor::QmOptimization,
     mol_manip::ManipMode,
     project::qc,
     quantum_chem::{
-        KCAL_PER_HARTREE,
+        Choice, KCAL_PER_HARTREE,
         axtb_qc::{AxtbJob, AxtbMethod, AxtbParams, AxtbTask},
         hartree_qc::HartreeJob,
-        orca::{
-            Choice, JobFile, JobFileSource, MolTarget, OrcaJob, overridden, qmmm as orca_qmmm,
-            read_xyz_positions, referenced_files, xyz_rows,
-        },
-        rustiq::RustiqJob,
+        input_geometry::{read_xyz_positions, xyz_rows},
+        orca::{JobFile, JobFileSource, OrcaJob, qmmm as orca_qmmm, referenced_files},
+        overridden,
+        runs::MolTarget,
         xtb_qc::{XtbJob, XtbProgram},
     },
     selection::Selection,
@@ -83,6 +86,7 @@ pub(super) const BACKENDS: &[Tool] = &[
     Tool::Xtb,
     Tool::Gxtb,
     Tool::Axtb,
+    #[cfg(feature = "rustiq")]
     Tool::RustIq,
     Tool::Hartree,
     #[cfg(cuest)]
@@ -111,25 +115,16 @@ pub(super) enum QcRequest {
     FormGeometry(GeometryFrom),
     /// Put these molecules' atoms in the selected backend's entered input, in place of its own.
     TextGeometry(GeometryFrom),
-    /// Put these molecules' atoms in the ORCA geometry.
-    OrcaGeometry(GeometryFrom),
     OrcaBuildForceField,
     /// Put these molecules' atoms in the ORCA NEB product, or a file its input refers to.
     OrcaAtoms(orca::GeometrySlot, GeometryFrom),
     /// Write the ORCA input text from its parameters.
     OrcaText,
     OrcaRun,
-    /// Put these molecules' atoms in the xTB or g-xTB geometry.
-    XtbGeometry(XtbProgram, GeometryFrom),
     XtbRun(XtbProgram),
-    /// Put these molecules' atoms in the axtb geometry.
-    AxtbGeometry(GeometryFrom),
     AxtbRun,
-    /// Put these molecules' atoms in the RustiQ geometry.
-    RustiqGeometry(GeometryFrom),
+    #[cfg(feature = "rustiq")]
     RustiqRun,
-    /// Put these molecules' atoms in the Hartree geometry.
-    HartreeGeometry(GeometryFrom),
     HartreeRun,
     #[cfg(cuest)]
     CuestRun,
@@ -263,7 +258,7 @@ pub(super) fn window(
 
     ui.separator();
 
-    let sources = orca::GeometrySources {
+    let sources = forms::GeometrySources {
         ligands: state
             .ligands
             .iter()
@@ -407,8 +402,8 @@ fn visible_indices<'a>(
     orca_qmmm::visible_indices(mol, peptide)
 }
 
-fn summary(state: &State, mols: &[MolRef]) -> orca::MolSummary {
-    orca::MolSummary {
+fn summary(state: &State, mols: &[MolRef]) -> forms::MolSummary {
+    forms::MolSummary {
         name: ensemble_name(state, mols),
         atom_count: mols
             .iter()
@@ -710,54 +705,50 @@ fn handle_request(
     ui: &Ui,
 ) {
     match request {
-        QcRequest::FormGeometry(from)
-        | QcRequest::OrcaGeometry(from)
-        | QcRequest::XtbGeometry(_, from)
-        | QcRequest::AxtbGeometry(from)
-        | QcRequest::RustiqGeometry(from)
-        | QcRequest::HartreeGeometry(from) => {
-            let geometry = geometry(state, from);
-            let orca_geometry = matches!(request, QcRequest::OrcaGeometry(_));
-            let regions = if orca_geometry && geometry.is_ok() {
-                qmmm::regions(state, from)
-            } else {
-                Default::default()
-            };
-            let params = &state.ui.tool_windows.quantum_chem().orca.params;
-            let prepare_mm = orca_geometry
-                && geometry.is_ok()
-                && !regions.standalone_xyz
-                && params.task == crate::quantum_chem::orca::OrcaTask::Qmmm
-                && !params.qm_surff()
-                && (params.qmmm_ff.trim().is_empty() || params.qmmm_ff == "system.ORCAFF.prms");
-            let mm = prepare_mm.then(|| qmmm::prepare(state, from));
-            let window = state.ui.tool_windows.quantum_chem();
-
-            let geometry = match geometry {
+        QcRequest::FormGeometry(from) => {
+            let geometry = match geometry(state, from) {
                 Ok(geometry) => geometry,
                 Err(error) => {
-                    window.set_error(error.to_owned());
+                    state
+                        .ui
+                        .tool_windows
+                        .quantum_chem()
+                        .set_error(error.to_owned());
                     return;
                 }
             };
 
-            let source = orca::GeometrySource::new(
+            let source = forms::GeometrySource::new(
                 xyz_rows(&geometry.atoms),
                 geometry.name,
                 geometry.target,
                 geometry.estimate,
                 geometry.inputs,
             );
-            match request {
-                QcRequest::FormGeometry(_) => window.set_form_geometry(source),
-                QcRequest::XtbGeometry(program, _) => window.xtb_form(program).set_geometry(source),
-                QcRequest::AxtbGeometry(_) => window.axtb.set_geometry(source),
-                QcRequest::RustiqGeometry(_) => window.rustiq.set_geometry(source),
-                QcRequest::HartreeGeometry(_) => window.hartree.set_geometry(source),
-                _ => {
+            let window = state.ui.tool_windows.quantum_chem();
+
+            match window.tool() {
+                Tool::Xtb => window.xtb.set_geometry(source),
+                Tool::Gxtb => window.gxtb.set_geometry(source),
+                Tool::Axtb => window.axtb.set_geometry(source),
+                #[cfg(feature = "rustiq")]
+                Tool::RustIq => window.rustiq.set_geometry(source),
+                Tool::Hartree => window.hartree.set_geometry(source),
+                Tool::Orca => {
+                    let regions = qmmm::regions(state, from);
+                    let params = &state.ui.tool_windows.quantum_chem().orca.params;
+                    let prepare_mm = !regions.standalone_xyz
+                        && params.task == crate::quantum_chem::orca::OrcaTask::Qmmm
+                        && !params.qm_surff()
+                        && (params.qmmm_ff.trim().is_empty()
+                            || params.qmmm_ff == "system.ORCAFF.prms");
+                    let mm = prepare_mm.then(|| qmmm::prepare(state, from));
+
+                    let window = state.ui.tool_windows.quantum_chem();
                     window.orca.set_geometry(source);
                     window.orca.qmmm_regions = regions;
                     window.orca.geometry_from = Some(from);
+
                     match mm {
                         Some(Ok(force_field)) => {
                             window.orca.params.prepared_qmmm_ff = Some(force_field);
@@ -767,6 +758,7 @@ fn handle_request(
                         None => {}
                     }
                 }
+                _ => window.set_form_geometry(source),
             }
         }
         QcRequest::OrcaBuildForceField => {
@@ -838,13 +830,13 @@ fn handle_request(
             form.refresh();
 
             let name = match form.mode {
-                orca::InputMode::Parameters => form.source_name().map(str::to_owned),
+                InputMode::Parameters => form.source_name().map(str::to_owned),
                 _ => None,
             };
             let job = match form.mode {
-                orca::InputMode::Parameters => Ok(form.parameters_job()),
-                orca::InputMode::Text => Ok(form.text_job()),
-                orca::InputMode::Upload => {
+                InputMode::Parameters => Ok(form.parameters_job()),
+                InputMode::Text => Ok(form.text_job()),
+                InputMode::Upload => {
                     let path = Path::new(form.input_file.trim());
                     fs::read_to_string(path)
                         .map(|text| {
@@ -922,18 +914,21 @@ fn handle_request(
                 Err(error) => window.set_error(error.to_string()),
             }
         }
+        #[cfg(feature = "rustiq")]
         QcRequest::RustiqRun => {
+            use crate::quantum_chem::rustiq::RustiqJob;
+
             let computations = &state.volatile.ongoing_computations;
             let window = state.ui.tool_windows.quantum_chem();
             let form = &mut window.rustiq;
             form.refresh();
 
             let name = match form.mode {
-                orca::InputMode::Parameters => form.source_name().map(str::to_owned),
+                InputMode::Parameters => form.source_name().map(str::to_owned),
                 _ => None,
             };
             let job = match form.mode {
-                orca::InputMode::Parameters => {
+                InputMode::Parameters => {
                     RustiqJob::from_params(&form.params, form.title(), form.target()).map(
                         |mut job| {
                             job.inputs = form.inputs();
@@ -942,7 +937,7 @@ fn handle_request(
                         },
                     )
                 }
-                orca::InputMode::Text => {
+                InputMode::Text => {
                     RustiqJob::from_text(form.text.clone(), None, &form.params, "text").map(
                         |mut job| {
                             job.set_inputs(form.text_inputs.clone());
@@ -951,7 +946,7 @@ fn handle_request(
                         },
                     )
                 }
-                orca::InputMode::Upload => {
+                InputMode::Upload => {
                     let path = Path::new(form.input_file.trim());
                     fs::read_to_string(path)
                         .map_err(|error| {
@@ -1643,14 +1638,14 @@ pub(super) fn text_input_btns(text: &mut String, ui: &mut Ui) -> bool {
 
 /// Buttons to replace an entered input's molecule with loaded molecules'. Returns which was clicked.
 pub(super) fn text_geometry_btns(
-    sources: &orca::GeometrySources,
+    sources: &forms::GeometrySources,
     ui: &mut Ui,
 ) -> Option<GeometryFrom> {
     ui.horizontal_wrapped(|ui| {
         ui.label("Molecule").on_hover_text(
             "Replace the input's atoms, keeping the rest. Charge and multiplicity are unchanged.",
         );
-        orca::geometry_buttons(sources, ui)
+        forms::geometry_buttons(sources, ui)
     })
     .inner
 }
@@ -1885,6 +1880,50 @@ fn sync_override<C: ChoiceItem>(
         custom.clear();
     } else {
         *custom = value.to_owned();
+    }
+}
+
+/// Use the SCF menu's value so saved inputs and custom algorithms stay in sync.
+pub(super) fn psi4_density_fitting_ui(
+    contract: &FormContract,
+    values: &mut HashMap<String, String>,
+    ui: &mut Ui,
+) {
+    let method = values.get("method").map_or("", String::as_str);
+    let algorithm = values.get("scf_type").map_or("default", String::as_str);
+    let fitting = match algorithm {
+        "default" => {
+            // Psi4 defaults to DF for HF and DFT. Post-HF defaults vary.
+            let group = contract.field("method").and_then(|field| {
+                field
+                    .options
+                    .iter()
+                    .find(|o| o.value.eq_ignore_ascii_case(method))
+            });
+
+            match group.map(|o| o.group.as_str()) {
+                Some("Wavefunction" | "SAPT (two fragments)") | None => None,
+                _ => Some(true),
+            }
+        }
+        "df" | "mem_df" | "disk_df" => Some(true),
+        other => Some(other.starts_with("dfdirj")),
+    };
+
+    let mut checked = fitting.unwrap_or(false);
+    let hint = if fitting.is_none() {
+        "Psi4 chooses the SCF algorithm for this method. Check to select DF."
+    } else {
+        "Switch between DF and DIRECT. Use SCF algorithm for other choices."
+    };
+
+    if ui
+        .add(egui::Checkbox::new(&mut checked, "Density fitting").indeterminate(fitting.is_none()))
+        .on_hover_text(hint)
+        .changed()
+    {
+        let algorithm = if checked { "df" } else { "direct" };
+        values.insert("scf_type".into(), algorithm.into());
     }
 }
 
@@ -2246,7 +2285,7 @@ pub(in crate::ui::popup) fn scan_peak_ui(
     save
 }
 
-pub(super) fn pyscf_summary_ui(details: &Value, lists: &mut PageLists, ui: &mut Ui) {
+fn pyscf_summary_ui(details: &Value, lists: &mut PageLists, ui: &mut Ui) {
     ui.strong("PySCF calculation");
     if let Some(energy) = details["energy_hartree"].as_f64() {
         let device = details["device"].as_str().unwrap_or("").to_uppercase();
@@ -2271,7 +2310,7 @@ pub(super) fn pyscf_summary_ui(details: &Value, lists: &mut PageLists, ui: &mut 
     ui.separator();
 }
 
-pub(super) fn summary_ui(details: &Value, lists: &mut PageLists, ui: &mut Ui) {
+fn psi4_summary_ui(details: &Value, lists: &mut PageLists, ui: &mut Ui) {
     ui.strong("Psi4 calculation");
     ui.horizontal_wrapped(|ui| {
         match details["input_format"].as_str() {

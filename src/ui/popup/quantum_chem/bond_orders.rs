@@ -12,15 +12,15 @@ use serde_json::Value;
 
 use super::QcRequest;
 use crate::{
-    external_tools::shared_adapter::AdapterResult, quantum_chem::orca::MolTarget, ui::COLOR_ACTION,
+    external_tools::shared_adapter::AdapterResult, quantum_chem::runs::MolTarget, ui::COLOR_ACTION,
 };
 
-pub(super) enum Destination {
+pub(in crate::ui::popup) enum Destination {
     Molecule(MolTarget),
     Geometry(PathBuf),
 }
 
-pub(super) enum Source {
+pub(in crate::ui::popup) enum Source {
     Pairs(Value),
     Matrix(Value),
     Csv(PathBuf),
@@ -179,7 +179,7 @@ fn pair(a: usize, b: usize) -> (usize, usize) {
     (a.min(b), a.max(b))
 }
 
-pub(in crate::ui::popup) fn orca_ui(details: &Value, ui: &mut Ui) -> Option<QcRequest> {
+pub(in crate::ui::popup) fn mayer_ui(details: &Value, ui: &mut Ui) -> Option<QcRequest> {
     let values = details.get("mayer_bond_orders")?;
     let geometry = details["final_geometry"].as_str().map(Path::new);
 
@@ -192,7 +192,7 @@ pub(in crate::ui::popup) fn orca_ui(details: &Value, ui: &mut Ui) -> Option<QcRe
     )
 }
 
-pub(in crate::ui::popup) fn xtb_ui(details: &Value, ui: &mut Ui) -> Option<QcRequest> {
+pub(in crate::ui::popup) fn wiberg_ui(details: &Value, ui: &mut Ui) -> Option<QcRequest> {
     let values = details.get("wiberg_bond_orders")?;
     let geometry = details["final_geometry"]
         .as_str()

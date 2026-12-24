@@ -8,7 +8,7 @@ use bio_files::orca::output::{
 };
 
 use super::{Atoms, Model, Settings, validate};
-use crate::quantum_chem::{KCAL_PER_HARTREE, orca};
+use crate::quantum_chem::{KCAL_PER_HARTREE, input_geometry, orca};
 
 pub(super) fn geometry(path: &Path, model: &Model) -> io::Result<Atoms> {
     let text = fs::read_to_string(path)
@@ -17,8 +17,8 @@ pub(super) fn geometry(path: &Path, model: &Model) -> io::Result<Atoms> {
     let count = lines.next().and_then(|s| s.trim().parse::<usize>().ok());
     lines.next();
     let body = lines.collect::<Vec<_>>().join("\n");
-    let atoms =
-        orca::geometry_atoms(&body).ok_or_else(|| io::Error::other("Invalid XYZ geometry."))?;
+    let atoms = input_geometry::geometry_atoms(&body)
+        .ok_or_else(|| io::Error::other("Invalid XYZ geometry."))?;
 
     validate(
         count == Some(atoms.len())

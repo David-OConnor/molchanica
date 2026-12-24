@@ -1,6 +1,4 @@
-//! The xTB and g-xTB backends of the quantum chemistry window: their input form, and how their
-//! results are listed. Runs and output parsing are in [`crate::quantum_chem::xtb_qc`]; the results
-//! summary is shared with ORCA's.
+//! xTB and g-xTB form and results.
 
 use std::path::{Path, PathBuf};
 
@@ -9,17 +7,18 @@ use na_seq::Element;
 use serde_json::Value;
 
 use super::{
-    Dropdown, GeometryFrom, InputPreview, TWO_COLUMN_MIN_WIDTH, input_preview_ui,
-    orca::{
-        GeometryInfo, GeometrySource, GeometrySources, heading, keyword_combo, molecule_heading,
-        molecule_ui,
+    Dropdown, GeometryFrom, InputPreview, TWO_COLUMN_MIN_WIDTH,
+    forms::{
+        GEOMETRY_HELP, GeometryInfo, GeometrySource, GeometrySources, PREVIEW_MAX_ATOMS, heading,
+        keyword_combo, molecule_heading, molecule_ui,
     },
-    zero_is_default,
+    input_preview_ui, zero_is_default,
 };
 use crate::{
     quantum_chem::{
-        orca::{MolTarget, electron_count, geometry_elements},
-        runs::SavedInput,
+        electron_count,
+        input_geometry::geometry_elements,
+        runs::{MolTarget, SavedInput},
         xtb_qc::{
             DOCS, GXTB_DOCS, OptLevel, SOLVENTS, XtbMethod, XtbParams, XtbProgram, XtbSolvation,
             XtbTask,
@@ -27,11 +26,6 @@ use crate::{
     },
     ui::COLOR_AMBER,
 };
-
-/// Atoms beyond this are left out of the preview.
-const PREVIEW_MAX_ATOMS: usize = 300;
-
-const GEOMETRY_HELP: &str = "One atom per row: element, then x, y, z in Å.";
 
 /// The xTB or g-xTB form's state.
 #[derive(Default)]
