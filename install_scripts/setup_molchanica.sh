@@ -42,13 +42,10 @@ EOF
 
 chmod +x "$DESKTOP_PATH"
 
-# The full archive includes both runtime-loaded libraries.
-for file in libcufft.so.12 libcuest.so.0 LICENSE-cuEST.txt; do
-  if [ -f "./$file" ]; then
-    cp "./$file" "$APP_DIR/$file" || exit 1
-    printf "Copied %s to %s.\n" "$file" "$APP_DIR"
-  fi
-done
+if [ -f libcufft.so.12 ]; then
+  cp libcufft.so.12 "$APP_DIR/" || exit 1
+  printf "Copied libcufft.so.12 to %s.\n" "$APP_DIR"
+fi
 
 # Optional third-party tools are installed in-process from Molchanica's Tools panel. Each recipe
 # keeps its environment and assets under $APP_DIR/process_executables, along with everything else.

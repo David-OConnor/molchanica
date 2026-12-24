@@ -2,10 +2,7 @@
 
 use std::{ffi::c_void, io, sync::OnceLock};
 
-use libloading::{
-    AsFilename,
-    os::unix::{Library, RTLD_LOCAL, RTLD_NOW},
-};
+use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
 
 pub(super) type Handle = *mut c_void;
 pub(super) type Destroy = unsafe extern "C" fn(Handle) -> i32;
@@ -220,29 +217,23 @@ pub(super) fn library() -> io::Result<&'static Api> {
     static API: OnceLock<Api> = OnceLock::new();
 
     // Missing cuBLAS symbols must fail here, before a lazy binding can abort the process.
-    fn open(path: impl AsFilename) -> Result<Library, libloading::Error> {
-        unsafe { Library::open(Some(path), RTLD_NOW | RTLD_LOCAL) }
+    fn open(name: &str) -> Result<Library, libloading::Error> {
+        unsafe { Library::open(Some(name), RTLD_NOW | RTLD_LOCAL) }
     }
 
     if let Some(api) = API.get() {
         return Ok(api);
     }
 
-    // Linux doesn't search the executable directory for dlopen by default.
-    let bundled = std::env::current_exe()?.with_file_name("libcuest.so.0");
-    let lib = if bundled.is_file() {
-        open(&bundled).map_err(|e| {
+    let lib = open("libcuest.so.0")
+        .or_else(|err| open("libcuest.so").map_err(|_| err))
+        .map_err(|e| {
+            let cause = std::error::Error::source(&e).unwrap_or(&e);
+
             io::Error::other(format!(
-                "Cannot load bundled cuEST. It requires CUDA 13.x libraries (13.0.2 or newer). {e:?}"
+                "Cannot load NVIDIA cuEST 0.3. Install cuEST and the CUDA Toolkit, then check LD_LIBRARY_PATH. {cause}"
             ))
-        })?
-    } else {
-        open("libcuest.so.0")
-            .or_else(|_| open("libcuest.so"))
-            .map_err(|e| io::Error::other(format!(
-                "Cannot load NVIDIA cuEST 0.3. Check LD_LIBRARY_PATH for cuEST and CUDA libraries. {e:?}"
-            )))?
-    };
+        })?;
 
     let api = unsafe { Api::load(lib) }
         .map_err(|e| io::Error::other(format!("Expected NVIDIA cuEST 0.3. {e}")))?;
