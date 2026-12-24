@@ -13,6 +13,7 @@ use super::{BASE, keyword_enum, parse_atom_range};
 pub(crate) const ENSEMBLE_INPUT: &str = "goat-ensemble.xyz";
 
 keyword_enum! {
+    /// Selects the goal of the GOAT search, such as finding conformers or reaction products.
     GoatKind {
         #[default]
         Default => ("GOAT", "GOAT", "Search for the global minimum and low-energy conformers."),
@@ -25,6 +26,7 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// Method used to move uphill from a local minimum during a GOAT search.
     GoatUphill {
         #[default]
         Default => ("ORCA default", "", "Use ORCA's default uphill method."),
@@ -36,6 +38,7 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// How GOAT compares geometries when deciding whether structures are distinct.
     GoatMetric {
         #[default]
         Default => ("ORCA default", "", "Use the metric for the selected GOAT mode."),

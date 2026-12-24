@@ -1,4 +1,4 @@
-//! Canonical orbitals and closed-shell populations.
+//! Computes charges and the dipole from converged orbitals and writes orbitals in Molden format.
 
 use std::io::{self, Write};
 
@@ -11,6 +11,7 @@ use super::{
     gpu::{Engine, OrbitalBasis},
 };
 
+/// Canonical orbitals and energies, molecular dipole, and Mulliken and Löwdin atomic charges.
 #[derive(Debug, Serialize)]
 pub struct Properties {
     pub orbital_energies: Vec<f64>,

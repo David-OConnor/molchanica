@@ -56,6 +56,7 @@ fn section_header(ui: &mut Ui, title: &str, row: impl FnOnce(&mut Ui, bool)) -> 
     section.is_open()
 }
 
+/// Prepared reaction, atom mapping and input preview for review before a run.
 struct Review {
     prepared: Prepared,
     model: Model,
@@ -63,12 +64,14 @@ struct Review {
     mm_charge: Option<f64>,
 }
 
+/// Outcome of comparing reactants and products to identify bond changes.
 enum Comparison {
     Applied(usize),
     Choose(Vec<Suggestion>),
     Error(String),
 }
 
+/// A proposed bond change with matching atoms and distances in the reactants and products.
 struct Suggestion {
     reactant: [Site; 2],
     product: [Site; 2],
@@ -172,6 +175,7 @@ impl ChangeDraft {
     }
 }
 
+/// Tracks charge and spin values entered by hand so automatic estimates preserve them.
 #[derive(Default)]
 struct ManualFields {
     reactants: bool,
@@ -179,6 +183,7 @@ struct ManualFields {
     spin: bool,
 }
 
+/// State for setting up a pocket reaction, reviewing inputs and comparing results.
 #[derive(Default)]
 pub(in crate::ui::popup) struct Window {
     pub visible: bool,

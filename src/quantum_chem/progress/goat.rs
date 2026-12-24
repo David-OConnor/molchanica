@@ -8,6 +8,7 @@ use std::{
 
 use super::last_integer;
 
+/// Tracks GOAT's global iterations and activity across worker processes.
 pub(super) struct Progress {
     directory: PathBuf,
     label: &'static str,
@@ -152,6 +153,7 @@ fn worker_output<'a>(tokens: &[&'a str]) -> Option<&'a str> {
     Some(name)
 }
 
+/// Tracks one GOAT worker's batch, optimization cycle, failure status and logs.
 #[derive(Default)]
 struct Worker {
     batch: u32,
@@ -161,6 +163,7 @@ struct Worker {
     optimizer: WorkerLog,
 }
 
+/// Remembers file size and modification time to skip unchanged worker logs.
 #[derive(Default)]
 struct WorkerLog {
     last_read: Option<(u64, Option<SystemTime>)>,

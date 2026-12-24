@@ -1,4 +1,5 @@
-//! Grimme vDZP orbitals and scalar core potentials.
+//! Loads the orbital basis for every method.
+//! Only ωB97X-3c uses Grimme vDZP and its effective core potentials (ECPs) here.
 
 use std::{collections::HashMap, io, ptr};
 
@@ -11,6 +12,7 @@ use super::{
 
 const VDZP: &str = include_str!("../../../resources/basis/grimme-vdzp.json");
 
+/// Potential representing an element's core electrons and the number of electrons it replaces.
 #[derive(Deserialize)]
 struct Ecp {
     core: u32,
@@ -18,11 +20,13 @@ struct Ecp {
     channels: Vec<Vec<(u64, f64, f64)>>,
 }
 
+/// Effective core potentials indexed by atomic number.
 #[derive(Deserialize, Default)]
 struct Potentials {
     ecps: HashMap<u32, Ecp>,
 }
 
+/// Orbital basis, effective nuclear charges and occupied orbital count after applying any ECPs.
 pub(in super::super) struct OrbitalBasis {
     pub(in super::super) orbitals: BasisSet,
     potentials: Potentials,

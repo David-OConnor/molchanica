@@ -1,4 +1,9 @@
 //! cuEST plans and reusable GPU storage for one geometry.
+//! Computes the core Hamiltonian once and updates the density-dependent terms at each SCF iteration.
+//! We load basis set data from `hartree`. We provide normalization and shell information, then
+//! provide this to `cuEST`.
+//!
+//! [cuEST docs on available matrices](https://docs.nvidia.com/cuda/cuest/#available-matrix-quantities)
 
 use std::{
     f64::consts::PI,
@@ -43,6 +48,7 @@ fn check(status: i32, operation: &str) -> io::Result<()> {
     )))
 }
 
+/// Reusable CPU and GPU memory for a cuEST workspace.
 #[derive(Default)]
 struct Buffers {
     host: Vec<u64>,
@@ -87,6 +93,7 @@ impl Buffers {
     }
 }
 
+/// Keeps a cuEST object's workspace alive until the object is destroyed.
 struct Resource {
     raw: Handle,
     destroy: Destroy,
@@ -99,6 +106,7 @@ impl Drop for Resource {
     }
 }
 
+/// Owns the settings for one cuEST object or operation.
 struct Parameters {
     api: &'static Api,
     kind: ParameterKind,
@@ -137,6 +145,7 @@ impl Drop for Parameters {
     }
 }
 
+/// Manages the CUDA stream, cuEST context, shared scratch space and cleanup order.
 struct Session {
     api: &'static Api,
     stream: Arc<CudaStream>,
@@ -430,11 +439,13 @@ fn build_grid(s: &mut Session, system: &System, settings: &Settings) -> io::Resu
     Ok((grid, total))
 }
 
+/// Selects direct electron repulsion integrals or density fitting with an auxiliary basis.
 enum IntegralPlan {
     Direct(Handle),
     Fitted(Handle),
 }
 
+/// Builds the Coulomb matrix J and, when needed, the exact exchange matrix K weighted by the method.
 struct JkPlan {
     plan: IntegralPlan,
     coulomb: Parameters,
@@ -442,6 +453,9 @@ struct JkPlan {
 }
 
 impl JkPlan {
+    /// For density fitting: Approximates products of basis functions using an auxiliary basis.
+    /// This allows much of the expensive four-index integral machinery to be reformulated
+    /// using smaller three-index quantities.
     fn new(
         s: &mut Session,
         system: &System,
@@ -525,6 +539,7 @@ impl JkPlan {
     }
 }
 
+/// Configures the exchange-correlation grid calculation, including optional VV10 correlation.
 struct XcPlan {
     handle: Handle,
     potential: Parameters,
@@ -579,6 +594,7 @@ impl XcPlan {
     }
 }
 
+/// Reuses cuEST plans and GPU buffers across SCF iterations at one nuclear geometry.
 pub(super) struct Engine {
     session: Session,
     one: Handle,
@@ -596,11 +612,15 @@ pub(super) struct Engine {
     output: CudaSlice<f64>,
 }
 
+/// Density-dependent matrices and energy terms used to assemble the Fock matrix and total energy.
 pub(super) struct Contributions {
+    /// Classical Coulomb repulsion
     pub j: Vec<f64>,
+    /// Exact exchange
     pub k: Option<Vec<f64>>,
     pub potential: Option<Vec<f64>>,
     pub pcm: f64,
+    /// Exchange correlation potential (Vxc)
     pub exc: f64,
     pub vv10: f64,
 }
@@ -646,6 +666,7 @@ impl Engine {
         let ecp = basis.ecp_plan(s, system, ao)?;
         let pcm = Pcm::new(s, one, system, &basis.charges, settings)?;
         let (xc, grid_points) = XcPlan::new(s, system, settings, ao)?;
+
         let jk = JkPlan::new(
             s,
             system,
@@ -680,6 +701,7 @@ impl Engine {
         })
     }
 
+    /// Computes various matrices, via calls to cuEST.
     pub fn one_electron(
         &mut self,
         system: &System,
@@ -696,6 +718,7 @@ impl Engine {
         // The buffer stays on this stream. Each compute synchronizes before readback.
         let out = self.output.device_ptr_mut(&stream).0 as *mut f64;
 
+        // cuEST estimates the overlap matrix, S; the overlap between basis functions.
         let params = Parameters::new(s.api, ParameterKind::Overlap)?;
         compute!(
             s,
@@ -706,6 +729,7 @@ impl Engine {
         );
         let overlap = stream.clone_dtoh(&self.output).map_err(io::Error::other)?;
 
+        // cuEst estimates the core Hamiltonian, h: kinetic energy.
         let params = Parameters::new(s.api, ParameterKind::Kinetic)?;
         compute!(
             s,
@@ -716,6 +740,7 @@ impl Engine {
         );
         let mut h = stream.clone_dtoh(&self.output).map_err(io::Error::other)?;
 
+        // cuEst estimates the core Hamiltonian, h: potential energy.
         let params = Parameters::new(s.api, ParameterKind::Potential)?;
         compute!(
             s,
@@ -792,6 +817,9 @@ impl Engine {
         Ok(moment)
     }
 
+    /// The main interface between our SCF solver, and the expensive GPU calculations performed
+    /// by cuEST. Receives current electron state, and returns contributions from classical
+    /// Coulomb repulsion (J), exact exchange (K), and the exchange-correlation potential (Vxc)
     pub fn evaluate(
         &mut self,
         per_spin: &[f64],
@@ -869,8 +897,14 @@ impl Engine {
         let mut exc = 0.0;
         let mut vv10 = 0.0;
         let mut potential = None;
+
         if let Some(xc) = &self.xc {
             let start = Instant::now();
+
+            // We send cuEST occupied molecular orbital coefficients. It returns two things:
+            // - `exc`: The exchange-correlation energy
+            // - `out`: The exchange-correlation potential matrix
+            // https://docs.nvidia.com/cuda/cuest/0.3.0/c-api/methods/exchange-correlation/index.html
             compute!(
                 s,
                 cuestXCPotentialRKSComputeWorkspaceQuery,
@@ -881,6 +915,7 @@ impl Engine {
                 &mut exc,
                 out
             );
+
             let mut vxc = stream.clone_dtoh(&self.output).map_err(io::Error::other)?;
             if let Some(params) = &xc.nonlocal {
                 compute!(

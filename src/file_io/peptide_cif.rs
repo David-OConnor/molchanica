@@ -157,10 +157,10 @@ pub(crate) fn source_sites(
             if atom.element != Element::Hydrogen
                 || chain.is_some_and(|c| sites.get(row, "label_asym_id") != Some(&c.id))
                 || residue.zip(seq).is_some_and(|(r, n)| r.serial_number != n)
-                || atom
-                    .type_in_res
-                    .as_ref()
-                    .is_some_and(|name| sites.get(row, "label_atom_id") != Some(&site_name(sites, row, &name.to_string())))
+                || atom.type_in_res.as_ref().is_some_and(|name| {
+                    sites.get(row, "label_atom_id")
+                        != Some(&site_name(sites, row, &name.to_string()))
+                })
             {
                 continue;
             }

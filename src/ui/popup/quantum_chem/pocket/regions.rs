@@ -15,6 +15,7 @@ use crate::{
     ui::{COLOR_ACTIVE, COLOR_AMBER},
 };
 
+/// Residues, atom indices and catalytic evidence used to choose the QM and movable regions.
 #[derive(Default)]
 pub(super) struct RegionData {
     pub list: Vec<Residue>,

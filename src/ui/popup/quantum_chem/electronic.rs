@@ -6,6 +6,7 @@ use na_seq::{AminoAcid::*, Element};
 
 use crate::quantum_chem::pocket::Residue;
 
+/// Estimated net charge and total nuclear charge used to suggest a spin multiplicity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Estimate {
     pub charge: i32,

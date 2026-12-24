@@ -1,4 +1,5 @@
-//! Geometry-only terms, evaluated once per single point.
+//! Dispersion and geometrical counterpoise (gCP) corrections, evaluated once per geometry before SCF.
+//! gCP estimates the error from atoms borrowing basis functions from their neighbors.
 
 use std::{
     ffi::{c_char, c_void},
@@ -99,6 +100,7 @@ impl System {
     }
 }
 
+/// Selects the correction to evaluate with the D3 or D4 library.
 enum Term {
     D3,
     D4,
@@ -124,6 +126,7 @@ type Damping = unsafe extern "C" fn(Handle, *const c_char, bool) -> Handle;
 type GcpParams = unsafe extern "C" fn(Handle, Handle, *const c_char, *const c_char) -> Handle;
 type Counterpoise = unsafe extern "C" fn(Handle, Handle, Handle, *mut f64, *mut f64, *mut f64);
 
+/// Owns a library handle and calls its matching cleanup function on drop.
 struct Resource(Handle, Delete);
 
 impl Drop for Resource {

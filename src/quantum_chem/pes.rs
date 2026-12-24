@@ -30,6 +30,7 @@ pub(crate) fn is_pes_file(path: &Path) -> bool {
         })
 }
 
+/// ORCA output used to load a downhill path, trajectory or relaxed scan.
 #[derive(Clone)]
 pub(crate) enum Source {
     Downhill(PathBuf),
@@ -139,12 +140,14 @@ impl Source {
     }
 }
 
+/// Energy, geometry and any scan coordinates at one point on the potential energy surface.
 pub(crate) struct Sample {
     pub energy: f64,
     pub coordinates: Vec<f64>,
     pub positions: Vec<Vec3>,
 }
 
+/// Samples and axis labels for a potential energy plot, with indices of the energy extrema.
 pub(crate) struct Data {
     pub title: &'static str,
     pub samples: Vec<Sample>,
@@ -217,6 +220,7 @@ impl Data {
     }
 }
 
+/// Maps two scan coordinates to samples and marks interior energy minima.
 pub(crate) struct Grid {
     pub x: Vec<f64>,
     pub y: Vec<f64>,
@@ -280,6 +284,7 @@ impl Grid {
     }
 }
 
+/// Checks atom order and keeps the same subset of atoms across trajectory frames.
 #[derive(Default)]
 struct Geometries {
     order: Vec<Element>,

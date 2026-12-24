@@ -1767,6 +1767,7 @@ impl ChoiceItem for FieldOption {
     }
 }
 
+/// Chooses between the standard menu and a menu sorted by computational method.
 #[derive(Clone, Copy)]
 enum Dropdown {
     Standard,

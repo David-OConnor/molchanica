@@ -24,6 +24,7 @@ use crate::{
     util::RedrawFlags,
 };
 
+/// Caches steric clashes and placement feedback for the current pocket geometry.
 #[derive(Default)]
 pub(super) struct Panel {
     key: Option<u64>,

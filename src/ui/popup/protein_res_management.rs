@@ -12,20 +12,21 @@ use mol_defs::molecules::{
     peptide::MoleculePeptide,
     pocket::{POCKET_DIST_THRESH_DEFAULT, Pocket},
 };
-
 use na_seq::{AaIdent, AminoAcid};
 
 use crate::{
     button,
     cam::{cam_look_at, move_cam_to_sel},
-    drawing::{aa_highlight::AMINO_ACIDS, MoleculeView, peptide::draw_peptide, wrappers::draw_all_pockets},
+    drawing::{
+        MoleculeView, aa_highlight::AMINO_ACIDS, peptide::draw_peptide, wrappers::draw_all_pockets,
+    },
     label,
     peptide_ligands::{attach_lig, detach_het_res, remove_het_res, set_res_hetero},
     render::MESH_POCKET_START,
     selection::{SelAtom, Selection, aa_res_matches, parse_aa_res},
     state::{ResMgmtFilter, State},
     ui::{
-        COL_SPACING, COLOR_AMBER, COLOR_ACTION, COLOR_REMOVE, ROW_SPACING,
+        COL_SPACING, COLOR_ACTION, COLOR_AMBER, COLOR_REMOVE, ROW_SPACING,
         misc::{active_color, selector},
     },
     util::{RedrawFlags, handle_err, handle_success, make_lig_from_res, orbit_center},

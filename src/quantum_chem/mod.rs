@@ -1,3 +1,6 @@
+//! Adapters for quantum chemistry programs and shared tools for preparing inputs and reviewing runs.
+//! The native cuEST solver lives in our `pauli_effect` crate.
+
 pub mod atom_order;
 pub mod axtb_qc;
 #[cfg(cuest)]

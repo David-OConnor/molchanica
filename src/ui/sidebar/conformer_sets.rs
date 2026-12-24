@@ -7,7 +7,6 @@ use mol_defs::molecules::{MolType, common::MolVisibility, small::MoleculeSmallTo
 use super::mol_picker::{
     DraggedMol, RowInfo, RowPart, capture_menu, name_button, picker_row, scene_buttons,
 };
-
 use crate::{
     cam::move_cam_to_mol_front,
     state::{PickerKind, State},

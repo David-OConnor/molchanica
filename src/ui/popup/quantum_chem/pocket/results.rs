@@ -19,6 +19,7 @@ use crate::{
     ui::{COLOR_ACTION, COLOR_AMBER, ROW_SPACING, util::open_dir},
 };
 
+/// Temperature for rate estimates and the pending export of a stage geometry.
 pub(super) struct Controls {
     temperature: f64,
     pub(super) export: Option<(FileDialog, usize)>,

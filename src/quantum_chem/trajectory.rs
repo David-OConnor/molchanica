@@ -35,6 +35,7 @@ use crate::{
     ui::COLOR_ACTION,
 };
 
+/// Program and electronic structure method used to evaluate each selected frame.
 #[derive(Clone, Copy, PartialEq)]
 enum Method {
     Axtb(AxtbMethod),
@@ -194,6 +195,7 @@ const MAYER_CUTOFF: f64 = 0.01;
 type Pair = (usize, usize);
 type Orders = BTreeMap<Pair, f64>;
 
+/// A trajectory snapshot with its original frame number and any simulation step and time.
 struct Frame {
     number: usize,
     step: Option<i64>,
@@ -201,6 +203,7 @@ struct Frame {
     snapshot: Arc<Snapshot>,
 }
 
+/// Energy, atom positions and bond indices for one evaluated frame.
 struct Row {
     number: usize,
     step: Option<i64>,
@@ -228,6 +231,7 @@ impl Row {
     }
 }
 
+/// Per-frame results and the atom pairs selected for plotting and bond analysis.
 struct Results {
     analysis: BondAnalysis,
     title: String,
@@ -402,6 +406,7 @@ impl Results {
     }
 }
 
+/// Background trajectory calculation with a frame counter and cancellation control.
 struct Run {
     worker: JoinHandle<io::Result<Results>>,
     done: Arc<AtomicUsize>,
@@ -409,6 +414,7 @@ struct Run {
     control: RunControl,
 }
 
+/// Tracks frame selection, calculation settings, the running job and its results.
 #[derive(Default)]
 pub struct Workflow {
     molecule: usize,

@@ -24,7 +24,6 @@ use dynamics::{
 use egui::{FontId, Galley, Pos2};
 use graphics::{Camera, ControlScheme, GraphicsSettings, InputsCommanded, event::Modifiers};
 use lin_alg::f32::{Quaternion, Vec3};
-use mol_defs::molecules::small::MoleculeSmallTopology;
 use mol_defs::{
     molecules::{
         MolGenericRef, MolGenericRefMut, MolType,
@@ -33,7 +32,7 @@ use mol_defs::{
         nucleic_acid::{MoleculeNucleicAcid, NucleicAcidType, Strands},
         peptide::MoleculePeptide,
         pocket::Pocket,
-        small::MoleculeSmall,
+        small::{MoleculeSmall, MoleculeSmallTopology},
     },
     screening::pharmacophore::{PharmacophoreFeatType, PharmacophoreState},
     sfc_mesh::MeshColoring,

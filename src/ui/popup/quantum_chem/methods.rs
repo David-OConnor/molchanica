@@ -3,10 +3,9 @@
 use egui::{Id, TextEdit, Ui};
 
 use super::{ChoiceItem, Dropdown};
-use crate::quantum_chem::{axtb_qc::AxtbMethod, xtb_qc::XtbMethod};
-
 #[cfg(feature = "rustiq")]
 use crate::quantum_chem::rustiq::RustiqMethod;
+use crate::quantum_chem::{axtb_qc::AxtbMethod, xtb_qc::XtbMethod};
 
 const GROUPS: &[&str] = &[
     "Composite (built-in basis)",

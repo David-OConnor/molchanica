@@ -1,5 +1,5 @@
 //! ORCA quantum chemistry: inputs built from parameters, runs in a kept results folder, and reading
-//! results back from ORCA's output. The UI is in `ui::popup::quantum_chem_native::orca`.
+//! results back from ORCA's output. The UI is in `ui::popup::quantum_chem::orca`.
 //!
 //! [ORCA manual](https://www.faccts.de/docs/orca/7.0/manual/)
 //! [Recommendations for methods, basis sets etc](https://www.faccts.de/docs/orca/7.0/manual/contents/quickstartguide/recommendations.html)
@@ -13,8 +13,6 @@ use std::{
     sync::LazyLock,
 };
 
-pub use bio_files::orca::OrcaTask;
-pub use bio_files::orca::run::{is_bare_file_name, referenced_files};
 use bio_files::orca::{
     GeomOptThresh,
     basis_sets::{BasisSet, BasisSetCategory},
@@ -22,6 +20,10 @@ use bio_files::orca::{
     method::{keyword_is_native_xtb, keyword_is_surff, keyword_is_xtb, keyword_uses_basis},
     output,
     run::{helper_program, requested_procs},
+};
+pub use bio_files::orca::{
+    OrcaTask,
+    run::{is_bare_file_name, referenced_files},
 };
 use lin_alg::f64::Vec3;
 use na_seq::Element;
@@ -39,14 +41,16 @@ use super::{
     progress::{self, ProgressWatcher},
     runs::{self, MolTarget, create_results_dir},
 };
-use crate::external_tools::{
-    RunControl, Tool, find_executable,
-    paths::find_on_path,
-    process::run_tool_with_io,
-    run_tool_logged,
-    shared_adapter::{AdapterResult, collect_files},
+use crate::{
+    external_tools::{
+        RunControl, Tool, find_executable,
+        paths::find_on_path,
+        process::run_tool_with_io,
+        run_tool_logged,
+        shared_adapter::{AdapterResult, collect_files},
+    },
+    project::qc,
 };
-use crate::project::qc;
 
 mod goat;
 pub(crate) mod qmmm;
@@ -250,6 +254,7 @@ impl NebKind {
 pub const NEB_PRODUCT: &str = "product.xyz";
 
 keyword_enum! {
+    /// Which direction to follow from a transition state along the intrinsic reaction coordinate.
     IrcDirection {
         #[default]
         Both => ("Both", "both", "Follow both sides of the transition state."),
@@ -268,6 +273,7 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// How ORCA assigns partial charges to atoms.
     ChargeScheme {
         #[default]
         Mbis => ("MBIS", "MBIS", "Minimal basis iterative stockholder. Accurate; slow."),
@@ -277,6 +283,7 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// How the reference orbitals are shared between electrons of opposite spin.
     Reference {
         #[default]
         Auto => ("Auto", "", "Restricted for closed shells; unrestricted otherwise."),
@@ -287,6 +294,7 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// Optional dispersion correction added to the selected method.
     Dispersion {
         #[default]
         None => ("None", "", "No dispersion correction, beyond any the method includes."),
@@ -298,6 +306,7 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// How ORCA approximates Coulomb and exchange integrals, if at all.
     RiApprox {
         #[default]
         Default => ("Default", "", "ORCA's default; RIJCOSX for hybrid DFT."),
@@ -309,6 +318,7 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// Auxiliary basis for fitting products of orbital basis functions.
     AuxBasis {
         #[default]
         Default => ("Default", "", "ORCA picks one where it can."),
@@ -319,6 +329,7 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// How tightly the electronic calculation must converge.
     ScfConv {
         #[default]
         Default => ("Default", "", "ORCA's default for the task."),
@@ -332,6 +343,7 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// Damping options to help difficult SCF calculations converge.
     ScfAid {
         #[default]
         None => ("None", "", ""),
@@ -341,6 +353,7 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// Resolution of the numerical integration grid for DFT.
     DftGrid {
         #[default]
         Default => ("Default", "", "DefGrid2."),
@@ -351,6 +364,7 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// Selects gas phase or an implicit solvent model for the ORCA calculation.
     Solvation {
         #[default]
         None => ("None (gas phase)", "", ""),
@@ -518,6 +532,7 @@ fn number(value: f64) -> String {
 pub const MAYER_THRESH_DEFAULT: f32 = 0.1;
 
 keyword_enum! {
+    /// How the simulation controls temperature during molecular dynamics.
     MdThermostat {
         #[default]
         Csvr => ("CSVR", "CSVR", "Canonical sampling through velocity rescaling."),
@@ -564,6 +579,7 @@ pub const BASIS_CATEGORIES: [BasisSetCategory; 5] = [
     BasisSetCategory::CorrelationConsistent,
 ];
 
+/// Wavefunction output and grids for electron density, electrostatic potential and selected orbitals.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OrcaPlots {
@@ -687,6 +703,7 @@ mod saved {
     }
 }
 
+/// Selects the auxiliary basis for GPU acceleration or disables it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrcaGpu {
     #[default]

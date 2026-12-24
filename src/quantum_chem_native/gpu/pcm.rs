@@ -1,9 +1,9 @@
-//! Electrostatic iSWIG reaction field.
+//! Models the solvent's electrostatic response with charges on the molecular cavity surface (iSWIG).
 
 use std::{io, ptr};
 
-use super::super::{BOHR_ANGSTROM, Solvation};
 use super::{
+    super::{BOHR_ANGSTROM, Solvation},
     Api, Buffers, CudaSlice, DevicePtr, DevicePtrMut, Handle, ParameterKind, Parameters, Session,
     Settings, Size, System, check, ffi,
 };
@@ -29,6 +29,7 @@ pub(in super::super) fn cavity_radius(z: u32) -> io::Result<f64> {
     Ok(1.2 * radius / BOHR_ANGSTROM)
 }
 
+/// Reads the solvent energy and surface charge convergence status from cuEST.
 struct Results {
     api: &'static Api,
     raw: Handle,
@@ -60,6 +61,7 @@ impl Drop for Results {
     }
 }
 
+/// C-PCM or COSMO calculation that reuses the last surface charges to start the next SCF iteration.
 pub(super) struct Pcm {
     plan: Handle,
     parameters: Parameters,

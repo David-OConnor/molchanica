@@ -1,5 +1,5 @@
 //! Hartree's HF, DFT, MP2, and coupled cluster, run in-process, with results in a kept run folder.
-//! The UI is in `ui::popup::quantum_chem_native::hartree`.
+//! The UI is in `ui::popup::quantum_chem::hartree`.
 //!
 //! Hartree has no input-file format: its CLI takes an XYZ file and flags. So there's only "Set
 //! parameters here", and the equivalent CLI command is shown and logged.
@@ -274,7 +274,7 @@ impl Default for HartreeParams {
     }
 }
 
-/// A method, resolved to what a job runs.
+/// Method, basis, corrections and integration grid selected after resolving the input keywords.
 #[derive(Clone)]
 struct Resolved {
     method: Method,
@@ -287,7 +287,7 @@ struct Resolved {
     basis_label: String,
 }
 
-/// One calculation of a run.
+/// One task in a Hartree run. Optimization and frequency analysis are separate stages.
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
     Single,

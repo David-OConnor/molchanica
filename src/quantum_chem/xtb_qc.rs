@@ -21,6 +21,7 @@ use crate::external_tools::{
     RunControl, Tool, find_executable, remote, run_tool_logged, shared_adapter::AdapterResult,
 };
 
+/// An xTB or g-xTB calculation with its source molecules and saved form settings.
 pub struct XtbJob {
     calculation: qc::XtbJob,
     target: Option<MolTarget>,

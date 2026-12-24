@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use super::{Manifest, OrcaParams, Report, STAGES, ScanCoord, Until, stage_params};
 
+/// State of a single stage, including stages deferred, skipped or loaded from disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StageStatus {
     Pending,
@@ -15,6 +16,7 @@ pub(crate) enum StageStatus {
     Complete,
 }
 
+/// Snapshot of the overall workflow and progress within each ORCA stage.
 #[derive(Clone)]
 pub(crate) struct RunStatus {
     pub name: String,
@@ -29,6 +31,7 @@ pub(crate) struct RunStatus {
     pub first_product: Option<bool>,
 }
 
+/// Shares the latest workflow status between the calculation thread and the UI.
 #[derive(Clone, Default)]
 pub(crate) struct Progress(Arc<Mutex<Option<RunStatus>>>);
 

@@ -1,4 +1,4 @@
-//! The cuEST 0.3 C ABI used by the native solver.
+//! FFI bindings to the cuEST 0.3 C ABI.
 
 use std::{ffi::c_void, io, sync::OnceLock};
 
@@ -12,6 +12,7 @@ type Output = *mut f64;
 type Work = *mut Workspace;
 type Query = *mut Size;
 
+/// Identifies which cuEST object or calculation a set of parameters configures.
 #[repr(i32)]
 #[derive(Clone, Copy)]
 pub(super) enum ParameterKind {
@@ -80,6 +81,7 @@ pub(super) const DF_LRC_EXCHANGE_FRACTION: i32 = 4;
 pub(super) const DF_LRC_OMEGA: i32 = 5;
 pub(super) const DF_THREE_INDEX_INTEGRAL_DIRECT: i32 = 6;
 
+/// CPU and GPU memory requirements in bytes for a cuEST operation.
 #[derive(Default, Clone, Copy)]
 #[repr(C)]
 pub(super) struct Size {
@@ -87,6 +89,7 @@ pub(super) struct Size {
     pub device: usize,
 }
 
+/// Addresses and sizes of the CPU and GPU buffers supplied to cuEST.
 #[repr(C)]
 pub(super) struct Workspace {
     pub host: usize,
@@ -97,6 +100,7 @@ pub(super) struct Workspace {
 
 macro_rules! api {
     ($($name:ident($($arg:ty),*);)*) => {
+        /// Holds the cuEST function pointers and keeps their shared library loaded.
         #[allow(non_snake_case)]
         pub(super) struct Api {
             _lib: Library,
