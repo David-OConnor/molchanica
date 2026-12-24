@@ -1,5 +1,4 @@
-//! Finding quantum chemistry runs on disk, for the quantum chemistry window's "Recent runs"
-//! dropdown, "Open saved run", and File → Open. Each run is kept in
+//! Finding quantum chemistry runs for "Recent", "Open run from disk", and File → Open. Each run is kept in
 //! `<process_executables>/results/<backend slug>/<timestamp>-<pid>`, with its `result.json`, and
 //! the form it was set up with.
 

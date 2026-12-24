@@ -1282,7 +1282,7 @@ pub(crate) struct ToolWindow {
     preview: Option<String>,
     dialog: FileDialog,
     file_action: Option<FileAction>,
-    /// For Open saved run. Opens a run folder, rather than entering it.
+    /// Opens a run folder instead of entering it.
     run_dialog: FileDialog,
     sequence_dialog: FileDialog,
     sequence_file_target: Option<(Tool, SequenceTarget)>,
@@ -1889,7 +1889,7 @@ impl ToolWindow {
 
         let busy = self.receiver.is_some();
 
-        // The quantum chemistry window draws its backend picker beside its compute selector.
+        // The quantum chemistry window draws its own backend picker.
         if kind != ToolWindowKind::QuantumChemistry {
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(!busy, |ui| {
@@ -2135,7 +2135,7 @@ impl ToolWindow {
             };
             ui.label(RichText::new(note).small());
 
-            // The quantum chemistry window has this in its top row; see `saved_run_btns`.
+            // Quantum chemistry has its own run controls.
             if kind != ToolWindowKind::QuantumChemistry {
                 open_runs = ui
                     .button("Open saved run")
@@ -2925,26 +2925,25 @@ impl ToolWindow {
         self.run_dialog.pick_multiple();
     }
 
-    /// Open saved run, starting in `tool`'s runs folder, and Open run folder: the selected
-    /// result's, or else that runs folder.
-    pub(super) fn saved_run_btns(&mut self, tool: Tool, ui: &mut Ui) {
-        let runs = runs::folder(tool);
-
+    pub(super) fn open_run_btn(&mut self, ui: &mut Ui) {
         if ui
-            .button("Open saved run")
+            .button("Open run from disk")
             .on_hover_text(OPEN_RUN_HELP)
             .clicked()
         {
-            self.open_run_dialog(tool);
+            self.open_run_dialog(self.tool);
         }
+    }
 
+    /// Open the selected run's folder or the backend's runs folder.
+    pub(super) fn run_folder_btn(&mut self, ui: &mut Ui) {
         let folder = self
             .results
             .get(self.selected_result)
             .map(|(_, result, _)| result.directory.clone())
-            .or(runs);
+            .or_else(|| runs::folder(self.tool));
         let open = ui
-            .add_enabled(folder.is_some(), Button::new("Open run folder"))
+            .add_enabled(folder.is_some(), Button::new("Runs, OS file browser"))
             .on_hover_text(
                 folder
                     .as_ref()
@@ -3283,20 +3282,16 @@ impl ToolWindow {
             outputs.predicted_contacts(result, ui);
         }
 
+        let quantum = self.kind == ToolWindowKind::QuantumChemistry;
         let mut load = None;
-        let can_load_structure = |path: &Path| {
-            output_category(path) == Some(DataCategory::Structure)
-                && (*tool != Tool::Orca || !quantum_chem::orca::is_goat_ensemble(path))
-        };
 
-        // The predicted structures are the main output; list them first so they can be opened
-        // without hunting through the full file list.
-        let structures: Vec<&PathBuf> = result
+        // Keep predicted structures at the top. Quantum chemistry lists each output once below.
+        let mut structures = result
             .files
             .iter()
-            .filter(|path| can_load_structure(path))
-            .collect();
-        if !structures.is_empty() {
+            .filter(|path| can_load_structure(*tool, path))
+            .peekable();
+        if !quantum && structures.peek().is_some() {
             ui.label(RichText::new("Structures").strong());
             lists.show(ui, "tool_result_structures", 160.0, |ui| {
                 for path in structures {
@@ -3327,8 +3322,8 @@ impl ToolWindow {
             if result.archive.is_file() && ui.button("Save raw results (.zip)…").clicked() {
                 export = Some(result.archive.clone());
             }
-            // The quantum chemistry window has this in its top row; see `saved_run_btns`.
-            if self.kind != ToolWindowKind::QuantumChemistry
+            // Quantum chemistry has its own run controls.
+            if !quantum
                 && ui.button("Open run folder").clicked()
                 && let Err(error) = open_run_folder(&result.directory)
             {
@@ -3340,60 +3335,50 @@ impl ToolWindow {
         });
 
         lists.show(ui, "tool_result_files", 180.0, |ui| {
-            for path in &result.files {
-                ui.horizontal(|ui| {
-                    if vibrations::standalone(path) && ui.button("Vibrations").clicked() {
-                        self.request = Some(QcRequest::ViewVibrations(path.clone()));
-                    }
+            let mut show_file = |ui: &mut Ui, path: &PathBuf| {
+                let selected = self.selected_file.as_ref() == Some(path);
+                let clicked = ui
+                    .horizontal(|ui| output_buttons(ui, *tool, result, path, selected, quantum))
+                    .inner;
 
-                    if bio_files::molden::is_molden(path)
-                        && ui
-                            .button(
-                                RichText::new("Load wavefunction / coefficients")
-                                    .color(COLOR_ACTION),
-                            )
-                            .clicked()
-                    {
-                        load = Some(path.clone());
+                match clicked {
+                    Some(OutputClick::Save) => export = Some(path.clone()),
+                    Some(OutputClick::Preview) => {
+                        self.selected_file = Some(path.clone());
+                        self.preview = Some(preview_text(path));
                     }
-
-                    if matches!(
-                        tool,
-                        Tool::Psi4 | Tool::PyScf | Tool::Orca | Tool::Xtb | Tool::Gxtb
-                    ) && crate::volume::is_cube(path)
-                        && ui
-                            .button(RichText::new("Open in viewer").color(COLOR_ACTION))
-                            .clicked()
-                    {
-                        load = Some(path.clone());
-                    }
-
-                    if can_load_structure(path)
-                        && ui
-                            .button(RichText::new("Load structure").color(COLOR_ACTION))
-                            .clicked()
-                    {
+                    Some(OutputClick::Structure) => {
                         match structure_for_loading(path, &result.directory) {
                             Ok(path) => load = Some(path),
                             Err(error) => self.error = Some(error.to_string()),
                         }
                     }
-                    if ui.button("Save…").clicked() {
-                        export = Some(path.clone());
+                    Some(OutputClick::Vibrations) => {
+                        self.request = Some(QcRequest::ViewVibrations(path.clone()));
                     }
+                    Some(OutputClick::Open) => load = Some(path.clone()),
+                    None => {}
+                }
+            };
 
-                    let label = output_label(*tool, result, path);
-                    if ui
-                        .selectable_label(self.selected_file.as_ref() == Some(path), label)
-                        .on_hover_text(path.display().to_string())
-                        .clicked()
-                    {
-                        self.selected_file = Some(path.clone());
-                        self.preview = Some(preview_text(path));
-                    }
-                });
+            if quantum {
+                for row in result.files.chunks(2) {
+                    ui.columns(2, |columns| {
+                        for (column, path) in columns.iter_mut().zip(row) {
+                            show_file(column, path);
+                        }
+                    });
+                }
+            } else {
+                for path in &result.files {
+                    show_file(ui, path);
+                }
             }
         });
+
+        if quantum {
+            ui.add_space(ROW_SPACING);
+        }
 
         if let Some(text) = &self.preview {
             if self
@@ -3732,6 +3717,84 @@ fn cube_label(path: &Path) -> String {
             .to_string_lossy()
             .into_owned(),
     }
+}
+
+fn can_load_structure(tool: Tool, path: &Path) -> bool {
+    output_category(path) == Some(DataCategory::Structure)
+        && (tool != Tool::Orca || !quantum_chem::orca::is_goat_ensemble(path))
+}
+
+#[derive(Clone, Copy)]
+enum OutputClick {
+    Save,
+    Preview,
+    Structure,
+    Vibrations,
+    Open,
+}
+
+fn output_buttons(
+    ui: &mut Ui,
+    tool: Tool,
+    result: &AdapterResult,
+    path: &Path,
+    selected: bool,
+    quantum: bool,
+) -> Option<OutputClick> {
+    let action = if can_load_structure(tool, path) {
+        Some(("Load structure", OutputClick::Structure))
+    } else if vibrations::standalone(path) {
+        Some(("Vibrations", OutputClick::Vibrations))
+    } else if bio_files::molden::is_molden(path) {
+        Some(("Load wavefunction / coefficients", OutputClick::Open))
+    } else if matches!(
+        tool,
+        Tool::Psi4 | Tool::PyScf | Tool::Orca | Tool::Xtb | Tool::Gxtb
+    ) && crate::volume::is_cube(path)
+    {
+        Some(("Open in viewer", OutputClick::Open))
+    } else {
+        None
+    };
+
+    let mut clicked = None;
+    if !quantum && let Some((text, open)) = action {
+        let text = RichText::new(text).color(COLOR_ACTION);
+        if ui.button(text).clicked() {
+            clicked = Some(open);
+        }
+    }
+
+    if ui.button("Save…").clicked() {
+        clicked = Some(OutputClick::Save);
+    }
+
+    let label = output_label(tool, result, path);
+    let preview = if quantum {
+        let label = RichText::new(label).color(Color32::WHITE);
+        if let Some((help, open)) = action {
+            let preview = ui.selectable_label(selected, "Preview");
+            if ui
+                .add(Button::new(label).wrap())
+                .on_hover_text(format!("{help}\n{}", path.display()))
+                .clicked()
+            {
+                clicked = Some(open);
+            }
+
+            preview
+        } else {
+            ui.add(Button::selectable(selected, label).wrap())
+        }
+    } else {
+        ui.selectable_label(selected, label)
+    };
+
+    if preview.on_hover_text(path.display().to_string()).clicked() {
+        clicked = Some(OutputClick::Preview);
+    }
+
+    clicked
 }
 
 fn output_label(tool: Tool, result: &AdapterResult, path: &Path) -> String {
@@ -4342,7 +4405,8 @@ fn draw_field(
 
     let custom_widget = if tool == Tool::Psi4 && field.name == "properties" {
         Some(quantum_chem::psi4_properties_field(&label, value, ui))
-    } else if field.kind() == FieldKind::Combobox {
+    } else if field.kind() == FieldKind::Combobox || (tool == Tool::PyScf && field.name == "method")
+    {
         Some(quantum_chem::combobox_field(field, &label, value, ui))
     } else if window_kind == ToolWindowKind::QuantumChemistry && field.kind() == FieldKind::Number {
         quantum_chem::number_field(field, &label, value, ui)
@@ -4371,7 +4435,7 @@ fn draw_field(
                 let response = ComboBox::from_id_salt("choice")
                     .selected_text(current.map_or(value.as_str(), |option| option.label.as_str()))
                     .show_ui(ui, |ui| {
-                        // Grouped as in `quantum_chem_native::choice_override`.
+                        // Grouped as in `quantum_chem::Dropdown`.
                         let mut group = None;
                         for option in &field.options {
                             if group != Some(&option.group) {

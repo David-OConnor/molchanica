@@ -16,9 +16,8 @@ use na_seq::Element;
 use serde_json::Value;
 
 use super::{
-    GeometryFrom, InputPreview, NO_MD_MOLS, QcApply, QcRequest, TWO_COLUMN_MIN_WIDTH,
-    choice_override, electronic::Estimate, input_preview_ui, override_box, qmmm::Regions,
-    zero_is_default,
+    Dropdown, GeometryFrom, InputPreview, NO_MD_MOLS, QcApply, QcRequest, TWO_COLUMN_MIN_WIDTH,
+    electronic::Estimate, input_preview_ui, override_box, qmmm::Regions, zero_is_default,
 };
 use crate::{
     project::qc,
@@ -1224,7 +1223,7 @@ fn parameters_ui(
 }
 
 pub(super) fn method_ui(params: &mut OrcaParams, ui: &mut Ui) {
-    choice_override(
+    Dropdown::Method.with_override(
         ui,
         "orca_method",
         METHODS,
@@ -1362,7 +1361,7 @@ fn system_sections_ui(
             if params.task == OrcaTask::CosmoRs {
                 ui.horizontal(|ui| {
                     ui.label("Solvent");
-                    choice_override(
+                    Dropdown::Standard.with_override(
                         ui,
                         "orca_cosmors_solvent",
                         &COSMORS_SOLVENTS,
@@ -1381,7 +1380,7 @@ fn system_sections_ui(
 
             task_options_ui(params, origins, atoms, product, sources, event, ui);
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Method").on_hover_text(
                     "The Hamiltonian: HF, a DFT functional, a wavefunction method, or a \
                     composite or semi-empirical method that includes its own basis.",
@@ -1427,7 +1426,7 @@ fn system_sections_ui(
             if params.solvation != Solvation::None {
                 ui.horizontal(|ui| {
                     ui.label("Solvent");
-                    choice_override(
+                    Dropdown::Standard.with_override(
                         ui,
                         "orca_solvent",
                         SOLVENTS,

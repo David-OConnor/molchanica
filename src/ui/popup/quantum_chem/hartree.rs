@@ -9,8 +9,7 @@ use na_seq::Element;
 use serde_json::Value;
 
 use super::{
-    GeometryFrom, InputPreview, TWO_COLUMN_MIN_WIDTH, choice_override, input_preview_ui,
-    memory_gib,
+    Dropdown, GeometryFrom, InputPreview, TWO_COLUMN_MIN_WIDTH, input_preview_ui, memory_gib,
     orca::{
         GeometryInfo, GeometrySource, GeometrySources, heading, keyword_combo, molecule_heading,
         molecule_ui,
@@ -270,12 +269,12 @@ fn system_sections_ui(
             params.task.help()
         );
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Method").on_hover_text(
                 "Composites bring their own basis and corrections. Type any other functional \
                 Hartree knows, e.g. a Libxc name, to the right.",
             );
-            choice_override(
+            Dropdown::Method.with_override(
                 ui,
                 "hartree_method",
                 METHODS,
