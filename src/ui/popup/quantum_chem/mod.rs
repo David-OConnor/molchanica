@@ -6,6 +6,7 @@ pub(super) mod bond_orders;
 pub(super) mod cuest;
 mod electronic;
 pub(super) mod hartree;
+mod methods;
 pub(super) mod orca;
 pub(super) mod pocket;
 mod qmmm;
@@ -52,7 +53,7 @@ use crate::{
         self, RunControl, Tool,
         remote::ComputeTarget,
         shared_adapter::AdapterResult,
-        tool_form::{FieldOption, FormField},
+        tool_form::{FieldKind, FieldOption, FormField},
     },
     mol_editor::QmOptimization,
     mol_manip::ManipMode,
@@ -182,45 +183,44 @@ pub(super) fn window(
 
     let qc = state.ui.tool_windows.quantum_chem();
     let busy = qc.busy();
-    let shown_tool = qc.tool();
 
-    let browse = ui
-        .horizontal(|ui| {
-            ui.add_enabled_ui(!busy, |ui| {
-                ui.selectable_value(&mut qc.pocket.visible, false, "Single calculation");
-                ui.selectable_value(&mut qc.pocket.visible, true, "Pocket or TS reaction");
-            });
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.selectable_value(&mut qc.pocket.visible, false, "Single calculation");
+            ui.selectable_value(&mut qc.pocket.visible, true, "Pocket or TS reaction");
+        });
 
-            ui.button("Open output / Hessian / PES…")
-                .on_hover_text("ORCA .out, .hess, .carthess, xTB g98.out, *_trj.xyz, .relaxscanact.dat, .allxyz or pocket.json")
-                .clicked()
-        })
-        .inner;
-    let pocket_visible = qc.pocket.visible;
-    if browse {
-        state.ui.browse_orca(None);
-    }
+        if !qc.pocket.visible {
+            ui.add_space(COL_SPACING);
+            compute_selector(
+                ui,
+                &mut state.to_save.quantum_compute_target,
+                "Run on this computer. Install the selected backend first.",
+            );
+        }
+    });
 
-    if pocket_visible {
+    if qc.pocket.visible {
         pocket::show(state, scene, updates, redraw, ui);
         return;
     }
 
-    ui.horizontal(|ui| {
-        recent_runs(state.ui.tool_windows.quantum_chem(), ui);
-        state
-            .ui
-            .tool_windows
-            .quantum_chem()
-            .saved_run_btns(shown_tool, ui);
+    let browse = ui
+        .horizontal(|ui| {
+            recent_runs(qc, ui);
+            qc.open_run_btn(ui);
+            let browse = open_output_btn(ui);
 
-        ui.add_space(COL_SPACING);
-        compute_selector(
-            ui,
-            &mut state.to_save.quantum_compute_target,
-            "Run on this computer. Install the selected backend first.",
-        );
-    });
+            ui.add_space(COL_SPACING);
+            qc.run_folder_btn(ui);
+
+            browse
+        })
+        .inner;
+
+    if browse {
+        state.ui.browse_orca(None);
+    }
 
     // Opening a run switches to its backend.
     let mut tool = state.ui.tool_windows.quantum_chem().tool();
@@ -298,10 +298,16 @@ pub(super) fn window(
     }
 }
 
+fn open_output_btn(ui: &mut Ui) -> bool {
+    ui.button("Open output / Hessian / PES")
+        .on_hover_text("ORCA .out, .hess, .carthess, xTB g98.out, *_trj.xyz, .relaxscanact.dat, .allxyz or pocket.json")
+        .clicked()
+}
+
 /// A dropdown of recent runs from every backend, newest first. Picking one shows its results.
 fn recent_runs(window: &mut ToolWindow, ui: &mut Ui) {
     let picked = ComboBox::from_id_salt("recent_qc_runs")
-        .selected_text("Recent runs")
+        .selected_text("Recent")
         .height(360.)
         .show_ui(ui, |ui| {
             // Read from disk as the list opens, and kept while it's open.
@@ -1720,13 +1726,16 @@ pub(super) fn override_box(ui: &mut Ui, custom: &mut String) {
     .on_hover_text("Anything typed here is used instead of the dropdown's choice.");
 }
 
-/// One entry of a dropdown with an override: an ORCA keyword, or an option `bio_tools` lists for a
-/// combobox field.
+/// One entry in a grouped dropdown.
 pub(super) trait ChoiceItem {
     fn value(&self) -> &str;
     fn label(&self) -> &str;
-    fn group(&self) -> &str;
-    fn help(&self) -> &str;
+    fn group(&self) -> &str {
+        ""
+    }
+    fn help(&self) -> &str {
+        ""
+    }
 }
 
 impl ChoiceItem for Choice {
@@ -1752,69 +1761,108 @@ impl ChoiceItem for FieldOption {
         &self.label
     }
     fn group(&self) -> &str {
-        &self.group
+        match self.value.as_str() {
+            "RHF" | "UHF" if self.group.is_empty() => "Hartree–Fock",
+            "RKS" | "UKS" if self.group.is_empty() => "Kohn–Sham DFT",
+            _ => &self.group,
+        }
     }
     fn help(&self) -> &str {
         &self.help
     }
 }
 
-/// A dropdown of `choices`, grouped, with an [`override_box`] to its right.
-pub(super) fn choice_override<C: ChoiceItem>(
-    ui: &mut Ui,
-    id_salt: &str,
-    choices: &[C],
-    chosen: &mut String,
-    custom: &mut String,
-) {
-    let is_overridden = !custom.trim().is_empty();
-    let current = choices
-        .iter()
-        .find(|choice| choice.value().eq_ignore_ascii_case(chosen));
-    let label = match current {
-        Some(choice) => choice.label(),
-        None if chosen.is_empty() => "—",
-        None => chosen.as_str(),
-    };
+#[derive(Clone, Copy)]
+enum Dropdown {
+    Standard,
+    Method,
+}
 
-    let mut text = RichText::new(label);
-    if is_overridden {
-        text = text.strikethrough().weak();
-    }
+impl Dropdown {
+    fn show<'a, C: ChoiceItem>(
+        self,
+        ui: &mut Ui,
+        id_salt: &str,
+        choices: &'a [C],
+        chosen: &str,
+        is_overridden: bool,
+    ) -> Option<&'a C> {
+        let current = choices
+            .iter()
+            .find(|choice| choice.value().eq_ignore_ascii_case(chosen));
+        let label = match current {
+            Some(choice) => choice.label(),
+            None if chosen.is_empty() => "—",
+            None => chosen,
+        };
 
-    let response = ComboBox::from_id_salt(id_salt)
-        .height(450.)
-        .selected_text(text)
-        .show_ui(ui, |ui| {
-            let mut group = None;
-            for choice in choices {
-                if group != Some(choice.group()) {
-                    if group.is_some() {
-                        ui.separator();
+        let mut text = RichText::new(label);
+        if is_overridden {
+            text = text.strikethrough().weak();
+        }
+
+        let mut picked = None;
+        let response = ComboBox::from_id_salt(id_salt)
+            .height(450.)
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                let mut entries: Vec<_> = choices.iter().collect();
+                if let Self::Method = self {
+                    methods::sort(&mut entries);
+                }
+
+                let mut group = None;
+                for choice in entries {
+                    if group != Some(choice.group()) {
+                        if group.is_some() {
+                            ui.separator();
+                        }
+                        if !choice.group().is_empty() {
+                            ui.strong(choice.group());
+                        }
+                        group = Some(choice.group());
                     }
-                    if !choice.group().is_empty() {
-                        ui.strong(choice.group());
-                    }
-                    group = Some(choice.group());
-                }
 
-                let selected = !is_overridden && choice.value().eq_ignore_ascii_case(chosen);
-                let mut response = ui.selectable_label(selected, choice.label());
-                if !choice.help().is_empty() {
-                    response = response.on_hover_text(choice.help());
+                    let selected = !is_overridden && choice.value().eq_ignore_ascii_case(chosen);
+                    let mut response = ui.selectable_label(selected, choice.label());
+                    if !choice.help().is_empty() {
+                        response = response.on_hover_text(choice.help());
+                    }
+                    if response.clicked() {
+                        picked = Some(choice);
+                    }
                 }
-                if response.clicked() {
-                    *chosen = choice.value().to_owned();
-                    custom.clear();
-                }
+            })
+            .response;
+        if let Some(choice) = current.filter(|choice| !choice.help().is_empty()) {
+            response.on_hover_text(choice.help());
+        }
+
+        if let Self::Method = self {
+            let id = ui.make_persistent_id(("method_search", id_salt));
+            if let Some(choice) = methods::search(ui, id, choices) {
+                picked = Some(choice);
             }
-        })
-        .response;
-    if let Some(choice) = current.filter(|choice| !choice.help().is_empty()) {
-        response.on_hover_text(choice.help());
+        }
+
+        picked
     }
 
-    override_box(ui, custom);
+    fn with_override<C: ChoiceItem>(
+        self,
+        ui: &mut Ui,
+        id_salt: &str,
+        choices: &[C],
+        chosen: &mut String,
+        custom: &mut String,
+    ) {
+        if let Some(choice) = self.show(ui, id_salt, choices, chosen, !custom.trim().is_empty()) {
+            *chosen = choice.value().to_owned();
+            custom.clear();
+        }
+
+        override_box(ui, custom);
+    }
 }
 
 /// Bring a dropdown and its override in line with `value`, if it was changed elsewhere, e.g. by an
@@ -1840,13 +1888,29 @@ fn sync_override<C: ChoiceItem>(
     }
 }
 
-/// A `combobox` field: a dropdown of the options `bio_tools` lists for it, with an override.
+/// A dropdown with an optional text override.
 pub(super) fn combobox_field(
     field: &FormField,
     label: &str,
     value: &mut String,
     ui: &mut Ui,
 ) -> egui::Response {
+    let dropdown = match field.name.as_str() {
+        "method" | "xc" => Dropdown::Method,
+        _ => Dropdown::Standard,
+    };
+
+    if field.kind() == FieldKind::Select {
+        return ui
+            .horizontal(|ui| {
+                ui.label(label);
+                if let Some(choice) = dropdown.show(ui, &field.name, &field.options, value, false) {
+                    *value = choice.value.clone();
+                }
+            })
+            .response;
+    }
+
     let id = ui.scope_id().with(("combobox", &field.name));
     let (mut chosen, mut custom) = ui
         .data_mut(|data| data.get_temp::<(String, String)>(id))
@@ -1854,9 +1918,9 @@ pub(super) fn combobox_field(
     sync_override(value, &field.options, &mut chosen, &mut custom);
 
     let response = ui
-        .horizontal(|ui| {
+        .horizontal_wrapped(|ui| {
             ui.label(label);
-            choice_override(ui, &field.name, &field.options, &mut chosen, &mut custom);
+            dropdown.with_override(ui, &field.name, &field.options, &mut chosen, &mut custom);
         })
         .response;
 

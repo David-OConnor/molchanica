@@ -15,8 +15,7 @@ use na_seq::Element;
 use serde_json::Value;
 
 use super::{
-    GeometryFrom, InputPreview, TWO_COLUMN_MIN_WIDTH, choice_override, input_preview_ui,
-    memory_gib,
+    Dropdown, GeometryFrom, InputPreview, TWO_COLUMN_MIN_WIDTH, input_preview_ui, memory_gib,
     orca::{
         GeometryInfo, GeometrySource, GeometrySources, InputMode, heading, keyword_combo,
         molecule_heading, molecule_ui,
@@ -434,14 +433,7 @@ fn system_sections_ui(
         ui,
         |ui| {
             ui.label(RichText::new("Single-point energy, charges, and orbitals.").small());
-            keyword_combo!(
-                ui,
-                "Method",
-                "rustiq_method",
-                &mut params.method,
-                RustiqMethod,
-                params.method.help()
-            );
+            super::methods::keyword(ui, RustiqMethod::ALL, &mut params.method);
             keyword_combo!(
                 ui,
                 "Reference",
@@ -456,7 +448,7 @@ fn system_sections_ui(
                     "Downloaded from the Basis Set Exchange the first time it's used. Type any \
                     BSE name to the right.",
                 );
-                choice_override(
+                Dropdown::Standard.with_override(
                     ui,
                     "rustiq_basis",
                     BASIS_SETS,

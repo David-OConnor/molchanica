@@ -9,7 +9,7 @@ use na_seq::Element;
 use serde_json::Value;
 
 use super::{
-    GeometryFrom, InputPreview, TWO_COLUMN_MIN_WIDTH, choice_override, input_preview_ui,
+    Dropdown, GeometryFrom, InputPreview, TWO_COLUMN_MIN_WIDTH, input_preview_ui,
     orca::{
         GeometryInfo, GeometrySource, GeometrySources, heading, keyword_combo, molecule_heading,
         molecule_ui,
@@ -270,14 +270,7 @@ fn system_sections_ui(
     };
     heading("axtb", "Calculation", docs, ui, |ui| {
         let mut method = params.method;
-        keyword_combo!(
-            ui,
-            "Method",
-            "axtb_method",
-            &mut method,
-            AxtbMethod,
-            params.method.help()
-        );
+        super::methods::keyword(ui, AxtbMethod::ALL, &mut method);
         if method != params.method {
             params.set_method(method);
         }
@@ -358,7 +351,7 @@ fn system_sections_ui(
             if params.solvation != XtbSolvation::None {
                 ui.horizontal(|ui| {
                     ui.label("Solvent");
-                    choice_override(
+                    Dropdown::Standard.with_override(
                         ui,
                         "axtb_solvent",
                         SOLVENTS,

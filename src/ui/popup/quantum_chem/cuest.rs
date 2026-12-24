@@ -6,7 +6,7 @@ use egui::{ComboBox, DragValue, ScrollArea, Ui};
 use serde_json::Value;
 
 use super::{
-    GeometryFrom,
+    ChoiceItem, Dropdown, GeometryFrom,
     orca::{GeometryInfo, GeometrySource, GeometrySources, molecule_heading, molecule_ui},
     rustiq::orbital_energies_ui,
 };
@@ -112,6 +112,37 @@ impl Form {
     }
 }
 
+impl ChoiceItem for Method {
+    fn value(&self) -> &str {
+        self.name()
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            Self::Rhf => "Hartree–Fock (RHF)",
+            _ => self.name(),
+        }
+    }
+
+    fn group(&self) -> &str {
+        if self.fixed_basis().is_some() {
+            return "Composite (built-in basis)";
+        }
+
+        if self.range_separated() {
+            return "Range-separated hybrid";
+        }
+
+        match self {
+            Self::Rhf => "Hartree–Fock",
+            Self::Pbe | Self::Blyp => "GGA",
+            Self::R2scan | Self::M06l | Self::B97mv => "Meta-GGA",
+            Self::Svwn5 => "LDA",
+            _ => "Hybrid",
+        }
+    }
+}
+
 fn settings_ui(params: &mut Params, ui: &mut Ui) {
     fn choice<T: Copy + PartialEq, L: Into<egui::WidgetText>>(
         ui: &mut Ui,
@@ -160,16 +191,14 @@ fn settings_ui(params: &mut Params, ui: &mut Ui) {
 
         let previous = settings.method;
         ui.label("Method");
-        choice(
-            ui,
-            "functional",
-            &mut settings.method,
-            Method::ALL,
-            |method| match method {
-                Method::Rhf => "Hartree–Fock (RHF)",
-                _ => method.name(),
-            },
-        );
+        ui.horizontal(|ui| {
+            if let Some(&method) =
+                Dropdown::Method.show(ui, "functional", Method::ALL, previous.name(), false)
+            {
+                settings.method = method;
+            }
+        });
+        ui.end_row();
 
         if settings.method != previous && settings.method.range_separated() {
             settings.density_fitting = false;

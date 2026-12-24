@@ -1222,6 +1222,10 @@ pub(super) fn show(
     let qc = state.ui.tool_windows.quantum_chem();
     qc.pocket_progress(ui);
     if qc.busy() {
+        if super::open_output_btn(ui) {
+            state.ui.browse_orca(None);
+        }
+
         return;
     }
 
@@ -1262,6 +1266,10 @@ pub(super) fn show(
                 .dialog
                 .get_or_insert_with(FileDialog::new)
                 .pick_directory();
+        }
+
+        if super::open_output_btn(ui) {
+            state.ui.browse_orca(None);
         }
 
         if (window.report.is_some() || window.review.is_some()) && ui.button("New setup").clicked()
