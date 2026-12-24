@@ -1,9 +1,162 @@
-//! Replace the molecule in an entered input, keeping the rest. For the quantum chemistry window's
-//! text input modes. `rows` are `* xyz` rows: element, then x, y, z in Å.
+//! Quantum chemistry geometry rows, XYZ files, and geometry replacement.
 
-use std::ops::Range;
+use std::{fs, io, ops::Range, path::Path};
 
-use super::{rustiq::toml_string, xtb_qc};
+use bio_files::xtb::qc::geometry_rows;
+pub use bio_files::xtb::qc::{geometry_error, xyz};
+use lin_alg::f64::Vec3;
+use na_seq::Element;
+
+#[cfg(feature = "rustiq")]
+use super::rustiq::toml_string;
+
+/// Atoms as `* xyz` rows.
+pub fn xyz_rows(atoms: &[(Element, Vec3)]) -> String {
+    atoms
+        .iter()
+        .map(|(element, p)| {
+            format!(
+                "{:<2} {:>14.6} {:>14.6} {:>14.6}",
+                element.to_letter(),
+                p.x,
+                p.y,
+                p.z
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// An XYZ file of `* xyz` rows. Comment and blank rows are left out.
+pub fn xyz_file(rows: &str, comment: &str) -> String {
+    let rows: Vec<&str> = geometry_rows(rows).collect();
+    let comment = comment.replace(['\r', '\n'], " ");
+
+    format!("{}\n{comment}\n{}\n", rows.len(), rows.join("\n"))
+}
+
+pub(super) fn checked_xyz(rows: &str, title: &str) -> io::Result<String> {
+    if geometry_rows(rows).next().is_none() {
+        return Err(io::Error::other("Enter a geometry."));
+    }
+
+    if let Some(error) = geometry_error(rows) {
+        return Err(io::Error::other(error));
+    }
+
+    Ok(xyz(rows, title, usize::MAX))
+}
+
+/// Atom positions from an XYZ file's first frame.
+pub fn read_xyz_positions(path: &Path) -> io::Result<Vec<Vec3>> {
+    let text = fs::read_to_string(path)?;
+    let mut lines = text.lines();
+    let count: usize = lines
+        .next()
+        .and_then(|line| line.trim().parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Not an XYZ file"))?;
+    lines.next();
+
+    let posits: Vec<Vec3> = lines
+        .take(count)
+        .filter_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let [_, x, y, z, ..] = words.as_slice() else {
+                return None;
+            };
+
+            Some(Vec3::new(x.parse().ok()?, y.parse().ok()?, z.parse().ok()?))
+        })
+        .collect();
+
+    if posits.len() != count {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The XYZ file is truncated",
+        ));
+    }
+
+    Ok(posits)
+}
+
+/// Whether the geometry is a Gaussian-style Z-matrix, i.e. its first atom is an element alone.
+pub(super) fn is_zmatrix(geometry: &str) -> bool {
+    geometry
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or_default().trim())
+        .find(|line| !line.is_empty())
+        .is_some_and(|line| line.split_whitespace().count() == 1)
+}
+
+/// A Z-matrix variable row, e.g. `R = 1.075`, as `(name, value)`.
+pub(super) fn variable_row(row: &str) -> Option<(&str, &str)> {
+    let (name, value) = row.split_once('=')?;
+    let name = name.trim();
+
+    (name.split_whitespace().count() == 1).then(|| (name, value.trim()))
+}
+
+/// Each geometry row's element; `None` where unknown, or for a ghost atom.
+pub fn geometry_elements(geometry: &str) -> Vec<Option<Element>> {
+    geometry_rows(geometry)
+        .filter(|line| variable_row(line).is_none())
+        .map(|line| {
+            let symbol = line.split_whitespace().next().unwrap_or_default();
+            if symbol.contains(':') {
+                return None;
+            }
+
+            let letters: String = symbol
+                .chars()
+                .take_while(char::is_ascii_alphabetic)
+                .collect();
+
+            Element::from_letter(&letters).ok()
+        })
+        .collect()
+}
+
+/// Each geometry row's element and position. `None` for a Z-matrix, or if a row lacks either.
+pub fn geometry_atoms(geometry: &str) -> Option<Vec<(Element, Vec3)>> {
+    let positions = geometry_positions(geometry)?;
+
+    geometry_elements(geometry)
+        .into_iter()
+        .zip(positions)
+        .map(|(element, posit)| Some((element?, posit)))
+        .collect()
+}
+
+/// The geometry's atom rows, with row `order[i]` at `i`. Comment and blank rows are left out.
+pub fn reorder_rows(geometry: &str, order: &[usize]) -> String {
+    let rows: Vec<&str> = geometry_rows(geometry)
+        .filter(|line| variable_row(line).is_none())
+        .collect();
+
+    order
+        .iter()
+        .filter_map(|&i| rows.get(i).copied())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Each geometry row's position, matching [`geometry_elements`]. `None` for a Z-matrix, or if a
+/// row has no position.
+pub fn geometry_positions(geometry: &str) -> Option<Vec<Vec3>> {
+    if is_zmatrix(geometry) {
+        return None;
+    }
+
+    geometry_rows(geometry)
+        .filter(|line| variable_row(line).is_none())
+        .map(|line| {
+            let mut words = line.split_whitespace().skip(1);
+            let mut coord = || words.next()?.parse::<f64>().ok();
+
+            Some(Vec3::new(coord()?, coord()?, coord()?))
+        })
+        .collect()
+}
 
 /// Where an ORCA input's geometry goes.
 pub enum OrcaGeometry {
@@ -50,11 +203,12 @@ pub fn set_orca_rows(text: &str, body: Range<usize>, rows: &str) -> String {
     splice(text, body.clone(), &replace_rows(&text[body], rows, ""))
 }
 
+#[cfg(feature = "rustiq")]
 /// Replace a RustiQ runfile's `[molecule]` geometry with the XYZ itself, in Å.
 pub fn rustiq(text: &str, rows: &str, title: &str) -> Result<String, String> {
     let geometry =
         molecule_value(text, "geometry").ok_or("The runfile has no [molecule] geometry.")?;
-    let xyz = xtb_qc::xyz(rows, title, usize::MAX);
+    let xyz = xyz(rows, title, usize::MAX);
     let text = splice(text, geometry, &toml_string(&xyz));
 
     Ok(match molecule_value(&text, "units") {
@@ -229,6 +383,7 @@ fn splice(text: &str, range: Range<usize>, new: &str) -> String {
     format!("{}{new}{}", &text[..range.start], &text[range.end..])
 }
 
+#[cfg(feature = "rustiq")]
 /// The value of `name` in a runfile's `[molecule]` table.
 fn molecule_value(text: &str, name: &str) -> Option<Range<usize>> {
     let lines = line_ranges(text);
@@ -252,6 +407,7 @@ fn molecule_value(text: &str, name: &str) -> Option<Range<usize>> {
         })
 }
 
+#[cfg(feature = "rustiq")]
 /// The length of the TOML string `text` starts with.
 fn toml_string_len(text: &str) -> Option<usize> {
     for delimiter in ["'''", "\"\"\""] {

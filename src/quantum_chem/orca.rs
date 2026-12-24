@@ -11,9 +11,9 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::LazyLock,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
+pub use bio_files::orca::OrcaTask;
 pub use bio_files::orca::run::{is_bare_file_name, referenced_files};
 use bio_files::orca::{
     GeomOptThresh,
@@ -23,27 +23,28 @@ use bio_files::orca::{
     output,
     run::{helper_program, requested_procs},
 };
-pub(crate) use bio_files::qc_keyword_enum as keyword_enum;
-pub use bio_files::{
-    orca::OrcaTask,
-    qc::{Choice, electron_count, overridden},
-};
 use lin_alg::f64::Vec3;
-use mol_defs::molecules::MolType;
 use na_seq::Element;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    ScanPeak,
+    Choice, ScanPeak,
     atom_order::same_atoms,
-    input_geometry::{self, OrcaGeometry},
+    input_geometry::{
+        self, OrcaGeometry, geometry_elements, geometry_positions, is_zmatrix, variable_row,
+        xyz_file,
+    },
+    keyword_enum, overridden,
     progress::{self, ProgressWatcher},
-    runs,
+    runs::{self, MolTarget, create_results_dir},
 };
 use crate::external_tools::{
-    RunControl, Tool, find_executable, paths::find_on_path, process::run_tool_with_io,
-    process_executables_dir, run_tool_logged, shared_adapter::AdapterResult,
+    RunControl, Tool, find_executable,
+    paths::find_on_path,
+    process::run_tool_with_io,
+    run_tool_logged,
+    shared_adapter::{AdapterResult, collect_files},
 };
 use crate::project::qc;
 
@@ -859,35 +860,6 @@ impl Default for OrcaParams {
     }
 }
 
-/// Atoms as `* xyz` rows.
-pub fn xyz_rows(atoms: &[(Element, Vec3)]) -> String {
-    atoms
-        .iter()
-        .map(|(element, p)| {
-            format!(
-                "{:<2} {:>14.6} {:>14.6} {:>14.6}",
-                element.to_letter(),
-                p.x,
-                p.y,
-                p.z
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// An XYZ file of `* xyz` rows. Comment and blank rows are left out.
-pub fn xyz_file(rows: &str, comment: &str) -> String {
-    let rows: Vec<&str> = rows
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .collect();
-    let comment = comment.replace(['\r', '\n'], " ");
-
-    format!("{}\n{comment}\n{}\n", rows.len(), rows.join("\n"))
-}
-
 /// The `%geom Convergence` value matching an optimization threshold.
 fn geom_convergence(thresh: GeomOptThresh) -> &'static str {
     match thresh {
@@ -896,23 +868,6 @@ fn geom_convergence(thresh: GeomOptThresh) -> &'static str {
         GeomOptThresh::Tight => "Tight",
         GeomOptThresh::VeryTight => "VeryTight",
     }
-}
-
-/// Whether the geometry is a Gaussian-style Z-matrix, i.e. its first atom is an element alone.
-fn is_zmatrix(geometry: &str) -> bool {
-    geometry
-        .lines()
-        .map(|line| line.split('#').next().unwrap_or_default().trim())
-        .find(|line| !line.is_empty())
-        .is_some_and(|line| line.split_whitespace().count() == 1)
-}
-
-/// A Z-matrix variable row, e.g. `R = 1.075`, as `(name, value)`.
-fn variable_row(row: &str) -> Option<(&str, &str)> {
-    let (name, value) = row.split_once('=')?;
-    let name = name.trim();
-
-    (name.split_whitespace().count() == 1).then(|| (name, value.trim()))
 }
 
 /// The geometry's rows as written to the input: blank and variable rows left out, and variables
@@ -947,74 +902,6 @@ fn geometry_rows(geometry: &str) -> Vec<String> {
                 })
                 .collect::<Vec<_>>()
                 .join(" ")
-        })
-        .collect()
-}
-
-/// Each geometry row's element; `None` where unknown, or for a ghost atom.
-pub fn geometry_elements(geometry: &str) -> Vec<Option<Element>> {
-    geometry
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#') && variable_row(line).is_none())
-        .map(|line| {
-            let symbol = line.split_whitespace().next().unwrap_or_default();
-            if symbol.contains(':') {
-                return None;
-            }
-
-            let letters: String = symbol
-                .chars()
-                .take_while(char::is_ascii_alphabetic)
-                .collect();
-
-            Element::from_letter(&letters).ok()
-        })
-        .collect()
-}
-
-/// Each geometry row's element and position. `None` for a Z-matrix, or if a row lacks either.
-pub fn geometry_atoms(geometry: &str) -> Option<Vec<(Element, Vec3)>> {
-    let positions = geometry_positions(geometry)?;
-
-    geometry_elements(geometry)
-        .into_iter()
-        .zip(positions)
-        .map(|(element, posit)| Some((element?, posit)))
-        .collect()
-}
-
-/// The geometry's atom rows, with row `order[i]` at `i`. Comment and blank rows are left out.
-pub fn reorder_rows(geometry: &str, order: &[usize]) -> String {
-    let rows: Vec<&str> = geometry
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#') && variable_row(line).is_none())
-        .collect();
-
-    order
-        .iter()
-        .filter_map(|&i| rows.get(i).copied())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Each geometry row's position, matching [`geometry_elements`]. `None` for a Z-matrix, or if a
-/// row has no position.
-pub fn geometry_positions(geometry: &str) -> Option<Vec<Vec3>> {
-    if is_zmatrix(geometry) {
-        return None;
-    }
-
-    geometry
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#') && variable_row(line).is_none())
-        .map(|line| {
-            let mut words = line.split_whitespace().skip(1);
-            let mut coord = || words.next()?.parse::<f64>().ok();
-
-            Some(Vec3::new(coord()?, coord()?, coord()?))
         })
         .collect()
 }
@@ -2049,57 +1936,6 @@ impl OrcaParams {
     }
 }
 
-/// The molecule a run was made from, to apply its results to.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MolTarget {
-    pub mol_type: MolType,
-    pub index: usize,
-    /// Confirms the molecule at `index` is still the one the run was for.
-    pub ident: String,
-    pub atom_count: usize,
-    pub atom_ids: Vec<(u32, u8)>,
-}
-
-impl MolTarget {
-    pub fn to_json(&self) -> Value {
-        let mol_type = match self.mol_type {
-            MolType::Peptide => "peptide",
-            MolType::Ligand => "ligand",
-            MolType::NucleicAcid => "nucleic_acid",
-            MolType::Lipid => "lipid",
-            MolType::Pocket => "pocket",
-            MolType::Water => "water",
-        };
-
-        json!({
-            "mol_type": mol_type,
-            "index": self.index,
-            "ident": self.ident,
-            "atom_count": self.atom_count,
-            "atom_ids": self.atom_ids,
-        })
-    }
-
-    pub fn from_json(value: &Value) -> Option<Self> {
-        let mol_type = match value["mol_type"].as_str()? {
-            "peptide" => MolType::Peptide,
-            "ligand" => MolType::Ligand,
-            "nucleic_acid" => MolType::NucleicAcid,
-            "lipid" => MolType::Lipid,
-            "pocket" => MolType::Pocket,
-            _ => return None,
-        };
-
-        Some(Self {
-            mol_type,
-            index: value["index"].as_u64()? as usize,
-            ident: value["ident"].as_str()?.to_owned(),
-            atom_count: value["atom_count"].as_u64()? as usize,
-            atom_ids: serde_json::from_value(value["atom_ids"].clone()).unwrap_or_default(),
-        })
-    }
-}
-
 /// What to put in the run folder under a [`JobFile`]'s name.
 pub enum JobFileSource {
     Text(String),
@@ -2215,21 +2051,6 @@ impl OrcaJob {
             esp_grid_points,
         }
     }
-}
-
-/// `<process_executables>/results/<slug>/<timestamp>-<pid>`, created fresh.
-pub(crate) fn create_results_dir(slug: &str) -> io::Result<PathBuf> {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let directory = process_executables_dir()?
-        .join("results")
-        .join(slug)
-        .join(format!("{stamp}-{}", std::process::id()));
-
-    fs::create_dir_all(&directory)?;
-    Ok(directory)
 }
 
 /// Why ORCA can't run in parallel, if it can't. Parallel ORCA launches `*_mpi` programs through
@@ -2647,20 +2468,6 @@ fn export_esp_cube(
     Ok(())
 }
 
-pub(crate) fn collect_files(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            collect_files(&entry.path(), files)?;
-        } else if kind.is_file() {
-            files.push(entry.path());
-        }
-    }
-
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------------------------
 // Output parsing
 // ---------------------------------------------------------------------------------------------
@@ -2875,36 +2682,4 @@ fn write_output_geometry(text: &str, directory: &Path) -> io::Result<Option<Path
     )?;
 
     Ok(Some(path))
-}
-
-/// Atom positions from an XYZ file's first frame.
-pub fn read_xyz_positions(path: &Path) -> io::Result<Vec<Vec3>> {
-    let text = fs::read_to_string(path)?;
-    let mut lines = text.lines();
-    let count: usize = lines
-        .next()
-        .and_then(|line| line.trim().parse().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Not an XYZ file"))?;
-    lines.next();
-
-    let posits: Vec<Vec3> = lines
-        .take(count)
-        .filter_map(|line| {
-            let words: Vec<&str> = line.split_whitespace().collect();
-            let [_, x, y, z, ..] = words.as_slice() else {
-                return None;
-            };
-
-            Some(Vec3::new(x.parse().ok()?, y.parse().ok()?, z.parse().ok()?))
-        })
-        .collect();
-
-    if posits.len() != count {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "The XYZ file is truncated",
-        ));
-    }
-
-    Ok(posits)
 }

@@ -24,7 +24,7 @@ use na_seq::Element;
 
 use super::{
     axtb_qc::{self, AxtbMethod},
-    default_threads, orca,
+    default_threads, input_geometry, orca, runs,
     xtb_qc::{self, XtbMethod, XtbProgram},
 };
 use crate::{
@@ -598,7 +598,7 @@ fn analyze(
     progress: Arc<AtomicUsize>,
     control: RunControl,
 ) -> io::Result<Results> {
-    let directory = orca::create_results_dir("md_quantum_chem_workflows")?;
+    let directory = runs::create_results_dir("md_quantum_chem_workflows")?;
     let atoms: Vec<_> = mol.mol.atoms.iter().map(|a| a.element).collect();
     let electrons = atoms
         .iter()
@@ -688,7 +688,7 @@ fn analyze(
             )));
         }
 
-        let geometry = orca::xyz_rows(
+        let geometry = input_geometry::xyz_rows(
             &atoms
                 .iter()
                 .copied()

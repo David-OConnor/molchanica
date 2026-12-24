@@ -92,7 +92,7 @@ pub struct Settings {
 impl Settings {
     pub fn set_interactive(&mut self) {
         let defaults = Self::default();
-        self.density_fitting = defaults.density_fitting && !self.method.range_separated();
+        self.density_fitting = defaults.density_fitting;
         self.prune_grid = defaults.prune_grid;
         self.grid = defaults.grid;
     }

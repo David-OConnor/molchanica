@@ -9,6 +9,7 @@ pub(crate) mod pes;
 pub(crate) mod pocket;
 pub mod progress;
 pub mod runs;
+#[cfg(feature = "rustiq")]
 pub mod rustiq;
 pub mod trajectory;
 pub(crate) mod vibrations;
@@ -17,7 +18,10 @@ pub mod xtb_qc;
 
 use std::{sync::OnceLock, thread};
 
-pub(crate) use bio_files::qc::ScanPeak;
+pub(crate) use bio_files::{
+    qc::{Choice, ScanPeak, electron_count, overridden},
+    qc_keyword_enum as keyword_enum,
+};
 use sysinfo::System;
 
 pub(crate) const KCAL_PER_HARTREE: f64 = 627.509_474;

@@ -137,8 +137,11 @@ impl Engine {
             }
             IntegralPlan::Fitted(plan) => {
                 let params = Parameters::new(api, ParameterKind::DfGradient)?;
-                // Last use of the fitted plan. Reuse its three-index storage for the derivative.
-                params.set(ffi::DF_GRADIENT_MEMORY_POLICY, ffi::DF_GRADIENT_OVERWRITE)?;
+                if exchange {
+                    // Last use of the cached three-index tensor.
+                    params.set(ffi::DF_GRADIENT_MEMORY_POLICY, ffi::DF_GRADIENT_OVERWRITE)?;
+                }
+
                 let scale = if exchange { -1.0 } else { 0.0 };
                 compute!(
                     s,

@@ -1,5 +1,4 @@
-//! The ORCA backend of the quantum chemistry window: its input form, and its results summary.
-//! Inputs, runs, and output parsing are in [`crate::quantum_chem::orca`].
+//! ORCA form and results.
 
 mod goat;
 
@@ -7,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use bio_files::orca::{GeomOptThresh, basis_sets::BasisSet};
 use egui::{
-    Align, Button, CollapsingHeader, Color32, ComboBox, DragValue, FontSelection, Frame, Grid,
-    RichText, ScrollArea, TextEdit, TextStyle, TextWrapMode, Ui, text::LayoutJob,
+    Button, CollapsingHeader, Color32, ComboBox, DragValue, Frame, Grid, RichText, ScrollArea,
+    TextEdit, TextWrapMode, Ui,
 };
 use egui_file_dialog::{FileDialogConfig, Filter};
 use lin_alg::f64::Vec3;
@@ -16,131 +15,40 @@ use na_seq::Element;
 use serde_json::Value;
 
 use super::{
-    Dropdown, GeometryFrom, InputPreview, NO_MD_MOLS, QcApply, QcRequest, TWO_COLUMN_MIN_WIDTH,
-    electronic::Estimate, input_preview_ui, override_box, qmmm::Regions, zero_is_default,
+    Dropdown, GeometryFrom, InputPreview, QcRequest, TWO_COLUMN_MIN_WIDTH,
+    forms::{
+        GeometryInfo, GeometrySource, GeometrySources, InputMode, PREVIEW_MAX_ATOMS,
+        code_rows_height, geometry_buttons, heading, keyword_combo, molecule_heading, molecule_ui,
+    },
+    input_preview_ui, override_box,
+    qmmm::Regions,
+    zero_is_default,
 };
 use crate::{
     project::qc,
     quantum_chem::{
         KCAL_PER_HARTREE,
         atom_order::{AtomOrder, match_atoms},
-        input_geometry::{self, OrcaGeometry},
-        runs::SavedInput,
+        electron_count,
+        input_geometry::{
+            self, OrcaGeometry, geometry_atoms, geometry_elements, geometry_positions,
+            reorder_rows, xyz_file,
+        },
+        orca::{
+            AuxBasis, BASIS_CATEGORIES, COSMORS_SOLVENTS, ChargeScheme, DftGrid, Dispersion,
+            FreqKind, GOAT_ENSEMBLE_INPUT, IrcDirection, JobFile, JobFileSource, MAX_SCAN_COORDS,
+            METHODS, MdThermostat, NEB_PRODUCT, NebKind, OPT_THRESHOLDS, OrcaJob, OrcaParams,
+            OrcaTask, QmmmMm, Reference, RiApprox, SOLVENTS, ScanCoord, ScanKind, ScfAid, ScfConv,
+            Solvation, referenced_files, round_to,
+        },
+        runs::{MolTarget, SavedInput},
     },
     ui::{
-        COLOR_ACTION, COLOR_AMBER, ROW_SPACING,
+        COLOR_AMBER, ROW_SPACING,
         misc::{corner_resizable_text_edit, resizable_text_edit, selector_box, selector_option},
         popup::flex_lists::PageLists,
     },
 };
-
-/// Where an ORCA run's input comes from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::ui::popup) enum InputMode {
-    #[default]
-    Parameters,
-    Text,
-    Upload,
-}
-
-impl InputMode {
-    pub(super) const ALL: [Self; 3] = [Self::Parameters, Self::Text, Self::Upload];
-
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Parameters => "Set parameters here",
-            Self::Text => "Enter input",
-            Self::Upload => "Choose input file",
-        }
-    }
-}
-
-/// Molecules a geometry can be taken from, as the form describes them.
-pub(in crate::ui::popup) struct MolSummary {
-    pub name: String,
-    pub atom_count: usize,
-}
-
-/// Where the geometry buttons can take atoms from. Set by the window each frame.
-#[derive(Default)]
-pub(in crate::ui::popup) struct GeometrySources {
-    pub active: Option<MolSummary>,
-    pub proteins: Vec<String>,
-    pub ligands: Vec<String>,
-    /// Every molecule selected for MD, together.
-    pub md: Option<MolSummary>,
-}
-
-/// The molecules a form's geometry was taken from.
-pub(in crate::ui::popup) struct GeometrySource {
-    pub name: String,
-    /// Set when from a single molecule.
-    pub target: Option<MolTarget>,
-    /// Its rows' elements; the geometry is still these molecules' while they match.
-    pub elements: Vec<Option<Element>>,
-    pub rows: String,
-    pub inputs: qc::Inputs,
-    estimate: Option<Estimate>,
-}
-
-impl GeometrySource {
-    pub(super) fn new(
-        rows: String,
-        name: String,
-        target: Option<MolTarget>,
-        estimate: Option<Estimate>,
-        inputs: qc::Inputs,
-    ) -> Self {
-        Self {
-            name,
-            target,
-            elements: geometry_elements(&rows),
-            rows,
-            inputs,
-            estimate,
-        }
-    }
-
-    pub(in crate::ui::popup) fn suggest(
-        &self,
-        old: Option<&Self>,
-        charge: &mut i32,
-        multiplicity: &mut u32,
-    ) {
-        let Some(estimate) = self.estimate else {
-            return;
-        };
-
-        let previous = old
-            .and_then(|s| s.estimate)
-            .map_or((0, 1), Estimate::values);
-        if (*charge, *multiplicity) == previous && estimate.charge.abs() <= 20 {
-            (*charge, *multiplicity) = estimate.values();
-        }
-    }
-
-    pub fn saved(rows: String, name: String, saved: &SavedInput) -> Self {
-        let inputs = qc::saved_inputs(&saved.directory, &rows);
-
-        Self::new(rows, name, saved.target(), None, inputs)
-    }
-
-    /// Whether `geometry` is still the rows taken, whitespace aside.
-    pub fn unedited(&self, geometry: &str) -> bool {
-        self.rows.split_whitespace().eq(geometry.split_whitespace())
-    }
-
-    /// The molecule to apply results to. Its atom IDs are left out if `geometry` has been edited
-    /// since, as bond orders then can't be mapped to its atoms.
-    pub fn target(&self, geometry: &str) -> Option<MolTarget> {
-        let mut target = self.target.clone()?;
-        if !self.unedited(geometry) {
-            target.atom_ids.clear();
-        }
-
-        Some(target)
-    }
-}
 
 /// A geometry or file of the form's, other than the parameters' geometry.
 #[derive(Clone, Debug, PartialEq)]
@@ -745,9 +653,6 @@ fn read_xyz_rows(path: &Path) -> std::io::Result<String> {
     }
 }
 
-/// Atoms beyond this are left out of the preview.
-const PREVIEW_MAX_ATOMS: usize = 300;
-
 /// What the form asks of the window, which it can't do itself.
 #[derive(Default)]
 pub(in crate::ui::popup) struct FormEvent {
@@ -996,125 +901,11 @@ fn input_files_ui(
     }
 }
 
-/// A collapsible form section, open at first, with a link to its documentation.
-pub(super) fn heading(
-    id: &str,
-    title: &str,
-    docs: &str,
-    ui: &mut Ui,
-    add_contents: impl FnOnce(&mut Ui),
-) {
-    CollapsingHeader::new(title)
-        .id_salt((id, title))
-        .default_open(true)
-        .show(ui, |ui| {
-            if !docs.is_empty() {
-                ui.hyperlink_to("Documentation", docs);
-            }
-            add_contents(ui);
-        });
-}
-
-/// The Molecule section's [`heading`], naming the molecule the geometry is, while unedited.
-pub(super) fn molecule_heading(
-    id: &str,
-    geometry: &GeometryInfo,
-    ui: &mut Ui,
-    add_contents: impl FnOnce(&mut Ui),
-) {
-    let title = "Molecule";
-
-    // As the header's own text.
-    let font = FontSelection::Style(TextStyle::Button);
-    let style = ui.style();
-    let mut text = LayoutJob::default();
-    RichText::new(title).append_to(&mut text, style, font.clone(), Align::Center);
-    if let Some(name) = &geometry.exact_name {
-        RichText::new(format!("   {name}"))
-            .color(Color32::GREEN)
-            .append_to(&mut text, style, font, Align::Center);
-    }
-
-    CollapsingHeader::new(text)
-        .id_salt((id, title))
-        .default_open(true)
-        .show(ui, add_contents);
-}
-
-/// A dropdown over a keyword enum, or over `in` some of its values.
-macro_rules! keyword_combo {
-    ($ui:expr, $label:expr, $id:expr, $value:expr, in $options:expr, $help:expr $(, $docs:expr)?) => {{
-        $ui.horizontal(|ui| {
-            ui.label($label).on_hover_text($help);
-            ComboBox::from_id_salt($id)
-                .selected_text($value.label())
-                .show_ui(ui, |ui| {
-                    for option in $options {
-                        let response = ui.selectable_value($value, *option, option.label());
-                        if !option.help().is_empty() {
-                            response.on_hover_text(option.help());
-                        }
-                    }
-                })
-                .response
-                .on_hover_text($help);
-            $(
-                if let Some(url) = $docs {
-                    ui.hyperlink_to("Task docs", url);
-                }
-            )?
-        });
-    }};
-    ($ui:expr, $label:expr, $id:expr, $value:expr, $ty:ty, $help:expr $(, $docs:expr)?) => {
-        keyword_combo!($ui, $label, $id, $value, in <$ty>::ALL, $help $(, $docs)?)
-    };
-}
-pub(super) use keyword_combo;
-
-use crate::quantum_chem::orca::{
-    AuxBasis, BASIS_CATEGORIES, COSMORS_SOLVENTS, ChargeScheme, DftGrid, Dispersion, FreqKind,
-    GOAT_ENSEMBLE_INPUT, IrcDirection, JobFile, JobFileSource, MAX_SCAN_COORDS, METHODS,
-    MdThermostat, MolTarget, NEB_PRODUCT, NebKind, OPT_THRESHOLDS, OrcaJob, OrcaParams, OrcaTask,
-    QmmmMm, Reference, RiApprox, SOLVENTS, ScanCoord, ScanKind, ScfAid, ScfConv, Solvation,
-    electron_count, geometry_atoms, geometry_elements, geometry_positions, referenced_files,
-    reorder_rows, round_to, xyz_file,
-};
-
 const DOCS: &str = "https://www.faccts.de/docs/orca/7.0/manual/";
 
 const GEOMETRY_HELP: &str = "One atom per row: element, then x, y, z in Å. Or a Gaussian-style \
     Z-matrix (first row the element alone), written as * gzmt. For other coordinate formats, use \
     Enter input.";
-
-/// What a form knows of the geometry, as of the preview.
-pub(super) struct GeometryInfo {
-    pub atom_count: usize,
-    pub has_hydrogens: bool,
-    pub source: Option<String>,
-    estimate: Option<Estimate>,
-    nuclear: Option<i64>,
-    /// The molecule it came from, while the rows are unedited.
-    pub exact_name: Option<String>,
-}
-
-impl GeometryInfo {
-    pub fn new(elements: &[Option<Element>], source: Option<&GeometrySource>, rows: &str) -> Self {
-        Self {
-            atom_count: elements.len(),
-            has_hydrogens: elements.contains(&Some(Element::Hydrogen)),
-            source: source.map(|source| source.name.clone()),
-            estimate: source.filter(|s| s.unedited(rows)).and_then(|s| s.estimate),
-            nuclear: elements.iter().try_fold(0i64, |sum, el| {
-                let z = el.as_ref()?.atomic_number();
-
-                (z > 0).then_some(sum + i64::from(z))
-            }),
-            exact_name: source
-                .filter(|source| source.unedited(rows))
-                .map(|source| source.name.clone()),
-        }
-    }
-}
 
 /// The geometry's atoms, for naming and measuring scan coordinates.
 struct Atoms<'a> {
@@ -1437,188 +1228,6 @@ fn system_sections_ui(
             }
         },
     );
-}
-
-/// A form's molecule: the geometry, buttons to replace it with loaded molecules', and the charge
-/// and multiplicity, with `size_warning` if any. Returns which molecules to take the geometry
-/// from, if a button for it was clicked.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn molecule_ui(
-    rows: &mut String,
-    charge: &mut i32,
-    multiplicity: &mut u32,
-    geometry: &GeometryInfo,
-    sources: &GeometrySources,
-    geometry_help: &str,
-    size_warning: Option<&str>,
-    ui: &mut Ui,
-) -> Option<GeometryFrom> {
-    let atom_count = geometry.atom_count;
-    let source = &geometry.source;
-
-    let use_geometry = ui
-        .horizontal_wrapped(|ui| {
-            ui.label("Molecular geometry").on_hover_text(geometry_help);
-            geometry_buttons(sources, ui)
-        })
-        .inner;
-
-    let id = ui.make_persistent_id("qc_geometry");
-    // Auto-fill arrives on the next frame. Leave later manual resizes alone.
-    let was_empty = ui.data_mut(|data| {
-        let empty = data.get_temp_mut_or(id.with("empty"), true);
-
-        std::mem::replace(empty, rows.trim().is_empty())
-    });
-    let auto_filled = was_empty
-        && sources
-            .active
-            .as_ref()
-            .is_some_and(|mol| geometry.exact_name.as_ref() == Some(&mol.name));
-    let shrink = (use_geometry.is_some() || auto_filled).then(|| code_rows_height(2, ui));
-
-    let editor = TextEdit::multiline(rows)
-        .code_editor()
-        .hint_text(
-            "O    0.000000    0.000000    0.117300\n\
-             H    0.000000    0.757200   -0.469200\n\
-             H    0.000000   -0.757200   -0.469200",
-        )
-        .desired_rows(8)
-        .desired_width(f32::INFINITY);
-    corner_resizable_text_edit(ui, id, editor, 200., shrink);
-
-    let summary = match source {
-        Some(ident) => format!("{atom_count} atoms, from {ident}"),
-        None => format!("{atom_count} atoms"),
-    };
-    ui.label(RichText::new(summary).small());
-
-    if !geometry.has_hydrogens && atom_count > 1 {
-        ui.colored_label(COLOR_AMBER, "No hydrogens. Add them before running.");
-    }
-    if let Some(warning) = size_warning {
-        ui.colored_label(COLOR_AMBER, warning);
-    }
-
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Charge");
-        ui.add(DragValue::new(charge).range(-20..=20));
-        ui.add_space(8.);
-        ui.label("Multiplicity")
-            .on_hover_text("2S + 1. 1 for closed shells, 2 for one unpaired electron.");
-        ui.add(DragValue::new(multiplicity).range(1..=11));
-
-        if let Some(q) = geometry.estimate.filter(|q| q.charge.abs() <= 20) {
-            let (c, m) = q.values();
-            let label = format!("charge {c:+} · multiplicity {m}");
-            let hint = "Estimated from explicit hydrogens and bonding. Verify protonation and any open shells.";
-            if (*charge, *multiplicity) == (c, m) {
-                ui.weak(format!("Estimated {label}")).on_hover_text(hint);
-            } else if ui.small_button(format!("Use {label}")).on_hover_text(hint).clicked() {
-                (*charge, *multiplicity) = (c, m);
-            }
-        } else if atom_count > 0 {
-            ui.weak("Check charge and multiplicity manually.");
-        }
-
-        if let Some(n) = geometry.nuclear && atom_count > 0 {
-            let electrons = n - i64::from(*charge);
-            if electrons >= 0 && (electrons + i64::from(*multiplicity)) % 2 != 1 {
-                let low = 1 + (electrons % 2) as u32;
-                if ui.small_button(RichText::new(format!("Use multiplicity {low}")).color(COLOR_AMBER))
-                    .on_hover_text("Current multiplicity disagrees with the electron count. Use the lowest compatible value and check for open shells.")
-                    .clicked()
-                {
-                    *multiplicity = low;
-                }
-            }
-        }
-    });
-
-    use_geometry
-}
-
-/// The height of a code editor showing `rows` rows: e.g. a geometry, shrunk after loading one.
-fn code_rows_height(rows: usize, ui: &Ui) -> f32 {
-    let row_height = ui.text_style_height(&TextStyle::Monospace);
-
-    // A text edit's frame takes the button padding, whatever its stroke.
-    rows as f32 * row_height + 2. * ui.spacing().button_padding.y
-}
-
-/// Buttons to replace a geometry with the active molecule's atoms, or those of the molecules
-/// selected for MD. Returns which was clicked.
-pub(in crate::ui::popup) fn geometry_buttons(
-    sources: &GeometrySources,
-    ui: &mut Ui,
-) -> Option<GeometryFrom> {
-    let mut use_geometry = None;
-
-    let active = sources.active.as_ref();
-    let hover = active.map_or_else(String::new, |mol| {
-        format!(
-            "Replace the geometry with {}'s {} atoms.",
-            mol.name, mol.atom_count
-        )
-    });
-    if ui
-        .add_enabled(active.is_some(), Button::new("Use active molecule"))
-        .on_hover_text(hover)
-        .on_disabled_hover_text("No active molecule. Select one first.")
-        .clicked()
-    {
-        use_geometry = Some(GeometryFrom::Active);
-    }
-
-    if !sources.proteins.is_empty() {
-        ui.menu_button("Choose protein…", |ui| {
-            for (i, name) in sources.proteins.iter().enumerate() {
-                if ui
-                    .button(name)
-                    .on_hover_text("Use prepared atoms in visible chains.")
-                    .clicked()
-                {
-                    use_geometry = Some(GeometryFrom::Protein(i));
-                    ui.close();
-                }
-            }
-        });
-    }
-
-    if !sources.proteins.is_empty() && !sources.ligands.is_empty() {
-        ui.menu_button("Protein + ligand…", |ui| {
-            for (pi, protein) in sources.proteins.iter().enumerate() {
-                ui.menu_button(protein, |ui| {
-                    for (li, ligand) in sources.ligands.iter().enumerate() {
-                        if ui.button(ligand).clicked() {
-                            use_geometry = Some(GeometryFrom::ProteinLigand(pi, li));
-                            ui.close();
-                        }
-                    }
-                });
-            }
-        });
-    }
-
-    let md = sources.md.as_ref();
-    let hover = md.map_or_else(String::new, |mols| {
-        format!(
-            "Replace the geometry with the molecules selected for MD ({}): {} atoms, at \
-            their current positions. Each is used once, whatever its MD copy count.",
-            mols.name, mols.atom_count
-        )
-    });
-    if ui
-        .add_enabled(md.is_some(), Button::new("Use mols selected for MD"))
-        .on_hover_text(hover)
-        .on_disabled_hover_text(NO_MD_MOLS)
-        .clicked()
-    {
-        use_geometry = Some(GeometryFrom::MdSelection);
-    }
-
-    use_geometry
 }
 
 fn scf_section_ui(params: &mut OrcaParams, ui: &mut Ui) {
@@ -2598,274 +2207,21 @@ pub(in crate::ui::popup) fn primary_file(details: &Value, files: &[PathBuf]) -> 
         })
 }
 
-/// The energies, properties, charges, and frequencies ORCA or xTB reported, and buttons to apply
-/// the geometry or charges to the molecule the run was made from. `title`: e.g. "ORCA calculation".
-pub(in crate::ui::popup) fn summary_ui(
+pub(in crate::ui::popup) fn details_ui(
     details: &Value,
-    title: &str,
     lists: &mut PageLists,
     ui: &mut Ui,
 ) -> Option<QcRequest> {
-    let target = MolTarget::from_json(&details["molecule"]);
-
-    ui.strong(title);
-    let warnings = details["warnings"].as_array().into_iter().flatten();
-    for warning in [&details["orbital_warning"], &details["plot_warning"]]
-        .into_iter()
-        .chain(warnings)
-        .filter_map(Value::as_str)
-    {
-        ui.colored_label(COLOR_AMBER, warning);
-    }
-    let summary = &details["summary"];
-    ui.horizontal_wrapped(|ui| {
-        if let Some(task) = summary["task"].as_str() {
-            ui.label(task);
-        } else if let Some(solvent) = details["cosmors_solvent"].as_str() {
-            ui.label(format!("COSMO-RS ({solvent})"));
-        }
-        if let Some(method) = summary["method"].as_str() {
-            match summary["basis"].as_str().filter(|basis| !basis.is_empty()) {
-                Some(basis) => ui.label(format!("{method}/{basis}")),
-                None => ui.label(method),
-            };
-        }
-        if let (Some(charge), Some(mult)) =
-            (summary["charge"].as_i64(), summary["multiplicity"].as_u64())
-        {
-            ui.label(format!("charge {charge}, multiplicity {mult}"));
-        }
-        if let Some(solvation) = summary["solvation"].as_str() {
-            ui.label(solvation);
-        }
-        if let Some(aux) = summary["gpu_auxjk"].as_str() {
-            ui.label(format!("GPU RI-JK requested · {aux}"));
-        }
-        if let Some(target) = &target {
-            ui.label(format!("on {}", target.ident));
-        }
-    });
-
-    let mut request = super::optimization_ui(details, ui);
-    let show_energy = !super::has_optimized_geometry(details);
-    Grid::new("orca_summary").show(ui, |ui| {
-        let mut row = |label: &str, value: String| {
-            ui.label(label);
-            ui.label(RichText::new(value).color(Color32::WHITE));
-            ui.end_row();
-        };
-
-        if show_energy && let Some(energy) = details["energy_hartree"].as_f64() {
-            row("Final energy", format!("{energy:.10} E_h"));
-        }
-        if let Some(h) = details["enthalpy_hartree"].as_f64() {
-            row("Enthalpy", format!("{h:.10} E_h"));
-        }
-        if let Some(g) = details["gibbs_hartree"].as_f64() {
-            row("Gibbs free energy", format!("{g:.10} E_h"));
-        }
-        if let Some(g) = details["solvation_hartree"].as_f64() {
-            if details["tool_slug"] == "orca" {
-                let kcal = details["solvation_kcal_mol"]
-                    .as_f64()
-                    .unwrap_or(g * KCAL_PER_HARTREE);
-                row(
-                    "Solvation free energy (ΔGsolv)",
-                    format!("{g:.12} E_h · {kcal:.6} kcal/mol"),
-                );
-            } else {
-                row(
-                    "Solvation free energy",
-                    format!("{g:.6} E_h · {:.2} kcal/mol", g * KCAL_PER_HARTREE),
-                );
-            }
-        }
-        if let (Some(homo), Some(lumo)) = (details["homo_ev"].as_f64(), details["lumo_ev"].as_f64())
-        {
-            row(
-                "HOMO / LUMO",
-                format!("{homo:.3} / {lumo:.3} eV · gap {:.3} eV", lumo - homo),
-            );
-        }
-        if let Some(dipole) = details["dipole_debye"].as_f64() {
-            row("Dipole moment", format!("{dipole:.4} D"));
-        }
-        if let Some(ip) = details["ip_ev"].as_f64() {
-            row("Vertical ionization potential", format!("{ip:.4} eV"));
-        }
-        if let Some(ea) = details["ea_ev"].as_f64() {
-            row("Vertical electron affinity", format!("{ea:.4} eV"));
-        }
-        if let Some(omega) = details["electrophilicity_ev"].as_f64() {
-            row("Global electrophilicity index", format!("{omega:.4} eV"));
-        }
-    });
-
-    if let Some(path) = goat::summary_ui(details, lists, ui) {
-        request = Some(QcRequest::OpenGoatProducts(path));
-    }
-
-    if let Some(charges) = details["charges"].as_object() {
-        let schemes: Vec<(&String, Vec<f64>)> = charges
-            .iter()
-            .map(|(scheme, data)| {
-                let values = data["values"]
-                    .as_array()
-                    .map(|values| values.iter().filter_map(Value::as_f64).collect())
-                    .unwrap_or_default();
-                (scheme, values)
-            })
-            .collect();
-        let elements: Vec<&str> = charges
-            .values()
-            .next()
-            .and_then(|data| data["elements"].as_array())
-            .map(|elements| elements.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-
-        CollapsingHeader::new("Partial charges")
-            .default_open(true)
-            .show(ui, |ui| {
-                if let Some(target) = &target {
-                    ui.horizontal_wrapped(|ui| {
-                        for (scheme, values) in &schemes {
-                            if values.len() != target.atom_count {
-                                continue;
-                            }
-                            if ui
-                                .button(
-                                    RichText::new(format!("Assign {scheme}")).color(COLOR_ACTION),
-                                )
-                                .on_hover_text(format!(
-                                    "Replace {}'s partial charges with these.",
-                                    target.ident
-                                ))
-                                .clicked()
-                            {
-                                request = Some(QcRequest::Apply(QcApply::Charges {
-                                    target: target.clone(),
-                                    scheme: (*scheme).clone(),
-                                    values: values.clone(),
-                                }));
-                            }
-                        }
-                    });
-                }
-
-                lists.show(ui, "orca_charges", 150.0, |ui| {
-                    Grid::new("orca_charges_grid").striped(true).show(ui, |ui| {
-                        ui.strong("Atom");
-                        for (scheme, _) in &schemes {
-                            ui.strong(*scheme);
-                        }
-                        ui.end_row();
-
-                        for (i, element) in elements.iter().enumerate() {
-                            ui.label(format!("{} {element}", i + 1));
-                            for (_, values) in &schemes {
-                                ui.label(
-                                    values
-                                        .get(i)
-                                        .map_or_else(|| "—".to_owned(), |q| format!("{q:+.4}")),
-                                );
-                            }
-                            ui.end_row();
-                        }
-                    });
-                });
-            });
-    }
-
-    if let Some(fukui) = details["fukui"].as_object() {
-        let columns = ["f_plus", "f_minus", "f_zero"].map(|key| {
-            fukui[key]
-                .as_array()
-                .map(|values| values.iter().filter_map(Value::as_f64).collect::<Vec<_>>())
-                .unwrap_or_default()
-        });
-
-        CollapsingHeader::new("Fukui indices")
-            .default_open(true)
-            .show(ui, |ui| {
-                lists.show(ui, "fukui", 150.0, |ui| {
-                    Grid::new("fukui_grid").striped(true).show(ui, |ui| {
-                        ui.strong("Atom");
-                        ui.strong("f(+)").on_hover_text("Nucleophilic attack.");
-                        ui.strong("f(−)").on_hover_text("Electrophilic attack.");
-                        ui.strong("f(0)").on_hover_text("Radical attack.");
-                        ui.end_row();
-
-                        let elements = fukui["elements"].as_array().into_iter().flatten();
-                        for (i, element) in elements.enumerate() {
-                            ui.label(format!("{} {}", i + 1, element.as_str().unwrap_or("")));
-                            for column in &columns {
-                                ui.label(
-                                    column
-                                        .get(i)
-                                        .map_or_else(|| "—".to_owned(), |f| format!("{f:+.3}")),
-                                );
-                            }
-                            ui.end_row();
-                        }
-                    });
-                });
-            });
-    }
+    let products = goat::summary_ui(details, lists, ui);
 
     if let Some(rows) = details["scan"].as_array() {
-        scan_results_ui(rows, &summary["scan"], lists, ui);
+        scan_results_ui(rows, &details["summary"]["scan"], lists, ui);
     }
     if let Some(images) = details["neb_path"].as_array() {
         neb_path_ui(images, lists, ui);
     }
 
-    if let Some(modes) = details["vibrational_modes"].as_array() {
-        let imaginary = modes
-            .iter()
-            .filter(|mode| mode["imaginary"].as_bool() == Some(true))
-            .count();
-        let title = match imaginary {
-            0 => "Vibrational modes".to_owned(),
-            n => format!("Vibrational modes · {n} imaginary"),
-        };
-
-        CollapsingHeader::new(title)
-            .id_salt("orca_modes")
-            .default_open(true)
-            .show(ui, |ui| {
-                lists.show(ui, "orca_modes", 150.0, |ui| {
-                    Grid::new("orca_modes_grid").striped(true).show(ui, |ui| {
-                        for heading in ["Mode", "Frequency (cm^-1)", "IR intensity (km/mol)"] {
-                            ui.strong(heading);
-                        }
-                        ui.end_row();
-
-                        for mode in modes {
-                            let frequency = mode["frequency_cm1"].as_f64().unwrap_or_default();
-                            let text = RichText::new(format!("{frequency:.2}"));
-                            let text = if mode["imaginary"].as_bool() == Some(true) {
-                                text.color(COLOR_AMBER)
-                            } else {
-                                text
-                            };
-
-                            ui.label(mode["mode"].to_string());
-                            ui.label(text);
-                            ui.label(
-                                mode["ir_intensity_km_mol"]
-                                    .as_f64()
-                                    .map_or_else(|| "—".to_owned(), |v| format!("{v:.2}")),
-                            );
-                            ui.end_row();
-                        }
-                    });
-                });
-            });
-    }
-
-    ui.separator();
-
-    request
+    products.map(QcRequest::OpenGoatProducts)
 }
 
 /// A NEB path's images, from ORCA's path summary.

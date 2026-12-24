@@ -9,14 +9,13 @@ use std::{
 use bio_files::xtb::qc;
 pub use bio_files::xtb::qc::{
     DOCS, GFN_SOLVATIONS, GXTB_DOCS, OptLevel, SOLVENTS, XtbMethod, XtbParams, XtbProgram,
-    XtbSolvation, XtbTask, geometry_error, geometry_rows, xyz,
+    XtbSolvation, XtbTask,
 };
 use serde_json::{Value, json};
 
 use super::{
-    orca::{MolTarget, create_results_dir},
     progress::{self, ProgressWatcher},
-    runs,
+    runs::{self, MolTarget, create_results_dir},
 };
 use crate::external_tools::{
     RunControl, Tool, find_executable, remote, run_tool_logged, shared_adapter::AdapterResult,

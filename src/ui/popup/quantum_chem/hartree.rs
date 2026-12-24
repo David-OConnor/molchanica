@@ -1,6 +1,4 @@
-//! The Hartree backend of the quantum chemistry window: its input form, and how its results are
-//! listed. Runs are in [`crate::quantum_chem::hartree_qc`]; the results summary is shared with
-//! ORCA's.
+//! Hartree form and results.
 
 use std::path::{Path, PathBuf};
 
@@ -9,30 +7,26 @@ use na_seq::Element;
 use serde_json::Value;
 
 use super::{
-    Dropdown, GeometryFrom, InputPreview, TWO_COLUMN_MIN_WIDTH, input_preview_ui, memory_gib,
-    orca::{
-        GeometryInfo, GeometrySource, GeometrySources, heading, keyword_combo, molecule_heading,
-        molecule_ui,
+    Dropdown, GeometryFrom, InputPreview, TWO_COLUMN_MIN_WIDTH,
+    forms::{
+        GEOMETRY_HELP, GeometryInfo, GeometrySource, GeometrySources, PREVIEW_MAX_ATOMS, heading,
+        keyword_combo, molecule_heading, molecule_ui,
     },
-    rustiq::orbital_energies_ui,
+    input_preview_ui, memory_gib,
+    results::orbital_energies_ui,
 };
 use crate::{
     quantum_chem::{
+        Choice,
         hartree_qc::{
             BASIS_SETS, DOCS, DispersionKind, HartreeParams, HartreeSolvation, HartreeTask,
             IntegralBackend, METHODS, MethodKind,
         },
-        orca::{Choice, MolTarget, geometry_elements},
-        runs::SavedInput,
-        xtb_qc,
+        input_geometry::{self, geometry_elements},
+        runs::{MolTarget, SavedInput},
     },
     ui::{COLOR_AMBER, popup::flex_lists::PageLists},
 };
-
-/// Atoms beyond this are left out of the preview.
-const PREVIEW_MAX_ATOMS: usize = 300;
-
-const GEOMETRY_HELP: &str = "One atom per row: element, then x, y, z in Å.";
 
 /// The Hartree form's state.
 #[derive(Default)]
@@ -57,7 +51,7 @@ impl HartreeForm {
             return Some("Choose a method.".into());
         }
 
-        xtb_qc::geometry_error(&self.params.geometry)
+        input_geometry::geometry_error(&self.params.geometry)
     }
 
     /// Default parameters, keeping the CPU threads.
@@ -230,7 +224,7 @@ fn parameters_ui(
     for warning in params.warnings(elements) {
         ui.colored_label(COLOR_AMBER, warning);
     }
-    if let Some(error) = xtb_qc::geometry_error(&params.geometry) {
+    if let Some(error) = input_geometry::geometry_error(&params.geometry) {
         ui.colored_label(COLOR_AMBER, error);
     }
 

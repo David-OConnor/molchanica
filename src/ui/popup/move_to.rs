@@ -33,7 +33,7 @@ pub(super) struct Target {
 }
 
 impl Target {
-    fn resolve<'a>(
+    pub(super) fn resolve<'a>(
         &self,
         state: &'a State,
     ) -> Result<(MolGenericRef<'a>, Option<&'a [usize]>), &'static str> {

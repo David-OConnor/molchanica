@@ -18,8 +18,9 @@ use na_seq::Element;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    KCAL_PER_HARTREE,
+    KCAL_PER_HARTREE, input_geometry,
     orca::{self, OrcaJob, OrcaParams, OrcaTask, ScanCoord, Solvation, qmmm::ranges},
+    runs,
 };
 use crate::{external_tools::RunControl, project::qc};
 pub(crate) use model::{
@@ -255,11 +256,11 @@ fn create(prepared: Prepared) -> io::Result<(PathBuf, Manifest)> {
         )?;
     }
 
-    let root = orca::create_results_dir("pocket")?;
+    let root = runs::create_results_dir("pocket")?;
     qc::save(&root, "reactant.xyz", &prepared.inputs)?;
     fs::write(
         root.join("reactant.xyz"),
-        orca::xyz_file(&orca::xyz_rows(&model.atoms), "Prepared reactant"),
+        input_geometry::xyz_file(&input_geometry::xyz_rows(&model.atoms), "Prepared reactant"),
     )?;
     if let Some(ff) = prepared.force_field {
         fs::write(root.join(FF), ff.as_bytes())?;
@@ -268,7 +269,7 @@ fn create(prepared: Prepared) -> io::Result<(PathBuf, Manifest)> {
     if let Some(atoms) = &guess {
         fs::write(
             root.join("seed.xyz"),
-            orca::xyz_file(&orca::xyz_rows(atoms), "TS guess"),
+            input_geometry::xyz_file(&input_geometry::xyz_rows(atoms), "TS guess"),
         )?;
     }
 
@@ -362,7 +363,7 @@ fn params(
     stage: usize,
 ) -> io::Result<OrcaParams> {
     let mut p = OrcaParams {
-        geometry: orca::xyz_rows(x),
+        geometry: input_geometry::xyz_rows(x),
         qmmm_ff: FF.into(),
         prepared_qmmm_ff: ff,
         qm_atoms: ranges(model.qm.iter().copied()),

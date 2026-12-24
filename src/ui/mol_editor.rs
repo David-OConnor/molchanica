@@ -570,6 +570,7 @@ fn file_controls(
             .mol_editor
             .mol_i_in_state
             .filter(|&i| i < state.ligands.len());
+
         for (label, exit, update, discard) in [
             ("Add and keep editing", false, false, false),
             ("Update and keep editing", false, true, false),
@@ -578,6 +579,15 @@ fn file_controls(
             ("Update and exit", true, true, false),
             ("Discard and exit", true, false, true),
         ] {
+            let color = if discard {
+                COLOR_REMOVE
+            } else if exit {
+                COLOR_ACTIVE
+            } else {
+                Color32::WHITE
+            };
+            let label = RichText::new(label).color(color);
+
             if ui
                 .add_enabled(!update || original.is_some(), egui::Button::new(label))
                 .clicked()

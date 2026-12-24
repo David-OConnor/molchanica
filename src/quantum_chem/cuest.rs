@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{
-    orca::{self, MolTarget},
-    runs, xtb_qc,
+    input_geometry,
+    runs::{self, MolTarget},
 };
 use crate::{
     external_tools::{RunControl, shared_adapter::AdapterResult},
@@ -78,11 +78,11 @@ impl Params {
             self.optimization.validate()?;
         }
 
-        if let Some(error) = xtb_qc::geometry_error(&self.geometry) {
+        if let Some(error) = input_geometry::geometry_error(&self.geometry) {
             return Err(io::Error::other(error));
         }
 
-        let atoms = orca::geometry_atoms(&self.geometry).ok_or_else(|| {
+        let atoms = input_geometry::geometry_atoms(&self.geometry).ok_or_else(|| {
             io::Error::other("Expected element symbols and Cartesian coordinates.")
         })?;
         let atoms: Vec<_> = atoms
@@ -140,12 +140,12 @@ pub fn run(
 
     check_cancelled()?;
     let system = params.system()?;
-    let directory = orca::create_results_dir("cuest")?;
+    let directory = runs::create_results_dir("cuest")?;
     control.set_directory(&directory);
     runs::save_form(&directory, runs::params_form(&params, title).as_ref());
     qc::save(&directory, "geometry.xyz", &inputs)?;
     let geometry = directory.join("geometry.xyz");
-    fs::write(&geometry, orca::xyz_file(&params.geometry, title))?;
+    fs::write(&geometry, input_geometry::xyz_file(&params.geometry, title))?;
 
     let settings = &params.settings;
     let method = settings.method.name();

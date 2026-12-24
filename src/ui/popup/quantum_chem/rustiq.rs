@@ -1,5 +1,4 @@
-//! The RustiQ backend of the quantum chemistry window: its input form, and how its results are
-//! listed. Runs are in [`crate::quantum_chem::rustiq`]; the results summary is shared with ORCA's.
+//! RustiQ form and results.
 
 use std::{
     ops::RangeInclusive,
@@ -15,21 +14,21 @@ use na_seq::Element;
 use serde_json::Value;
 
 use super::{
-    Dropdown, GeometryFrom, InputPreview, TWO_COLUMN_MIN_WIDTH, input_preview_ui, memory_gib,
-    orca::{
-        GeometryInfo, GeometrySource, GeometrySources, InputMode, heading, keyword_combo,
-        molecule_heading, molecule_ui,
+    Dropdown, GeometryFrom, InputPreview, TWO_COLUMN_MIN_WIDTH,
+    forms::{
+        GEOMETRY_HELP, GeometryInfo, GeometrySource, GeometrySources, InputMode, PREVIEW_MAX_ATOMS,
+        heading, keyword_combo, molecule_heading, molecule_ui,
     },
+    input_preview_ui, memory_gib,
+    results::orbital_energies_ui,
 };
 use crate::{
     quantum_chem::{
-        input_geometry,
-        orca::{MolTarget, geometry_elements},
-        runs::SavedInput,
+        input_geometry::{self, geometry_elements},
+        runs::{MolTarget, SavedInput},
         rustiq::{
             BASIS_SETS, BSE, DOCS, Guess, Reference, RustiqMethod, RustiqParams, frozen_core,
         },
-        xtb_qc,
     },
     ui::{
         COLOR_AMBER, ROW_SPACING,
@@ -37,11 +36,6 @@ use crate::{
         popup::flex_lists::PageLists,
     },
 };
-
-/// Atoms beyond this are left out of the preview.
-const PREVIEW_MAX_ATOMS: usize = 300;
-
-const GEOMETRY_HELP: &str = "One atom per row: element, then x, y, z in Å.";
 
 /// The RustiQ form's state.
 #[derive(Default)]
@@ -75,7 +69,7 @@ impl RustiqForm {
             InputMode::Parameters if self.params.basis().is_empty() => {
                 Some("Choose a basis set.".into())
             }
-            InputMode::Parameters => xtb_qc::geometry_error(&self.params.geometry),
+            InputMode::Parameters => input_geometry::geometry_error(&self.params.geometry),
             InputMode::Text if self.text.trim().is_empty() => {
                 Some("Enter a RustiQ runfile.".into())
             }
@@ -396,7 +390,7 @@ fn parameters_ui(
     for warning in params.warnings(elements) {
         ui.colored_label(COLOR_AMBER, warning);
     }
-    if let Some(error) = xtb_qc::geometry_error(&params.geometry) {
+    if let Some(error) = input_geometry::geometry_error(&params.geometry) {
         ui.colored_label(COLOR_AMBER, error);
     }
 
@@ -674,55 +668,4 @@ pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, u
     orbital_energies_ui(details, "rustiq_orbitals", lists, ui);
 
     ui.separator();
-}
-
-/// The orbital energies, from `details["orbital_energies"]`: index, spin, occupation, and energy.
-pub(in crate::ui::popup) fn orbital_energies_ui(
-    details: &Value,
-    id: &'static str,
-    lists: &mut PageLists,
-    ui: &mut Ui,
-) {
-    let Some(orbitals) = details["orbital_energies"]
-        .as_array()
-        .filter(|orbitals| !orbitals.is_empty())
-    else {
-        return;
-    };
-    let spins = orbitals
-        .iter()
-        .any(|orbital| orbital["spin"].as_str().is_some_and(|s| !s.is_empty()));
-
-    CollapsingHeader::new("Orbital energies")
-        .id_salt(id)
-        .show(ui, |ui| {
-            lists.show(ui, id, 150.0, |ui| {
-                Grid::new((id, "grid")).striped(true).show(ui, |ui| {
-                    ui.strong("Orbital");
-                    if spins {
-                        ui.strong("Spin");
-                    }
-                    ui.strong("Occupation");
-                    ui.strong("Energy (E_h)");
-                    ui.strong("Energy (eV)");
-                    ui.end_row();
-
-                    for orbital in orbitals {
-                        let energy = orbital["energy_hartree"].as_f64().unwrap_or_default();
-
-                        ui.label(orbital["index"].to_string());
-                        if spins {
-                            ui.label(orbital["spin"].as_str().unwrap_or_default());
-                        }
-                        ui.label(format!(
-                            "{}",
-                            orbital["occupation"].as_f64().unwrap_or_default()
-                        ));
-                        ui.label(format!("{energy:.6}"));
-                        ui.label(format!("{:.4}", energy * 27.211_386_245_988));
-                        ui.end_row();
-                    }
-                });
-            });
-        });
 }

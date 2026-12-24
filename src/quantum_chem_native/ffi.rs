@@ -81,6 +81,7 @@ pub(super) const DF_GRADIENT_MEMORY_POLICY: i32 = 0;
 pub(super) const DF_GRADIENT_OVERWRITE: i32 = 2;
 pub(super) const DF_LRC_EXCHANGE_FRACTION: i32 = 4;
 pub(super) const DF_LRC_OMEGA: i32 = 5;
+pub(super) const DF_THREE_INDEX_INTEGRAL_DIRECT: i32 = 6;
 
 #[derive(Default, Clone, Copy)]
 #[repr(C)]

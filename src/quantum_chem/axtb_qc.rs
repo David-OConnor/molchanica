@@ -8,10 +8,7 @@ pub use bio_files::xtb::axtb::{
 };
 use serde_json::Value;
 
-use super::{
-    orca::{MolTarget, create_results_dir},
-    runs,
-};
+use super::runs::{self, MolTarget, create_results_dir};
 use crate::external_tools::{RunControl, shared_adapter::AdapterResult};
 
 pub struct AxtbJob {

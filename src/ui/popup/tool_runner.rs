@@ -31,9 +31,9 @@ use super::{
     quantum_chem::{
         self, GeometryFrom, PythonPreview, QcApply, QcRequest,
         axtb::AxtbForm,
+        forms::{GeometrySource, GeometrySources},
         hartree::HartreeForm,
-        orca::{GeometrySource, GeometrySources, OrcaForm},
-        rustiq::RustiqForm,
+        orca::OrcaForm,
         xtb::XtbForm,
     },
 };
@@ -50,10 +50,8 @@ use crate::{
     file_io::sequence::{load_sequences, seq_exts_open},
     project::qc,
     quantum_chem::{
-        input_geometry,
-        orca::MolTarget,
-        pocket,
-        runs::{self, RecentRun, SavedInput},
+        input_geometry, pocket,
+        runs::{self, MolTarget, RecentRun, SavedInput},
         vibrations,
         xtb_qc::XtbProgram,
     },
@@ -1209,6 +1207,7 @@ enum FileAction {
     QmmmProject(PathBuf),
     /// The ORCA NEB product, or a file its input refers to.
     OrcaFile(quantum_chem::orca::GeometrySlot),
+    #[cfg(feature = "rustiq")]
     RustiqInput,
     Export(PathBuf),
 }
@@ -1304,7 +1303,8 @@ pub(crate) struct ToolWindow {
     /// The g-xTB program's form; the same as xTB's.
     pub(super) gxtb: XtbForm,
     pub(super) axtb: AxtbForm,
-    pub(super) rustiq: RustiqForm,
+    #[cfg(feature = "rustiq")]
+    pub(super) rustiq: quantum_chem::rustiq::RustiqForm,
     pub(super) hartree: HartreeForm,
     #[cfg(cuest)]
     pub(super) cuest: quantum_chem::cuest::Form,
@@ -1371,7 +1371,8 @@ impl ToolWindow {
             xtb: XtbForm::new(XtbProgram::Xtb),
             gxtb: XtbForm::new(XtbProgram::Gxtb),
             axtb: AxtbForm::default(),
-            rustiq: RustiqForm::default(),
+            #[cfg(feature = "rustiq")]
+            rustiq: Default::default(),
             hartree: HartreeForm::default(),
             #[cfg(cuest)]
             cuest: Default::default(),
@@ -1421,7 +1422,10 @@ impl ToolWindow {
         self.xtb.params.threads = self.threads[&Tool::Xtb];
         self.gxtb.params.threads = self.threads[&Tool::Gxtb];
         self.axtb.params.threads = self.threads[&Tool::Axtb];
-        self.rustiq.params.threads = self.threads[&Tool::RustIq];
+        #[cfg(feature = "rustiq")]
+        {
+            self.rustiq.params.threads = self.threads[&Tool::RustIq];
+        }
         self.hartree.params.threads = self.threads[&Tool::Hartree];
 
         added
@@ -1435,6 +1439,7 @@ impl ToolWindow {
             (Tool::Xtb, self.xtb.params.threads),
             (Tool::Gxtb, self.gxtb.params.threads),
             (Tool::Axtb, self.axtb.params.threads),
+            #[cfg(feature = "rustiq")]
             (Tool::RustIq, self.rustiq.params.threads),
             (Tool::Hartree, self.hartree.params.threads),
         ];
@@ -1555,6 +1560,7 @@ impl ToolWindow {
     pub(super) fn set_text_geometry(&mut self, rows: String, name: String, inputs: qc::Inputs) {
         let result = match self.tool {
             Tool::Orca => self.orca.set_text_geometry(rows, name, inputs),
+            #[cfg(feature = "rustiq")]
             Tool::RustIq => self.rustiq.set_text_geometry(&rows, &name, inputs),
             Tool::Psi4 | Tool::PyScf => match self.forms.get_mut(&self.tool) {
                 Some(form) => {
@@ -1931,6 +1937,7 @@ impl ToolWindow {
             self.draw_axtb(remote, ui);
             return None;
         }
+        #[cfg(feature = "rustiq")]
         if self.tool == Tool::RustIq {
             self.draw_rustiq(remote, ui);
             return None;
@@ -2357,7 +2364,7 @@ impl ToolWindow {
             self.request = Some(QcRequest::OrcaText);
         }
         if let Some(from) = use_geometry {
-            self.request = Some(QcRequest::OrcaGeometry(from));
+            self.request = Some(QcRequest::FormGeometry(from));
         } else if build_qmmm_ff {
             self.request = Some(QcRequest::OrcaBuildForceField);
         }
@@ -2395,7 +2402,7 @@ impl ToolWindow {
             };
             let use_geometry = quantum_chem::xtb::form_ui(form, &self.sources, footer_height, ui);
             if let Some(from) = use_geometry {
-                self.request = Some(QcRequest::XtbGeometry(program, from));
+                self.request = Some(QcRequest::FormGeometry(from));
             }
         });
 
@@ -2414,7 +2421,7 @@ impl ToolWindow {
             let use_geometry =
                 quantum_chem::axtb::form_ui(&mut self.axtb, &self.sources, self.footer_height, ui);
             if let Some(from) = use_geometry {
-                self.request = Some(QcRequest::AxtbGeometry(from));
+                self.request = Some(QcRequest::FormGeometry(from));
             }
         });
 
@@ -2456,7 +2463,7 @@ impl ToolWindow {
                 ui,
             );
             if let Some(from) = use_geometry {
-                self.request = Some(QcRequest::HartreeGeometry(from));
+                self.request = Some(QcRequest::FormGeometry(from));
             }
         });
 
@@ -2466,6 +2473,7 @@ impl ToolWindow {
         }
     }
 
+    #[cfg(feature = "rustiq")]
     /// The RustiQ backend's form and controls.
     fn draw_rustiq(&mut self, remote: bool, ui: &mut Ui) {
         let busy = self.busy();
@@ -2492,7 +2500,7 @@ impl ToolWindow {
             self.dialog.pick_file();
         }
         if let Some(from) = use_geometry {
-            self.request = Some(QcRequest::RustiqGeometry(from));
+            self.request = Some(QcRequest::FormGeometry(from));
         }
         if let Some(from) = text_geometry {
             self.request = Some(QcRequest::TextGeometry(from));
@@ -2866,6 +2874,7 @@ impl ToolWindow {
             Tool::Xtb => self.xtb.restore(&saved),
             Tool::Gxtb => self.gxtb.restore(&saved),
             Tool::Axtb => self.axtb.restore(&saved),
+            #[cfg(feature = "rustiq")]
             Tool::RustIq => self.rustiq.restore(&saved),
             Tool::Hartree => self.hartree.restore(&saved),
             #[cfg(cuest)]
@@ -3004,6 +3013,7 @@ impl ToolWindow {
                     self.error = Some(error.to_string());
                 }
             }
+            #[cfg(feature = "rustiq")]
             Some(FileAction::RustiqInput) => self.rustiq.input_file = path.display().to_string(),
             Some(FileAction::Export(source)) => {
                 let same_path = source.canonicalize().is_ok_and(|source| {
@@ -3177,27 +3187,29 @@ impl ToolWindow {
         let mut export =
             quantum_chem::scan_peak_ui(&result.details["scan_peak"], &result.directory, lists, ui);
 
-        if *tool == Tool::PyScf {
-            quantum_chem::pyscf_summary_ui(&result.details, lists, ui);
-        }
-        if *tool == Tool::Psi4 {
-            quantum_chem::summary_ui(&result.details, lists, ui);
-            if let Some(request) = quantum_chem::bond_orders::psi4_ui(result, ui) {
-                self.request = Some(request);
-            }
+        if let Some(request) = quantum_chem::results::summary_ui(&result.details, *tool, lists, ui)
+        {
+            self.request = Some(request);
         }
 
         if *tool == Tool::Orca
-            && let Some(request) =
-                quantum_chem::orca::summary_ui(&result.details, "ORCA calculation", lists, ui)
+            && let Some(request) = quantum_chem::orca::details_ui(&result.details, lists, ui)
         {
             self.request = Some(request);
         }
-        if *tool == Tool::Orca
-            && let Some(request) = quantum_chem::bond_orders::orca_ui(&result.details, ui)
-        {
+
+        let bond_orders = match tool {
+            Tool::Psi4 => quantum_chem::bond_orders::psi4_ui(result, ui),
+            Tool::Orca | Tool::Hartree => quantum_chem::bond_orders::mayer_ui(&result.details, ui),
+            Tool::Xtb | Tool::Gxtb | Tool::Axtb => {
+                quantum_chem::bond_orders::wiberg_ui(&result.details, ui)
+            }
+            _ => None,
+        };
+        if let Some(request) = bond_orders {
             self.request = Some(request);
         }
+
         if *tool == Tool::Orca
             && result.details["vibrational_modes"]
                 .as_array()
@@ -3219,60 +3231,17 @@ impl ToolWindow {
                 Err(error) => self.error = Some(error.to_string()),
             }
         }
-        if matches!(tool, Tool::Xtb | Tool::Gxtb) {
-            let heading = if *tool == Tool::Gxtb {
-                "g-xTB calculation"
-            } else {
-                "xTB calculation"
-            };
-            if let Some(request) =
-                quantum_chem::orca::summary_ui(&result.details, heading, lists, ui)
-            {
-                self.request = Some(request);
-            }
-            if let Some(request) = quantum_chem::bond_orders::xtb_ui(&result.details, ui) {
-                self.request = Some(request);
-            }
+
+        match tool {
+            Tool::Axtb => quantum_chem::axtb::details_ui(&result.details, lists, ui),
+            Tool::Hartree => quantum_chem::hartree::details_ui(&result.details, lists, ui),
+            #[cfg(feature = "rustiq")]
+            Tool::RustIq => quantum_chem::rustiq::details_ui(&result.details, lists, ui),
+            #[cfg(cuest)]
+            Tool::Cuest => quantum_chem::cuest::details_ui(&result.details, lists, ui),
+            _ => {}
         }
-        if *tool == Tool::Axtb {
-            if let Some(request) =
-                quantum_chem::orca::summary_ui(&result.details, "axtb calculation", lists, ui)
-            {
-                self.request = Some(request);
-            }
-            if let Some(request) = quantum_chem::bond_orders::xtb_ui(&result.details, ui) {
-                self.request = Some(request);
-            }
-            quantum_chem::axtb::details_ui(&result.details, lists, ui);
-        }
-        if *tool == Tool::RustIq {
-            if let Some(request) =
-                quantum_chem::orca::summary_ui(&result.details, "RustiQ calculation", lists, ui)
-            {
-                self.request = Some(request);
-            }
-            quantum_chem::rustiq::details_ui(&result.details, lists, ui);
-        }
-        #[cfg(cuest)]
-        if *tool == Tool::Cuest {
-            if let Some(request) =
-                quantum_chem::orca::summary_ui(&result.details, "cuEST calculation", lists, ui)
-            {
-                self.request = Some(request);
-            }
-            quantum_chem::cuest::details_ui(&result.details, lists, ui);
-        }
-        if *tool == Tool::Hartree {
-            if let Some(request) =
-                quantum_chem::orca::summary_ui(&result.details, "Hartree calculation", lists, ui)
-            {
-                self.request = Some(request);
-            }
-            if let Some(request) = quantum_chem::bond_orders::orca_ui(&result.details, ui) {
-                self.request = Some(request);
-            }
-            quantum_chem::hartree::details_ui(&result.details, lists, ui);
-        }
+
         if *tool == Tool::Boltz2 {
             let outputs = self
                 .boltz_outputs
@@ -3807,6 +3776,7 @@ fn output_label(tool: Tool, result: &AdapterResult, path: &Path) -> String {
         Tool::Orca => Some(quantum_chem::orca::output_name(path)),
         Tool::Xtb | Tool::Gxtb => Some(quantum_chem::xtb::output_name(path)),
         Tool::Axtb => Some(quantum_chem::axtb::output_name(path)),
+        #[cfg(feature = "rustiq")]
         Tool::RustIq => Some(quantum_chem::rustiq::output_name(path)),
         Tool::Hartree => Some(quantum_chem::hartree::output_name(path)),
         #[cfg(cuest)]
@@ -3922,6 +3892,7 @@ fn primary_file(tool: Tool, result: &AdapterResult) -> Option<PathBuf> {
     if tool == Tool::Axtb {
         return quantum_chem::axtb::primary_file(&result.details, &result.files);
     }
+    #[cfg(feature = "rustiq")]
     if tool == Tool::RustIq {
         return quantum_chem::rustiq::primary_file(&result.files);
     }
@@ -4273,6 +4244,14 @@ fn fields_ui(
                                     height,
                                     ui,
                                 );
+
+                                if tool == Tool::Psi4 && field.name == "basis" {
+                                    quantum_chem::psi4_density_fitting_ui(
+                                        &form.contract,
+                                        &mut form.values,
+                                        ui,
+                                    );
+                                }
                             });
                         }
                     });
@@ -4466,7 +4445,7 @@ fn draw_field(
             if matches!(tool, Tool::Psi4 | Tool::PyScf) && field.name == "coordinates" {
                 ui.horizontal(|ui| {
                     ui.label(&label);
-                    if let Some(from) = quantum_chem::orca::geometry_buttons(sources, ui) {
+                    if let Some(from) = quantum_chem::forms::geometry_buttons(sources, ui) {
                         *use_geometry = Some(from);
                     }
                 });
