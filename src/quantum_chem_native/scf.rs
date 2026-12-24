@@ -1,3 +1,6 @@
+//! Self-consistent field (SCF) solver for fixed nuclei.
+//! Each iteration updates the orbitals and rebuilds the effective Hamiltonian from their density.
+
 use std::{collections::VecDeque, fmt, io};
 
 use faer::{Col, Mat, Side, linalg::solvers::Solve};
@@ -12,6 +15,7 @@ use super::{
 const ENERGY_TOLERANCE: f64 = 1e-9;
 const RESIDUAL_TOLERANCE: f64 = 1e-6;
 
+/// The SCF iteration limit was reached. The geometry optimizer can retry with a smaller step.
 #[derive(Debug)]
 struct Unconverged(u32);
 
@@ -27,6 +31,7 @@ pub(super) fn is_unconverged(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<Unconverged>())
 }
 
+/// Converged total energy and its components in Hartree, plus molecular properties and SCF statistics.
 #[derive(Debug, Serialize)]
 pub struct Energy {
     pub total: f64,
@@ -49,6 +54,7 @@ pub struct Energy {
     pub residual: f64,
 }
 
+/// Energy, energy change and residual used to track SCF convergence at each iteration.
 pub struct Iteration {
     pub step: u32,
     pub energy: f64,
@@ -86,6 +92,7 @@ fn orthogonalizer(s: &Mat<f64>, occupied: usize) -> io::Result<(Mat<f64>, Mat<f6
     Ok((x, vectors.get(.., first..).to_owned()))
 }
 
+/// Combines recent Fock matrices to minimize the estimated SCF error and speed up convergence.
 #[derive(Default)]
 struct Diis {
     history: VecDeque<(Mat<f64>, Mat<f64>)>,
@@ -103,6 +110,7 @@ impl Diis {
         while self.history.len() > 1 {
             let n = self.history.len();
             let mut gram = Mat::<f64>::zeros(n + 1, n + 1);
+
             for i in 0..n {
                 gram[(n, i)] = 1.;
                 gram[(i, n)] = 1.;
@@ -185,6 +193,7 @@ fn calculate(
     } else {
         RESIDUAL_TOLERANCE
     };
+
     let mut engine = Engine::new(system, settings, &basis)?;
 
     let n = engine.n;
@@ -205,6 +214,7 @@ fn calculate(
     } else {
         transform(&matrix(&h))
     };
+
     let mut diis = Diis::default();
     let mut previous = None;
 
@@ -212,6 +222,15 @@ fn calculate(
         let (_, u) = eigen(&fock)?;
         let occupied = u.get(.., ..occ);
         let c = &x * occupied;
+
+        // The density matrix, d. Per-spin.
+        // A density matrix is a compact representation from which we can evaluate the
+        // electron density anywhere in space.
+
+        // todo: solver stores the density matrix per spin.
+        // todo Other implementations often store a spin-summed density matrix \(P=2D\).
+        // As a result, we have factors of 2 elsewhere in the code.
+
         let d = &c * c.transpose();
 
         // D is per spin. cuEST expects the occupied orbitals as rows.

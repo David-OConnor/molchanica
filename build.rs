@@ -2,9 +2,7 @@
 
 use std::env;
 
-#[cfg(
-    feature = "cuda"
-)]
+#[cfg(feature = "cuda")]
 use cuda_setup::{GpuArchitecture, build_ptx};
 use winresource::WindowsResource;
 

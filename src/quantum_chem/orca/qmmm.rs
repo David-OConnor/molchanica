@@ -36,6 +36,7 @@ pub(crate) fn ranges(ids: impl IntoIterator<Item = usize>) -> String {
     words.join(" ")
 }
 
+/// Where to find the original molecules when restoring a QM/MM geometry.
 pub(crate) enum Templates {
     Saved(usize),
     Open,

@@ -6,7 +6,6 @@ use mol_defs::molecules::{MolGenericRef, MolType, Residue, common::MoleculeCommo
 use na_seq::Element;
 
 use super::protein_res_management::{ChainAction, chain_buttons};
-use crate::ui::COLOR_ACTION;
 use crate::{
     cam,
     drawing::{MoleculeView, representations::MovePreview},
@@ -18,6 +17,7 @@ use crate::{
         expression::{object_key, objects},
     },
     state::{OperatingMode, State},
+    ui::COLOR_ACTION,
     util::{RedrawFlags, handle_err, handle_success},
 };
 

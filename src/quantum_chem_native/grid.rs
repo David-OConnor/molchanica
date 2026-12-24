@@ -1,9 +1,10 @@
-//! Mura–Knowles radial shells with Lebedev angular quadrature.
+//! Sets Mura–Knowles shell radii, weights and Lebedev point counts for cuEST's exchange-correlation grid.
 
 use serde::{Deserialize, Serialize};
 
 use super::BOHR_ANGSTROM;
 
+/// Sets the number of radial shells per atom and the maximum angular points per shell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Grid {
     #[default]

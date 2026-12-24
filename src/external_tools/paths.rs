@@ -8,7 +8,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex, OnceLock, PoisonError},
 };
-
 #[cfg(target_os = "linux")]
 use std::{collections::HashSet, os::unix::fs::PermissionsExt, sync::Arc, thread};
 

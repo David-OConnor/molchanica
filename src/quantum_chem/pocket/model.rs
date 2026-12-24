@@ -18,12 +18,14 @@ use crate::{
     quantum_chem::orca::{self, AuxBasis, Dispersion, FreqKind, OrcaParams},
 };
 
+/// Identifies a reactant atom by ligand and atom serial number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Site {
     pub ligand: usize,
     pub serial: u32,
 }
 
+/// A bond to form or break and its target distance at the end of the scan.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Change {
     pub pair: [Site; 2],
@@ -31,6 +33,7 @@ pub(crate) struct Change {
     pub end: f64,
 }
 
+/// How to choose which protein residues may move during the reaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Shell {
     Marked,
@@ -39,6 +42,7 @@ pub(crate) enum Shell {
     Manual,
 }
 
+/// ORCA method, basis, dispersion and frequency settings shared by the reaction stages.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Method {
     pub(super) keyword: String,
@@ -104,6 +108,7 @@ impl Method {
     }
 }
 
+/// Defines the reaction, movable and quantum regions, electronic state and calculation options.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Settings {
     pub changes: Vec<Change>,
@@ -149,6 +154,7 @@ impl Default for Settings {
     }
 }
 
+/// Protein or pocket residue with atom indices and distances used to select calculation regions.
 pub(crate) struct Residue {
     pub index: usize,
     pub key: String,
@@ -289,6 +295,7 @@ pub(crate) fn residues(p: &MoleculePeptide, ids: &[usize], ligands: &[Vec3]) -> 
     list
 }
 
+/// Identifies ligands, bonds and regions so runs can be compared and geometries reused.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Signature {
     #[serde(default)]
@@ -299,6 +306,7 @@ pub(crate) struct Signature {
     pub quantum: Vec<String>,
 }
 
+/// Maps the chosen reaction and regions to atom indices in the geometry sent to ORCA.
 pub(crate) struct Model {
     pub atoms: Atoms,
     pub qm: BTreeSet<usize>,

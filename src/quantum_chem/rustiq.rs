@@ -145,6 +145,7 @@ pub struct Runfile {
     cache: CacheSection,
 }
 
+/// Geometry, coordinate units, charge and spin multiplicity from the runfile.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct MoleculeSection {
@@ -165,12 +166,14 @@ impl Default for MoleculeSection {
     }
 }
 
+/// Name of the orbital basis to load for the molecule.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BasisSection {
     name: String,
 }
 
+/// Hartree–Fock settings and an optional MP2 calculation using the resulting orbitals.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct MethodSection {
@@ -178,6 +181,7 @@ struct MethodSection {
     mp2: Option<Mp2Section>,
 }
 
+/// Reference orbitals, initial guess and convergence settings for the Hartree–Fock calculation.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct HfSection {
@@ -202,7 +206,7 @@ impl Default for HfSection {
     }
 }
 
-/// A random guess's distribution sits beside `type`; a perturbation's in its own table.
+/// Initial SCF guess. A random guess stores its distribution beside `type`. A perturbation uses its own table.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct GuessSection {
@@ -232,6 +236,7 @@ impl Default for GuessSection {
     }
 }
 
+/// Random distribution and seed for perturbing the initial SCF guess.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct Distribution {
@@ -243,6 +248,7 @@ struct Distribution {
     seed: Option<u64>,
 }
 
+/// Whether to accelerate SCF convergence with DIIS and how many iterations to retain.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct DiisSection {
@@ -259,6 +265,7 @@ impl Default for DiisSection {
     }
 }
 
+/// Threshold for discarding nearly linearly dependent combinations of basis functions.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct OrthogonalizationSection {
@@ -273,6 +280,7 @@ impl Default for OrthogonalizationSection {
     }
 }
 
+/// Number of frozen orbitals and memory limit for the MP2 calculation.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct Mp2Section {
@@ -289,6 +297,7 @@ impl Default for Mp2Section {
     }
 }
 
+/// Schwarz screening threshold for skipping small electron repulsion integrals.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct IntegralsSection {
@@ -303,6 +312,7 @@ impl Default for IntegralsSection {
     }
 }
 
+/// Reads the runfile's cache setting so Molchanica can warn when caching is requested.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct CacheSection {

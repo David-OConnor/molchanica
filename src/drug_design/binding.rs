@@ -560,7 +560,10 @@ impl PredictionRequest {
                 ));
             }
 
-            if let Some((_, ids)) = groups.iter_mut().find(|(c, _)| c.sequence == chain.sequence) {
+            if let Some((_, ids)) = groups
+                .iter_mut()
+                .find(|(c, _)| c.sequence == chain.sequence)
+            {
                 ids.push(&chain.id);
             } else {
                 groups.push((chain, vec![&chain.id]));

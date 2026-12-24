@@ -1,8 +1,16 @@
+//! Maps DFT methods to cuEST functionals and any required basis sets and energy corrections.
+//! Note: A *functional* is a function which accepts a function as its input parameter; it may
+//! return scaler. A central idea to DFT is that energy is a function, i.e. E = E[ρ].
+//!
+//! We want to find the physically admissible density that minimizes this energy.
+//!
+//! Reference  [this table in the cuEST documentation](https://docs.nvidia.com/cuda/cuest/#available-matrix-quantities) for the set of methods it supports.
+
 use serde::{Deserialize, Serialize};
 
+/// Restricted Hartree–Fock or a Kohn–Sham DFT method. The 3c methods prescribe their own basis sets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Method {
-    #[default]
     Pbe0,
     Rhf,
     R2scan,
@@ -27,6 +35,7 @@ pub enum Method {
     Wb97xd3,
     Wb97xd3bj,
     Wb97xd4,
+    #[default]
     R2scan3c,
     B3lyp3c,
     Wb97x3c,

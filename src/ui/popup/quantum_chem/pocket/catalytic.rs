@@ -22,6 +22,7 @@ use crate::{
     util::RedrawFlags,
 };
 
+/// Distance filters and M-CSA search used to review potential catalytic residues.
 pub(super) struct Controls {
     nearby: bool,
     side_cutoff: f64,

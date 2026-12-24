@@ -46,12 +46,14 @@ type ViewerMols = Vec<(FfMolType, MoleculeCommon, usize)>;
 
 pub(crate) const DEFAULT_FRAME_INTERVAL: usize = 10;
 
+/// xTB dynamics input and the atom mapping needed to display the trajectory.
 struct PreparedInput {
     input: XtbInput,
     mols: ViewerMols,
     peptide_atoms: HashSet<(usize, usize)>,
 }
 
+/// Completed xTB trajectory with timing, frame selection and molecule data for playback.
 struct RunResult {
     output: XtbOutput,
     mols: ViewerMols,
@@ -64,6 +66,7 @@ struct RunResult {
     total_frames: usize,
 }
 
+/// Receives the background dynamics result and cancels the run when dropped.
 pub struct XtbRun {
     receiver: Receiver<Result<RunResult, String>>,
     cancel: Arc<AtomicBool>,

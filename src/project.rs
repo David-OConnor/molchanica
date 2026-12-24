@@ -32,8 +32,8 @@ use mol_defs::{
     },
 };
 use na_seq::{
-    AminoAcid, AtomTypeInRes, Element, Nucleotide, SeqFeature, SeqRange, SeqTopology,
-    Sequence, SequenceData, Strand,
+    AminoAcid, AtomTypeInRes, Element, Nucleotide, SeqFeature, SeqRange, SeqTopology, Sequence,
+    SequenceData, Strand,
 };
 use serde::{Deserialize, Serialize};
 

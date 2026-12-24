@@ -14,7 +14,11 @@ use std::{
 
 use bio_files::orca::output;
 use lin_alg::f64::Vec3;
+pub(crate) use model::{
+    Change, Method, Model, Residue, Settings, Shell, Signature, Site, residues,
+};
 use na_seq::Element;
+pub(crate) use progress::{Progress, RunStatus, StageStatus};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -23,10 +27,6 @@ use super::{
     runs,
 };
 use crate::{external_tools::RunControl, project::qc};
-pub(crate) use model::{
-    Change, Method, Model, Residue, Settings, Shell, Signature, Site, residues,
-};
-pub(crate) use progress::{Progress, RunStatus, StageStatus};
 
 type Atoms = Vec<(Element, Vec3)>;
 const FF: &str = "system.ORCAFF.prms";
@@ -48,6 +48,7 @@ fn validate(valid: bool, reason: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Captured molecules, settings and optional force field and starting guess for a new workflow.
 pub(crate) struct Prepared {
     pub inputs: qc::Inputs,
     pub settings: Settings,
@@ -56,11 +57,13 @@ pub(crate) struct Prepared {
     pub seed: Option<Seed>,
 }
 
+/// Initial transition state guess from a full geometry file or ligand coordinates.
 pub(crate) enum Seed {
     Full(PathBuf),
     Ligand(Atoms),
 }
 
+/// How far to run before pausing for review.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Until {
     Next,
@@ -68,6 +71,7 @@ pub(crate) enum Until {
     End,
 }
 
+/// Starts, opens or resumes a pocket workflow, optionally retrying a stage.
 pub(crate) enum Request {
     Start(Prepared, Until),
     Open(PathBuf),
@@ -79,6 +83,7 @@ pub(crate) enum Request {
     },
 }
 
+/// Saved inputs and stage records needed to verify and resume a pocket workflow.
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     version: u32,
@@ -94,6 +99,7 @@ struct Manifest {
     fingerprint: u64,
 }
 
+/// Records the checked geometry, energy and output hash so a saved stage can be verified.
 #[derive(Serialize, Deserialize)]
 struct CheckedStage {
     orca: Option<(u32, u32, u32)>,
@@ -102,6 +108,7 @@ struct CheckedStage {
     output_hash: u64,
 }
 
+/// Geometry, energy and monitored bond distances at one stage of the reaction path.
 pub(crate) struct Point {
     pub dir: PathBuf,
     pub xyz: PathBuf,
@@ -110,6 +117,7 @@ pub(crate) struct Point {
     pub product: Option<bool>,
 }
 
+/// Collects the checked results, any problem and the next stage for a pocket reaction.
 pub(crate) struct Report {
     pub root: PathBuf,
     pub name: String,
@@ -436,6 +444,7 @@ fn job(root: &Path, stage: usize, params: &OrcaParams, coords: &Atoms) -> io::Re
     Ok(job)
 }
 
+/// Runs and checks the ORCA stages, updating the saved manifest and progress display.
 struct Workflow<'a> {
     manifest: Manifest,
     report: Report,

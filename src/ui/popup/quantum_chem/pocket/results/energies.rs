@@ -8,6 +8,7 @@ use crate::ui::{COLOR_ACTIVE, COLOR_AMBER};
 const KB_OVER_H: f64 = 1.380_649e-23 / 6.626_070_15e-34;
 const R_KCAL: f64 = 8.314_462_618_153_24 / 4184.;
 
+/// Energy barrier, reaction energy and estimated Eyring rate at the selected temperature.
 struct Metrics {
     barrier: f64,
     reaction: f64,

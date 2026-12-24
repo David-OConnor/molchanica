@@ -118,6 +118,7 @@ pub(crate) fn create_results_dir(slug: &str) -> io::Result<PathBuf> {
     Ok(directory)
 }
 
+/// A recent calculation listed with its backend and results directory.
 pub struct RecentRun {
     pub directory: PathBuf,
     pub tool: Tool,

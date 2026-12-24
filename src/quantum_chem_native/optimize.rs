@@ -1,4 +1,4 @@
-//! Cartesian L-BFGS minimization in atomic units.
+//! Cartesian L-BFGS geometry optimization in atomic units. Each trial geometry requires a new SCF calculation.
 
 use std::{collections::VecDeque, io};
 
@@ -9,6 +9,7 @@ use super::{
     scf::{self, Energy, Iteration},
 };
 
+/// Step limit and gradient tolerance for geometry optimization.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Optimization {
     pub max_steps: u32,
@@ -37,6 +38,7 @@ impl Optimization {
     }
 }
 
+/// Reports an SCF iteration at a trial geometry or the energy and gradient of an accepted geometry.
 pub enum OptimizationEvent<'a> {
     Scf {
         step: u32,
@@ -50,6 +52,7 @@ pub enum OptimizationEvent<'a> {
     },
 }
 
+/// Last accepted energy and gradient. Check `converged` in case the step limit was reached.
 pub struct Minimum {
     pub energy: Energy,
     pub gradient: Vec<f64>,
@@ -62,6 +65,7 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
+/// Position and gradient changes from an accepted step, used to choose the next L-BFGS direction.
 struct Update {
     dx: Vec<f64>,
     dg: Vec<f64>,

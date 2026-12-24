@@ -57,8 +57,6 @@ mod peptide_creation;
 mod peptide_ligands;
 mod properties;
 mod quantum_chem;
-#[cfg(cuest)]
-mod quantum_chem_native;
 mod reactions;
 #[cfg(feature = "synthesis")]
 mod reactions_synthesis;

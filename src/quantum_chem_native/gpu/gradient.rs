@@ -1,4 +1,4 @@
-//! Nuclear derivatives at the converged restricted SCF density.
+//! Analytic nuclear gradients at SCF convergence, including the effect of moving the basis functions.
 
 use std::{io, sync::Arc};
 

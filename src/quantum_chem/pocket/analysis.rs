@@ -63,6 +63,7 @@ pub(super) fn energy(text: &str, water: bool, expected: usize) -> io::Result<f64
         .ok_or_else(|| io::Error::other("Missing final energy for this model."))
 }
 
+/// Scan energies and the first frame with an abrupt change in an unscanned ligand distance.
 pub(super) struct Profile {
     pub energies: Vec<f64>,
     pub jump: Option<usize>,

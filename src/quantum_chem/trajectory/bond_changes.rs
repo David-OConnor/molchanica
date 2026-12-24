@@ -3,6 +3,7 @@ use egui::{DragValue, RichText, ScrollArea, Ui};
 use super::{Pair, Results, Row};
 use crate::ui::COLOR_ACTION;
 
+/// Frames bracketing a bond formation or break inferred from bond order thresholds.
 struct Change {
     pair: Pair,
     start: usize,
@@ -40,6 +41,7 @@ fn transitions(rows: &[Row], pairs: &[Pair], low: f64, high: f64, cutoff: f64) -
     changes
 }
 
+/// Tracks where two selected bond lengths are closest and where each exceeds the other most.
 struct Comparison {
     pairs: [Pair; 2],
     // Row indices for maximum A-B, maximum B-A, and closest lengths.
@@ -64,6 +66,7 @@ impl Comparison {
     }
 }
 
+/// Thresholds and cached results for detecting bond changes and comparing bond lengths.
 pub(super) struct BondAnalysis {
     low: f64,
     high: f64,

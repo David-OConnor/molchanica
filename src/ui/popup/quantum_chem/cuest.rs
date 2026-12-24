@@ -1,4 +1,4 @@
-//! Native GPU calculations.
+//! Calculation settings and results for the native cuEST solver.
 
 use std::path::Path;
 
@@ -20,6 +20,7 @@ use crate::{
     ui::{COLOR_AMBER, popup::flex_lists::PageLists},
 };
 
+/// Editable cuEST inputs and the molecule or saved run that supplied the geometry.
 #[derive(Default)]
 pub(in crate::ui::popup) struct Form {
     pub params: Params,

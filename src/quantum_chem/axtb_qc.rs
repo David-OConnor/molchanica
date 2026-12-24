@@ -11,6 +11,7 @@ use serde_json::Value;
 use super::runs::{self, MolTarget, create_results_dir};
 use crate::external_tools::{RunControl, shared_adapter::AdapterResult};
 
+/// An in-process axtb calculation with the molecular inputs and form needed to reopen the run.
 pub struct AxtbJob {
     calculation: axtb::AxtbJob,
     target: Option<MolTarget>,

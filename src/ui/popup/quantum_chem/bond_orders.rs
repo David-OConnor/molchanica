@@ -15,11 +15,13 @@ use crate::{
     external_tools::shared_adapter::AdapterResult, quantum_chem::runs::MolTarget, ui::COLOR_ACTION,
 };
 
+/// Open molecule or saved geometry that should receive the calculated bond orders.
 pub(in crate::ui::popup) enum Destination {
     Molecule(MolTarget),
     Geometry(PathBuf),
 }
 
+/// Bond orders supplied as atom pairs, a matrix or a CSV file.
 pub(in crate::ui::popup) enum Source {
     Pairs(Value),
     Matrix(Value),

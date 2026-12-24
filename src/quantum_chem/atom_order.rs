@@ -218,6 +218,7 @@ fn bond_changes(r: &Side, p: &Side, map: &[usize]) -> usize {
     changes
 }
 
+/// Chooses whether to improve the best atom mapping or collect equally good mappings.
 #[derive(Clone, Copy, PartialEq)]
 enum Pass {
     /// Find an order cheaper than the bound.

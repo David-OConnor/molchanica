@@ -18,10 +18,11 @@ use bio_files::orca::output::{
 use hartree::core::units::BOHR_TO_ANGSTROM;
 use lin_alg::f64::Vec3;
 use na_seq::Element;
-
-use super::KCAL_PER_HARTREE;
 pub(crate) use orca::companion_files;
 
+use super::KCAL_PER_HARTREE;
+
+/// Atom in the vibrational reference geometry, with mass and radius for analysis and bonding.
 pub(crate) struct Atom {
     pub label: String,
     pub element: Element,
@@ -60,12 +61,14 @@ pub(crate) fn infer_bonds(atoms: &[Atom]) -> Vec<[usize; 2]> {
     bonds
 }
 
+/// One vibrational mode and its normalized atomic displacements for display.
 pub(crate) struct Mode {
     pub data: VibrationalMode,
     /// Scaled so the largest displacement has unit length.
     pub direction: Vec<Vec3>,
 }
 
+/// Quadratic energy model for displacements along two selected vibrational modes.
 #[derive(Clone, Copy)]
 pub(crate) struct HarmonicPlane {
     pub xx: f64,
@@ -79,6 +82,7 @@ impl HarmonicPlane {
     }
 }
 
+/// Normal modes, their reference geometry and any available matrix of energy second derivatives.
 pub(crate) struct Analysis {
     pub source: PathBuf,
     pub atoms: Vec<Atom>,

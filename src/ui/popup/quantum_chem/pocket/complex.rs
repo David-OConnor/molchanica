@@ -92,6 +92,7 @@ fn reference_filter(p: &MoleculePeptide) -> impl FnMut(&Target) -> bool + '_ {
     }
 }
 
+/// Tracks the reactant being placed, its target and any targets omitted from the assembly.
 #[derive(Default)]
 pub(super) struct Placement {
     pub(super) slot: usize,

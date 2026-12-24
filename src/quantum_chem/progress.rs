@@ -250,7 +250,7 @@ fn displacement(text: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// ORCA's main output, `input.out`.
+/// Tracks calculation stages and iteration counts from ORCA's `input.out` and GOAT worker logs.
 #[derive(Default)]
 pub struct Orca {
     stages: Stages,
@@ -451,7 +451,7 @@ fn orca_module(name: &str) -> &str {
     }
 }
 
-/// Psi4's `output.dat`.
+/// Tracks SCF, geometry optimization and displacement progress from Psi4's `output.dat`.
 #[derive(Default)]
 pub struct Psi4 {
     stages: Stages,
@@ -497,7 +497,7 @@ impl ProgressParser for Psi4 {
     }
 }
 
-/// PySCF's log, on stdout.
+/// Tracks SCF and geometry optimization cycles from PySCF's standard output.
 #[derive(Default)]
 pub struct PyScf {
     stages: Stages,
@@ -528,7 +528,7 @@ impl ProgressParser for PyScf {
     }
 }
 
-/// xtb or g-xTB's output.
+/// Reads iteration counts and calculation stages from xTB or g-xTB output.
 #[derive(Default)]
 pub struct Xtb {
     stages: Stages,

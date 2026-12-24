@@ -2,7 +2,6 @@
 
 use std::{fmt::Write, sync::Arc};
 
-use crate::quantum_chem::{orca::qmmm::ranges, pocket::residues};
 use dynamics::{
     FfMolType, ForceFieldFamily, LjCombiningRule, MolDynamics, Scale14,
     params::{ChargePolicy, ParameterizationOptions},
@@ -10,7 +9,10 @@ use dynamics::{
 use mol_defs::molecules::{MolGenericRef, MolType};
 
 use super::{GeometryFrom, MolRef, electronic, geometry_mols, mol_name, visible_indices};
-use crate::state::State;
+use crate::{
+    quantum_chem::{orca::qmmm::ranges, pocket::residues},
+    state::State,
+};
 
 pub(super) fn prepare(state: &State, from: GeometryFrom) -> Result<Arc<str>, String> {
     let mols = geometry_mols(state, from)

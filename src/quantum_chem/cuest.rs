@@ -29,6 +29,7 @@ pub const TRAJECTORY: &str = "trajectory.xyz";
 pub const OPTIMIZED: &str = "optimized.xyz";
 pub const LAST: &str = "last.xyz";
 
+/// Selects a single-point energy, an analytical gradient or a geometry optimization.
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum Task {
     #[default]
@@ -47,6 +48,7 @@ impl Task {
     }
 }
 
+/// Geometry, charge, multiplicity and calculation settings saved with a cuEST run.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Params {
     #[serde(default)]
