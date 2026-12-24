@@ -24,39 +24,8 @@ mpnn_convert="scripts/convert_mpnn_weights.py"
 # Prevents NVCC from having to be on the path.
 export PATH=/usr/local/cuda/bin:$PATH
 
-# cuEST 0.3 ships separately from the toolkit. Pin the CUDA 13 archives and hashes from
-# https://developer.download.nvidia.com/compute/cuest/redist/redistrib_0.3.0.json
-case "$(uname -m)" in
-    x86_64)
-        platform=linux-x86_64
-        sha256=3c05c2eaf8ac1bdc68f82d3002462df112e2f441922163d5a1d0c3c0651375db
-        ;;
-    aarch64)
-        platform=linux-sbsa
-        sha256=ef989aace2b7e5f3ce377aab503bd5457690bc4ca8b6a9d9fd59b052c71b3d40
-        ;;
-    *) echo "No cuEST release for $(uname -m)" >&2; exit 1 ;;
-esac
-
-package="libcuest-${platform}-0.3.0.1_cuda13-archive"
-cache="${XDG_CACHE_HOME:-$HOME/.cache}/molchanica"
-mkdir -p "$cache"
-stage=$(mktemp -d "$cache/release.XXXXXXXX")
+stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
-
-archive="$cache/$package.tar.xz"
-if [[ ! -f "$archive" ]] || ! echo "$sha256  $archive" | sha256sum --check --status; then
-    curl -fSL --retry 3 "https://developer.download.nvidia.com/compute/cuest/redist/libcuest/$platform/$package.tar.xz" \
-        -o "$stage/$package.tar.xz"
-    echo "$sha256  $stage/$package.tar.xz" | sha256sum --check
-    mv "$stage/$package.tar.xz" "$archive"
-fi
-
-# Ship a regular file under the SONAME, without the development symlinks or static archive.
-tar -xJf "$archive" -C "$stage" --strip-components=1 \
-    "$package/lib/libcuest.so.0.3.0" "$package/LICENSE"
-mv "$stage/lib/libcuest.so.0.3.0" "$stage/libcuest.so.0"
-mv "$stage/LICENSE" "$stage/LICENSE-cuEST.txt"
 
 chmod +x "$setup"
 
@@ -89,7 +58,6 @@ fi
 # Both archives use the same binary. Build fresh ZIPs so reruns cannot retain stale libraries.
 release="${app_name}_${version}_linux"
 common=("$exe" "$readme" "$setup" "$icon" "$mpnn_convert")
-zip -j -MM "$stage/$release.zip" "${common[@]}" "$cufft" \
-    "$stage/libcuest.so.0" "$stage/LICENSE-cuEST.txt"
+zip -j -MM "$stage/$release.zip" "${common[@]}" "$cufft"
 zip -j -MM "$stage/${release}_nocufft.zip" "${common[@]}"
 mv "$stage/$release.zip" "$stage/${release}_nocufft.zip" .

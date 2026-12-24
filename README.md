@@ -29,7 +29,9 @@ Molchanica is intuitive enough that formal documentation isn't required to get s
 - **Linux**: Unzip, and run `setup_molchanica.sh` (Without `sudo`).
 - **Mac**: Unzip and run `molchanica`.
 
-The "nocufft" downloads leave out the *cuFFT* library, only relevant for the *Dynamics* MD backend's long-range SPME computations. Leaving this out reduces download and storage size, at the cost of the *Dynamics* MD engine using CPU for the long-range SPME force.
+The smaller `nocufft` downloads omit cuFFT. Without cuFFT, *Dynamics* computes long-range SPME forces on the CPU.
+
+**GPU quantum chemistry** - To use Molchanica's native cuEST backend or [ORCA 7 GPU acceleration](https://www.faccts.de/docs/orca/7.0/manual/contents/essentials/gpu.html), install the [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) and [NVIDIA cuEST 0.3](https://docs.nvidia.com/cuda/cuest/latest/installation.html) separately. If needed, add the CUDA and cuEST library directories to `LD_LIBRARY_PATH` before starting Molchanica.
 
 ![Ribbon view with SIFTS coloring](screenshots/ribbon_sifts_res_color.png)
 
@@ -119,15 +121,27 @@ Most functionality works without internet connectivity. If you have internet, it
 ![UI image showing mol properties and a protien](/screenshots/molchanica_ui_apr_2026.png)
 
 ## Parallel computing
-Use of GPU vs CPU as the computation device depends on which functionality is used. External tools like GROMACS, xTB, RFdiffusion3, ProteinMPNN, and OpenDDE each have their own requirements regarding which GPU vendors (Nvidia, AMD, Apple) are supported. Some programs like ORCA and Psi4 run primarily on CPU.
+Use of GPU vs CPU as the computation device depends on which functionality is used. External tools like GROMACS, xTB, RFdiffusion3, ProteinMPNN, and OpenDDE each have their own requirements regarding which GPU vendors (Nvidia, AMD, Apple) are supported. Some programs like Psi4 run primarily on CPU.
 
 ### Native GPU-accelerated computations.
-Molchanica's CUDA kernels target Nvidia RTX 30 series or newer GPUs with a compatible driver. The `nocufft` downloads still accelerate short-range *Dynamics* forces, density map filtering, and wavefunction sampling. If cuFFT is unavailable, only reciprocal-space SPME falls back to the CPU. This feature is also required to use the *cuEST* quantum chemistry backend. Molchanica uses GPU natively for the following:
+Molchanica's CUDA kernels target Nvidia RTX 30 series or newer GPUs with a standard runtime driver. Both downloads accelerate short-range *Dynamics* forces, density map filtering, and wavefunction sampling with just the driver. The following functionality uses GPU:
 
 - MD with the native *Dynamics* backend
-- Quantum chemistry using cuEST
-- Crystallography mapping
+- Quantum chemistry using native cuEST
 - Sampling molden wavefunctions
+- Crystallography mapping
+
+
+## When the Nvidia driver is and isn't enough
+This table describes conditions when using the bundled cuFFT in our downloads packages, and the full CUDA package allow computaitons to run on GPU:
+
+| Computation                          | Nvidia driver alone | Bundled cuFFT download | Full CUDA package |
+|--------------------------------------| --- | --- | --- |
+| (Native MD) Short-range interactions | GPU | GPU | GPU |
+| (Native MD) Reciprocal-space SPME    | CPU | GPU | GPU |
+| Density map filtering near atoms     | GPU | GPU | GPU |
+| Molden wavefunction sampling         | GPU | GPU | GPU |
+| Native and ORCA quantum chem         | CPU | CPU | GPU |
 
 ## CPU 
 For CPU computations, we split execution across CPU cores using thread pools, and use SIMD instructions. It uses all cores available, and either 512-bit, or 256-bit SIMD instructions, depending on CPU capability. External tools written in C++ tend to use an *MP* library (e.g. *OpenMP*) to perform this thread pooling.
@@ -353,7 +367,7 @@ At any given point, `Cargo.toml` will likely point to path dependency patch over
 
 #### Compiling with GPU support
 
-If compiling with GPU support, your compiling PC must have the [CUDA Toolkit, v13+](https://developer.nvidia.com/cuda-downloads) installed. You must set the environment var `LD_LIBARARY_PATH` (Linux) or `Path` (Windows) to your CUDA bin directory, e.g. `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin`. You may also need the build tools containing `cl.exe` or similar in the path, e.g.: `C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64` for Windows, or `apt install build-essential` for linux.
+To compile with GPU support, install the [CUDA Toolkit, v13+](https://developer.nvidia.com/cuda-downloads) and add its `bin` directory to `PATH` so Cargo can find `nvcc`. On Windows, you may also need to add the directory containing `cl.exe` to `PATH`. On Debian or Ubuntu, install `build-essential`.
 
 
 ![Electron densities and small molecules](screenshots/density_example_nov_2025.png)
