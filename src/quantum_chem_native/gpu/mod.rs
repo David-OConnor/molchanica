@@ -281,6 +281,7 @@ macro_rules! compute {
 }
 
 mod ecp;
+mod gradient;
 mod pcm;
 pub(super) use ecp::OrbitalBasis;
 use pcm::Pcm;

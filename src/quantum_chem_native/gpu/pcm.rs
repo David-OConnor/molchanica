@@ -159,6 +159,36 @@ impl Pcm {
         }))
     }
 
+    pub(super) fn gradient(
+        &mut self,
+        s: &mut Session,
+        density: &CudaSlice<f64>,
+        out: *mut f64,
+    ) -> io::Result<()> {
+        let params = Parameters::new(s.api, ParameterKind::PcmGradient)?;
+        let d = density.device_ptr(&s.stream).0 as *const f64;
+        let guess = self.guess.device_ptr(&s.stream).0 as *const f64;
+        let charges = self.charges.device_ptr_mut(&s.stream).0 as *mut f64;
+        compute!(
+            s,
+            cuestPCMDerivativeComputeWorkspaceQuery,
+            cuestPCMDerivativeCompute,
+            (self.plan, params.raw),
+            d,
+            guess,
+            charges,
+            self.results.raw,
+            out
+        );
+        if self.results.get::<i32>(ffi::PCM_CONVERGED)? == 0 {
+            return Err(io::Error::other(
+                "PCM gradient surface charges did not converge.",
+            ));
+        }
+
+        Ok(())
+    }
+
     pub(super) fn evaluate(
         &mut self,
         s: &mut Session,

@@ -1,4 +1,4 @@
-//! Molchanica adapter for native cuEST single points.
+//! Molchanica adapter for native cuEST calculations.
 
 use std::{
     fs::{self, File},
@@ -17,14 +17,42 @@ use super::{
 use crate::{
     external_tools::{RunControl, shared_adapter::AdapterResult},
     project::qc,
-    quantum_chem_native::{self, Method, Settings, Solvation, System},
+    quantum_chem_native::{
+        self, Iteration, Method, Optimization, OptimizationEvent, Settings, Solvation, System,
+    },
 };
 
 pub const OUTPUT: &str = "cuest.out";
 pub const MOLDEN: &str = "cuest.molden";
+pub const GRADIENT: &str = "gradient.csv";
+pub const TRAJECTORY: &str = "trajectory.xyz";
+pub const OPTIMIZED: &str = "optimized.xyz";
+pub const LAST: &str = "last.xyz";
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum Task {
+    #[default]
+    SinglePoint,
+    Gradient,
+    Optimize,
+}
+
+impl Task {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SinglePoint => "Single point",
+            Self::Gradient => "Analytical gradient",
+            Self::Optimize => "Geometry optimization",
+        }
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Params {
+    #[serde(default)]
+    pub task: Task,
+    #[serde(default)]
+    pub optimization: Optimization,
     pub geometry: String,
     pub charge: i32,
     pub multiplicity: u32,
@@ -34,6 +62,8 @@ pub struct Params {
 impl Default for Params {
     fn default() -> Self {
         Self {
+            task: Task::default(),
+            optimization: Optimization::default(),
             geometry: String::new(),
             charge: 0,
             multiplicity: 1,
@@ -44,6 +74,10 @@ impl Default for Params {
 
 impl Params {
     pub fn system(&self) -> io::Result<System> {
+        if self.task == Task::Optimize {
+            self.optimization.validate()?;
+        }
+
         if let Some(error) = xtb_qc::geometry_error(&self.geometry) {
             return Err(io::Error::other(error));
         }
@@ -61,6 +95,32 @@ impl Params {
 
         Ok(system)
     }
+}
+
+fn frame(
+    out: &mut File,
+    system: &System,
+    elements: &[&str],
+    step: u32,
+    energy: f64,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "{}\ncuEST step {step}   {energy:.12} Eh",
+        elements.len()
+    )?;
+    for (el, [x, y, z]) in elements.iter().zip(system.positions_angstrom()) {
+        writeln!(out, "{el} {x:.12} {y:.12} {z:.12}")?;
+    }
+
+    Ok(())
+}
+
+fn gradient_norms(g: &[f64]) -> (f64, f64) {
+    let max = g.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    let rms = (g.iter().map(|v| v * v).sum::<f64>() / g.len() as f64).sqrt();
+
+    (max, rms)
 }
 
 pub fn run(
@@ -140,12 +200,16 @@ pub fn run(
             "iSWIG   302 Lebedev points per atom   1.2 × modified Bondi (H 1.10 Å)"
         )?;
     }
-    writeln!(log, "Step          Energy (Eh)       ΔE (Eh)     Residual")?;
+    writeln!(log, "{}", params.task.name())?;
 
     control.set_note("Preparing cuEST plans and integrals");
     let start = Instant::now();
-    let result = quantum_chem_native::solve(&system, settings, |it| {
+    let scf = |log: &mut File, it: Iteration, prefix: &str| -> io::Result<()> {
         check_cancelled()?;
+
+        if it.step == 1 {
+            writeln!(log, "Step          Energy (Eh)       ΔE (Eh)     Residual")?;
+        }
 
         let delta = it.delta.map_or_else(|| "—".into(), |d| format!("{d:.3e}"));
         writeln!(
@@ -154,15 +218,68 @@ pub fn run(
             it.step, it.energy, it.residual
         )?;
         control.set_note(format!(
-            "SCF {}/{}  ·  {:.10} Eh  ·  residual {:.2e}",
+            "{prefix}SCF {}/{}  ·  {:.10} Eh  ·  residual {:.2e}",
             it.step, settings.max_iterations, it.energy, it.residual
         ));
 
         Ok(())
-    });
+    };
+    let mut optimization = None;
+    let result = match params.task {
+        Task::SinglePoint => {
+            quantum_chem_native::solve(&system, settings, |it| scf(&mut log, it, ""))
+                .map(|energy| (energy, None))
+        }
+        Task::Gradient => {
+            quantum_chem_native::gradient(&system, settings, |it| scf(&mut log, it, ""))
+                .map(|(energy, g)| (energy, Some(g)))
+        }
+        Task::Optimize => {
+            let mut trajectory = File::create(directory.join(TRAJECTORY))?;
+            let options = params.optimization;
+            writeln!(
+                log,
+                "Cartesian L-BFGS   max steps {}   max |g| {:.3e}   RMS {:.3e} Eh/bohr",
+                options.max_steps,
+                options.max_gradient,
+                options.max_gradient * 2.0 / 3.0
+            )?;
+            quantum_chem_native::optimize(&system, settings, options, |event| {
+                check_cancelled()?;
+
+                match event {
+                    OptimizationEvent::Scf { step, trial, iteration } => {
+                        if iteration.step == 1 {
+                            writeln!(log, "\nGeometry {step}   trial {trial}")?;
+                        }
+
+                        let prefix = format!("Geometry {step}/{} · ", options.max_steps);
+
+                        scf(&mut log, iteration, &prefix)
+                    }
+                    OptimizationEvent::Accepted { step, energy, gradient } => {
+                        let (max, rms) = gradient_norms(gradient);
+                        writeln!(
+                            log,
+                            "Accepted {step}   {:.12} Eh   max |g| {max:.6e}   RMS {rms:.6e} Eh/bohr",
+                            energy.total
+                        )?;
+                        let p = &energy.properties;
+
+                        frame(&mut trajectory, &p.system, &p.elements, step, energy.total)
+                    }
+                }
+            })
+            .map(|minimum| {
+                optimization = Some((minimum.steps, minimum.initial_energy, minimum.converged));
+
+                (minimum.energy, Some(minimum.gradient))
+            })
+        }
+    };
     let seconds = start.elapsed().as_secs_f64();
-    let energy = match result {
-        Ok(energy) => energy,
+    let (energy, gradient) = match result {
+        Ok(result) => result,
         Err(error) => {
             writeln!(log, "{error}")?;
 
@@ -259,12 +376,12 @@ pub fn run(
     for (i, &e) in properties.orbital_energies.iter().enumerate() {
         let occupation = if i < occupied { 2 } else { 0 };
         writeln!(log, "{:7}   {occupation:10}   {e:.12}", i + 1)?;
-        orbitals.push(json!({"index": i+1, "occupation": occupation, "energy_hartree": e}));
+        orbitals.push(json!({"index": i + 1, "occupation": occupation, "energy_hartree": e}));
     }
 
-    let details = json!({
+    let mut details = json!({
         "summary": {
-            "task": "Single point", "method": method, "basis": basis,
+            "task": params.task.name(), "method": method, "basis": basis,
             "correction": settings.method.correction(), "vv10": settings.method.vv10(),
             "density_fitting": auxiliary.is_some(), "auxiliary_basis": auxiliary,
             "charge": params.charge, "multiplicity": params.multiplicity,
@@ -285,6 +402,67 @@ pub fn run(
         "grid": dft.then_some((radial, angular)),
         "prune_grid": dft && settings.prune_grid,
     });
+
+    if let Some(g) = gradient {
+        let (max, rms) = gradient_norms(&g);
+        let rows: Vec<_> = g.chunks_exact(3).collect();
+        let mut csv = BufWriter::new(File::create(directory.join(GRADIENT))?);
+        writeln!(
+            csv,
+            "atom,element,x_Eh_per_bohr,y_Eh_per_bohr,z_Eh_per_bohr"
+        )?;
+        writeln!(
+            log,
+            "\nCartesian energy gradient (Eh/bohr)\nAtom             X               Y               Z"
+        )?;
+        for (i, (el, row)) in properties.elements.iter().zip(&rows).enumerate() {
+            writeln!(
+                csv,
+                "{},{el},{:.14e},{:.14e},{:.14e}",
+                i + 1,
+                row[0],
+                row[1],
+                row[2]
+            )?;
+            writeln!(
+                log,
+                "{:4} {el:2} {:15.10} {:15.10} {:15.10}",
+                i + 1,
+                row[0],
+                row[1],
+                row[2]
+            )?;
+        }
+        csv.flush()?;
+        writeln!(log, "Max |g| {max:.6e}   RMS {rms:.6e} Eh/bohr")?;
+        details["gradient_hartree_per_bohr"] = json!(rows);
+        details["max_gradient"] = json!(max);
+        details["rms_gradient"] = json!(rms);
+    }
+
+    if let Some((steps, initial, converged)) = optimization {
+        let path = directory.join(if converged { OPTIMIZED } else { LAST });
+        frame(
+            &mut File::create(&path)?,
+            &properties.system,
+            &properties.elements,
+            steps,
+            energy.total,
+        )?;
+        details["initial_energy_hartree"] = json!(initial);
+        details["optimization_steps"] = json!(steps);
+        details["optimization_converged"] = json!(converged);
+        if converged {
+            writeln!(log, "Geometry converged in {steps} steps.")?;
+            details["final_geometry"] = json!(path);
+        } else {
+            writeln!(
+                log,
+                "Step limit reached after {steps} steps. Geometry did not converge."
+            )?;
+        }
+    }
+    check_cancelled()?;
 
     runs::save_parameter_result(directory, "cuest", target.as_ref(), details)
 }

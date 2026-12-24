@@ -994,7 +994,11 @@ fn handle_request(
             window.start_qc(
                 ui,
                 computations,
-                format!("cuEST {} of {title}", params.settings.method.name()),
+                format!(
+                    "cuEST {} · {} of {title}",
+                    params.task.name(),
+                    params.settings.method.name()
+                ),
                 name,
                 JobAction::Run,
                 move |control| {

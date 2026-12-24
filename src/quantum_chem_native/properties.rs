@@ -23,7 +23,7 @@ pub struct Properties {
     #[serde(skip)]
     pub coefficients: Mat<f64>,
     #[serde(skip)]
-    system: System,
+    pub system: System,
     #[serde(skip)]
     basis: BasisSet,
 }

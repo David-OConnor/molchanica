@@ -686,6 +686,14 @@ mod saved {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrcaGpu {
+    #[default]
+    Off,
+    Small,
+    Full,
+}
+
 /// Everything "Set parameters here" sets. Each dropdown that may lack an option has a text
 /// override; when not empty, it replaces the dropdown's value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -727,6 +735,7 @@ pub struct OrcaParams {
     pub scf_aid: ScfAid,
     pub grid: DftGrid,
     pub ri: RiApprox,
+    pub gpu: OrcaGpu,
     pub aux_basis: AuxBasis,
     #[serde(
         serialize_with = "saved::ser_thresh",
@@ -812,6 +821,7 @@ impl Default for OrcaParams {
             scf_aid: ScfAid::default(),
             grid: DftGrid::default(),
             ri: RiApprox::default(),
+            gpu: OrcaGpu::Off,
             aux_basis: AuxBasis::default(),
             opt_thresh: GeomOptThresh::Opt,
             opt_max_iter: 0,
@@ -1098,6 +1108,49 @@ impl OrcaParams {
         method_has_basis(self.method())
     }
 
+    pub fn gpu_unavailable(&self) -> Option<&'static str> {
+        if !cfg!(target_os = "linux") || self.task == OrcaTask::CosmoRs {
+            return Some("ORCA GPU acceleration requires a Linux SCF calculation.");
+        }
+
+        let method = self.method();
+        if self.method_group() == Some("Range-separated hybrid")
+            || ["wB97X-3c", "wB97X-2", "wB2PLYP"]
+                .iter()
+                .any(|m| method.eq_ignore_ascii_case(m))
+        {
+            return Some(
+                "ORCA 7.0 reports incorrect GPU energies for range-separated hybrids. Using CPU.",
+            );
+        }
+
+        let composite = ["PBEh-3c", "HF-3c", "B3LYP-3c", "r2SCAN-3c", "B97-3c"]
+            .iter()
+            .any(|m| method.eq_ignore_ascii_case(m));
+        if !composite
+            && !matches!(
+                self.method_group(),
+                Some("Hartree–Fock" | "GGA" | "Meta-GGA" | "Hybrid")
+            )
+        {
+            return Some("Select a listed HF or non-range-separated DFT method for GPU RI-JK.");
+        }
+
+        None
+    }
+
+    pub fn gpu_aux(&self) -> Option<&'static str> {
+        if self.gpu_unavailable().is_some() {
+            return None;
+        }
+
+        match self.gpu {
+            OrcaGpu::Off => None,
+            OrcaGpu::Small => Some("def2/JKsmall"),
+            OrcaGpu::Full => Some("def2/JK"),
+        }
+    }
+
     pub fn supports_plots(&self) -> bool {
         !matches!(self.task, OrcaTask::ConformerSearch | OrcaTask::CosmoRs)
     }
@@ -1296,13 +1349,16 @@ impl OrcaParams {
         let scf = !is_surff(self.method());
 
         let mut model = vec![self.method().to_owned()];
+        let gpu = self.gpu_aux().is_some();
         if basis {
             model.push(self.basis());
-            model.push(self.aux_basis.keyword().to_owned());
+            if !gpu {
+                model.push(self.aux_basis.keyword().to_owned());
+            }
             model.push(self.dispersion.keyword().to_owned());
         }
         if scf {
-            model.push(self.ri.keyword().to_owned());
+            model.push(if gpu { "RI-JK" } else { self.ri.keyword() }.to_owned());
             model.push(self.reference.keyword().to_owned());
         }
         lines.push(model);
@@ -1385,14 +1441,24 @@ impl OrcaParams {
             return blocks;
         }
 
+        let mut method = String::new();
+        if let Some(aux) = self.gpu_aux() {
+            blocks.push(format!("%basis\n  AUXJK \"{aux}\"\nend"));
+            method.push_str("  UseGPU true\n");
+        }
+
         // ORCA reports Mayer bond orders by default.
         if self.supports_mayer_bond_orders()
             && (self.mayer_thresh - MAYER_THRESH_DEFAULT).abs() > 1e-6
         {
-            blocks.push(format!(
-                "%method\n  Mayer_BondOrderThresh {}\nend",
+            let _ = writeln!(
+                method,
+                "  Mayer_BondOrderThresh {}",
                 number(self.mayer_thresh as f64)
-            ));
+            );
+        }
+        if !method.is_empty() {
+            blocks.push(format!("%method\n{method}end"));
         }
         // ORCA runs xTB in the bundled xtb program, so the GBW holds no basis for orca_2mkl.
         // xtb writes `input.molden.input` itself instead.
@@ -1663,6 +1729,16 @@ impl OrcaParams {
             freq: FreqKind,
             charge_scheme: ChargeScheme,
         );
+        if has("RI-JK") || has("RIJK") {
+            params.ri = RiApprox::Rijk;
+            if value_after("UseGPU").is_some_and(|s| s.eq_ignore_ascii_case("true")) {
+                params.gpu = match value_after("AUXJK").as_deref().map(|s| s.trim_matches('"')) {
+                    Some(aux) if aux.eq_ignore_ascii_case("def2/JKsmall") => OrcaGpu::Small,
+                    Some(aux) if aux.eq_ignore_ascii_case("def2/JK") => OrcaGpu::Full,
+                    _ => OrcaGpu::Off,
+                };
+            }
+        }
         if let Some(thresh) = OPT_THRESHOLDS.into_iter().find(|t| has(&t.keyword())) {
             params.opt_thresh = thresh;
         }
@@ -2089,6 +2165,7 @@ impl OrcaJob {
             summary: json!({
                 "task": params.task_label(),
                 "method": params.method(),
+                "gpu_auxjk": params.gpu_aux(),
                 "basis": if params.uses_basis() { params.basis() } else { String::new() },
                 "charge": params.charge,
                 "multiplicity": params.multiplicity,

@@ -12,6 +12,21 @@ use super::{
 const ENERGY_TOLERANCE: f64 = 1e-9;
 const RESIDUAL_TOLERANCE: f64 = 1e-6;
 
+#[derive(Debug)]
+struct Unconverged(u32);
+
+impl std::fmt::Display for Unconverged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SCF did not converge in {} iterations.", self.0)
+    }
+}
+
+impl std::error::Error for Unconverged {}
+
+pub(super) fn is_unconverged(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<Unconverged>())
+}
+
 #[derive(Debug, Serialize)]
 pub struct Energy {
     pub total: f64,
@@ -105,6 +120,7 @@ impl Diis {
 
             let mut rhs = Col::<f64>::zeros(n + 1);
             rhs[n] = 1.;
+
             let weights = gram.partial_piv_lu().solve(&rhs);
             if (0..n).all(|i| weights[i].abs() < 1e3) {
                 let mut next = &self.history[0].0 * weights[0];
@@ -126,22 +142,69 @@ impl Diis {
 pub fn solve(
     system: &System,
     settings: &Settings,
+    progress: impl FnMut(Iteration) -> io::Result<()>,
+) -> io::Result<Energy> {
+    calculate(system, settings, None, None, progress)
+}
+
+/// Energy and Cartesian derivatives in Hartree/bohr, in input atom order.
+pub fn gradient(
+    system: &System,
+    settings: &Settings,
+    progress: impl FnMut(Iteration) -> io::Result<()>,
+) -> io::Result<(Energy, Vec<f64>)> {
+    gradient_from(system, settings, None, progress)
+}
+
+pub(super) fn gradient_from(
+    system: &System,
+    settings: &Settings,
+    previous: Option<&Properties>,
+    progress: impl FnMut(Iteration) -> io::Result<()>,
+) -> io::Result<(Energy, Vec<f64>)> {
+    let mut g = vec![0.; system.xyz.len()];
+    let energy = calculate(system, settings, Some(&mut g), previous, progress)?;
+
+    Ok((energy, g))
+}
+
+fn calculate(
+    system: &System,
+    settings: &Settings,
+    mut gradient: Option<&mut [f64]>,
+    guess: Option<&Properties>,
     mut progress: impl FnMut(Iteration) -> io::Result<()>,
 ) -> io::Result<Energy> {
     system.validate(settings)?;
+
     let basis = OrbitalBasis::new(system, settings)?;
-    let nuclear = system.nuclear_repulsion(&basis.charges)?;
-    let (dispersion, gcp) = system.corrections(settings.method)?;
+    let nuclear = system.nuclear_repulsion(&basis.charges, gradient.as_deref_mut())?;
+    let (dispersion, gcp) = system.corrections(settings.method, gradient.as_deref_mut())?;
+    let tolerance = if gradient.is_some() {
+        1e-7
+    } else {
+        RESIDUAL_TOLERANCE
+    };
     let mut engine = Engine::new(system, settings, &basis)?;
+
     let n = engine.n;
     let occ = basis.occupied;
     let (s, h) = engine.one_electron(system, &basis.charges)?;
     let matrix = |m: &[f64]| Mat::from_fn(n, n, |i, j| m[i * n + j]);
     let overlap = matrix(&s);
+
     drop(s);
+
     let (x, overlap_vectors) = orthogonalizer(&overlap, occ)?;
     let transform = |f: &Mat<f64>| x.transpose() * f * &x;
-    let mut fock = transform(&matrix(&h));
+    let mut fock = if let Some(previous) = guess {
+        // Project the previous occupied span into the new orthonormal basis.
+        let y = x.transpose() * (&overlap * previous.coefficients.get(.., ..occ));
+
+        -(&y * y.transpose())
+    } else {
+        transform(&matrix(&h))
+    };
     let mut diis = Diis::default();
     let mut previous = None;
 
@@ -172,10 +235,12 @@ pub fn solve(
             h[p] + 2.0 * terms.j[p] - terms.k.as_ref().map_or(0.0, |k| k[p])
                 + terms.potential.as_ref().map_or(0.0, |v| v[p])
         });
+
         let next = transform(&ao);
         let fd = &next * occupied * occupied.transpose();
         let error = &fd - fd.transpose();
         let residual = error.norm_l2();
+
         if !total.is_finite() || !residual.is_finite() {
             return Err(io::Error::other(
                 "Nonfinite cuEST energy or orbital gradient.",
@@ -190,11 +255,18 @@ pub fn solve(
             residual,
         })?;
 
-        if delta.is_some_and(|change| change.abs() < ENERGY_TOLERANCE)
-            && residual < RESIDUAL_TOLERANCE
-        {
-            // Canonicalize the converged physical Fock matrix after DIIS.
+        if delta.is_some_and(|change| change.abs() < ENERGY_TOLERANCE) && residual < tolerance {
             drop(diis);
+            if let Some(g) = gradient {
+                // Use the occupied block of the physical Fock matrix, before DIIS extrapolation.
+                let weighted = &c * (occupied.transpose() * &next * occupied) * c.transpose();
+                let w: Vec<_> = weighted
+                    .col_iter()
+                    .flat_map(|col| col.iter().copied())
+                    .collect();
+                engine.gradient(system, &basis.charges, &density, &w, g)?;
+            }
+
             let properties = Properties::new(
                 system,
                 &mut engine,
@@ -230,8 +302,5 @@ pub fn solve(
         fock = diis.extrapolate(next, error);
     }
 
-    Err(io::Error::other(format!(
-        "SCF did not converge in {} iterations.",
-        settings.max_iterations
-    )))
+    Err(io::Error::other(Unconverged(settings.max_iterations)))
 }

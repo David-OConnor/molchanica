@@ -1,4 +1,4 @@
-//! Native GPU single-point form.
+//! Native GPU calculations.
 
 use std::path::Path;
 
@@ -12,11 +12,11 @@ use super::{
 };
 use crate::{
     quantum_chem::{
-        cuest::{MOLDEN, OUTPUT, Params},
+        cuest::{GRADIENT, LAST, MOLDEN, OPTIMIZED, OUTPUT, Params, TRAJECTORY, Task},
         orca::geometry_elements,
         runs::SavedInput,
     },
-    quantum_chem_native::{Basis, Grid, Method, Settings, Solvation},
+    quantum_chem_native::{Basis, Grid, Method, Solvation},
     ui::{COLOR_AMBER, popup::flex_lists::PageLists},
 };
 
@@ -79,11 +79,11 @@ impl Form {
             .max_height(height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.strong("Single point · Restricted HF or DFT");
+                ui.strong("Restricted HF or DFT");
                 ui.weak("Closed-shell singlets. Saves orbitals and density in Molden format.");
                 ui.weak("Requires NVIDIA cuEST 0.3.");
                 ui.add_space(6.0);
-                settings_ui(&mut p.settings, ui);
+                settings_ui(p, ui);
                 ui.add_space(6.0);
 
                 molecule_heading("cuest", &info, ui, |ui| {
@@ -112,7 +112,7 @@ impl Form {
     }
 }
 
-fn settings_ui(settings: &mut Settings, ui: &mut Ui) {
+fn settings_ui(params: &mut Params, ui: &mut Ui) {
     fn choice<T: Copy + PartialEq, L: Into<egui::WidgetText>>(
         ui: &mut Ui,
         id: &str,
@@ -130,7 +130,35 @@ fn settings_ui(settings: &mut Settings, ui: &mut Ui) {
         ui.end_row();
     }
 
+    let settings = &mut params.settings;
     egui::Grid::new("cuest_settings").show(ui, |ui| {
+        ui.label("Task");
+        choice(
+            ui,
+            "cuest_task",
+            &mut params.task,
+            &[Task::SinglePoint, Task::Gradient, Task::Optimize],
+            Task::name,
+        );
+        if params.task == Task::Optimize {
+            let opt = &mut params.optimization;
+            ui.label("Max geometry steps");
+            ui.add(DragValue::new(&mut opt.max_steps).range(1..=2000));
+            ui.end_row();
+
+            ui.label("Max |gradient|")
+                .on_hover_text("Cartesian L-BFGS. RMS must also be below two thirds of this threshold.");
+            ui.add(
+                DragValue::new(&mut opt.max_gradient)
+                    .range(0.000001..=0.1)
+                    .speed(0.00001)
+                    .max_decimals(7)
+                    .suffix(" Eh/bohr"),
+            );
+            ui.end_row();
+        }
+
+        let previous = settings.method;
         ui.label("Method");
         choice(
             ui,
@@ -143,6 +171,9 @@ fn settings_ui(settings: &mut Settings, ui: &mut Ui) {
             },
         );
 
+        if settings.method != previous && settings.method.range_separated() {
+            settings.density_fitting = false;
+        }
         if settings.method.vv10() {
             ui.label("Nonlocal XC");
             ui.label("Self-consistent VV10")
@@ -217,7 +248,9 @@ fn settings_ui(settings: &mut Settings, ui: &mut Ui) {
         let dft = settings.method != Method::Rhf;
         ui.label("Presets");
         ui.horizontal(|ui| {
-            let interactive = if dft {
+            let interactive = if settings.method.range_separated() {
+                "Medium grid, angular pruning and direct integrals for range-separated exchange."
+            } else if dft {
                 "Medium grid, angular pruning and density fitting where available."
             } else {
                 "Density fitting where available."
@@ -279,12 +312,20 @@ fn settings_ui(settings: &mut Settings, ui: &mut Ui) {
         ui.add(DragValue::new(&mut settings.max_iterations).range(2..=1000));
         ui.end_row();
     });
+
+    if settings.method.range_separated() && settings.auxiliary_basis().is_some() {
+        ui.colored_label(COLOR_AMBER, "Range-separated fitting can shift energies and gradients. Use direct integrals for comparison.");
+    }
 }
 
 pub(in crate::ui::popup) fn output_name(path: &Path) -> Option<&'static str> {
     match path.file_name()?.to_str()? {
         MOLDEN => Some("Molecular orbitals and electron density (Molden)"),
         OUTPUT => Some("cuEST SCF log"),
+        GRADIENT => Some("Cartesian energy gradient (Eh/bohr)"),
+        OPTIMIZED => Some("Optimized geometry (XYZ)"),
+        LAST => Some("Last geometry, unconverged (XYZ)"),
+        TRAJECTORY => Some("Optimization trajectory (XYZ)"),
         "geometry.xyz" => Some("Calculation geometry (XYZ)"),
         _ => None,
     }
@@ -292,6 +333,51 @@ pub(in crate::ui::popup) fn output_name(path: &Path) -> Option<&'static str> {
 
 pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, ui: &mut Ui) {
     let scf = &details["scf"];
+    if let Some(steps) = details["optimization_steps"].as_u64() {
+        if details["optimization_converged"] == true {
+            ui.label(format!("Geometry converged in {steps} steps"));
+        } else {
+            ui.colored_label(COLOR_AMBER, format!("Step limit reached ({steps}). Geometry did not converge. Last coordinates saved in last.xyz."));
+        }
+    }
+
+    if let Some(rows) = details["gradient_hartree_per_bohr"].as_array() {
+        let elements = &details["charges"]["Mulliken"]["elements"];
+        if let (Some(max), Some(rms)) = (
+            details["max_gradient"].as_f64(),
+            details["rms_gradient"].as_f64(),
+        ) {
+            ui.label(format!("Gradient · Max {max:.4e} · RMS {rms:.4e} Eh/bohr"));
+        }
+
+        ui.collapsing("Cartesian energy gradient (Eh/bohr)", |ui| {
+            lists.show(ui, "cuest_gradient", 160.0, |ui| {
+                egui::Grid::new("cuest_gradient_table")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for label in ["Atom", "X", "Y", "Z"] {
+                            ui.strong(label);
+                        }
+                        ui.end_row();
+
+                        for (i, row) in rows.iter().enumerate() {
+                            ui.label(format!(
+                                "{} {}",
+                                i + 1,
+                                elements[i].as_str().unwrap_or_default()
+                            ));
+                            for axis in 0..3 {
+                                if let Some(value) = row[axis].as_f64() {
+                                    ui.monospace(format!("{value:+.8}"));
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        });
+    }
+
     if let Some(label) = details["summary"]["correction"].as_str() {
         ui.label(format!("Corrections · {label}"));
     }
@@ -319,8 +405,13 @@ pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, u
     }
 
     if let Some(seconds) = details["elapsed_seconds"].as_f64() {
+        let stage = if details["optimization_steps"].is_number() {
+            "final SCF"
+        } else {
+            "SCF"
+        };
         ui.label(format!(
-            "{} basis functions · {} SCF iterations · {seconds:.3} s",
+            "{} basis functions · {} {stage} iterations · {seconds:.3} s total",
             scf["basis_functions"], scf["iterations"]
         ));
     }
@@ -331,7 +422,7 @@ pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, u
             timing.push_str(&format!(" · Grid XC {xc:.3} s"));
         }
         ui.label(timing)
-            .on_hover_text("Wall time across all iterations. Excludes plan setup.");
+            .on_hover_text("Wall time for the last SCF calculation. Excludes plan setup.");
     }
 
     if let Ok([x, y, z]) = serde_json::from_value::<[f64; 3]>(details["dipole_xyz_debye"].clone()) {
