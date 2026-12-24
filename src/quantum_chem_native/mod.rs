@@ -1,4 +1,4 @@
-//! Restricted Hartree–Fock and Kohn–Sham single points using NVIDIA cuEST on Linux.
+//! Restricted Hartree–Fock and Kohn–Sham calculations using NVIDIA cuEST on Linux.
 //!
 //! A native Rust electronic structure solver with cuEST as its GPU computational backend.
 //! We may move this into a dedicated library at some point.
@@ -8,6 +8,7 @@ mod ffi;
 mod gpu;
 mod grid;
 mod method;
+mod optimize;
 mod properties;
 mod scf;
 
@@ -17,7 +18,8 @@ use serde::{Deserialize, Serialize};
 
 pub use grid::Grid;
 pub use method::Method;
-pub use scf::solve;
+pub use optimize::{Optimization, OptimizationEvent, optimize};
+pub use scf::{Iteration, gradient, solve};
 
 const BOHR_ANGSTROM: f64 = 0.529_177_210_92;
 
@@ -90,7 +92,7 @@ pub struct Settings {
 impl Settings {
     pub fn set_interactive(&mut self) {
         let defaults = Self::default();
-        self.density_fitting = defaults.density_fitting;
+        self.density_fitting = defaults.density_fitting && !self.method.range_separated();
         self.prune_grid = defaults.prune_grid;
         self.grid = defaults.grid;
     }
@@ -144,6 +146,12 @@ pub struct System {
 }
 
 impl System {
+    pub fn positions_angstrom(&self) -> impl Iterator<Item = [f64; 3]> + '_ {
+        self.xyz
+            .chunks_exact(3)
+            .map(|p| [p[0], p[1], p[2]].map(|v| v * BOHR_ANGSTROM))
+    }
+
     pub fn validate(&self, settings: &Settings) -> io::Result<()> {
         self.validate_method(settings.method)?;
 
@@ -194,7 +202,11 @@ impl System {
         })
     }
 
-    fn nuclear_repulsion(&self, charges: &[u32]) -> io::Result<f64> {
+    fn nuclear_repulsion(
+        &self,
+        charges: &[u32],
+        mut gradient: Option<&mut [f64]>,
+    ) -> io::Result<f64> {
         let mut total = 0.;
         for (i, a) in self.xyz.chunks_exact(3).enumerate() {
             for (j, b) in self.xyz.chunks_exact(3).take(i).enumerate() {
@@ -212,7 +224,15 @@ impl System {
                     )));
                 }
 
-                total += f64::from(charges[i]) * f64::from(charges[j]) / r;
+                let pair = f64::from(charges[i]) * f64::from(charges[j]) / r;
+                total += pair;
+                if let Some(g) = gradient.as_deref_mut() {
+                    for axis in 0..3 {
+                        let value = pair * (b[axis] - a[axis]) / (r * r);
+                        g[3 * i + axis] += value;
+                        g[3 * j + axis] -= value;
+                    }
+                }
             }
         }
 

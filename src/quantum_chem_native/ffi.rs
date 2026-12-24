@@ -1,4 +1,4 @@
-//! The cuEST 0.3 C ABI used by the single-point solver.
+//! The cuEST 0.3 C ABI used by the native solver.
 
 use std::{ffi::c_void, io, sync::OnceLock};
 
@@ -28,22 +28,32 @@ pub(super) enum ParameterKind {
     MolecularGrid = 7,
     XcPlan = 8,
     Overlap = 9,
+    OverlapGradient = 10,
     Kinetic = 11,
+    KineticGradient = 12,
     Potential = 13,
+    PotentialGradient = 14,
     DfCoulomb = 15,
     DfExchange = 16,
+    DfGradient = 17,
     RestrictedXc = 18,
+    XcGradient = 20,
     NonlocalXc = 22,
+    NonlocalGradient = 24,
     PcmPlan = 32,
     PcmPotential = 33,
+    PcmGradient = 34,
     EcpShell = 35,
     EcpAtom = 36,
     EcpPlan = 37,
     Ecp = 38,
+    EcpGradient = 39,
     Multipole = 41,
     Coulomb = 62,
     DirectPlan = 63,
     Exchange = 64,
+    CoulombGradient = 65,
+    ExchangeGradient = 66,
 }
 
 pub(super) const BASIS: i32 = 2;
@@ -67,6 +77,8 @@ pub(super) const VV10_C: i32 = 4;
 pub(super) const VV10_B: i32 = 5;
 
 pub(super) const DF_EXCHANGE_FRACTION: i32 = 2;
+pub(super) const DF_GRADIENT_MEMORY_POLICY: i32 = 0;
+pub(super) const DF_GRADIENT_OVERWRITE: i32 = 2;
 pub(super) const DF_LRC_EXCHANGE_FRACTION: i32 = 4;
 pub(super) const DF_LRC_OMEGA: i32 = 5;
 
@@ -118,6 +130,27 @@ api! {
     cuestGetMinorVersion(Handle, *mut u32);
     cuestSetMathMode(Handle, i32);
     cuestQuery(Handle, i32, Handle, i32, Handle, usize);
+
+    cuestOverlapDerivativeComputeWorkspaceQuery(Handle, Handle, Handle, Query, Input, Output);
+    cuestOverlapDerivativeCompute(Handle, Handle, Handle, Work, Input, Output);
+    cuestKineticDerivativeComputeWorkspaceQuery(Handle, Handle, Handle, Query, Input, Output);
+    cuestKineticDerivativeCompute(Handle, Handle, Handle, Work, Input, Output);
+    cuestPotentialDerivativeComputeWorkspaceQuery(Handle, Handle, Handle, Query, u64, Input, Input, Input, Output, Output);
+    cuestPotentialDerivativeCompute(Handle, Handle, Handle, Work, u64, Input, Input, Input, Output, Output);
+    cuestDirectCoulombDerivativeComputeWorkspaceQuery(Handle, Handle, Handle, Query, u64, Input, Output);
+    cuestDirectCoulombDerivativeCompute(Handle, Handle, Handle, Work, u64, Input, Output);
+    cuestDirectSymmetricExchangeDerivativeComputeWorkspaceQuery(Handle, Handle, Handle, Query, u64, Input, Output);
+    cuestDirectSymmetricExchangeDerivativeCompute(Handle, Handle, Handle, Work, u64, Input, Output);
+    cuestDFSymmetricDerivativeComputeWorkspaceQuery(Handle, Handle, Handle, *const Size, Query, f64, Input, f64, u64, *const u64, Input, Output);
+    cuestDFSymmetricDerivativeCompute(Handle, Handle, Handle, *const Size, Work, f64, Input, f64, u64, *const u64, Input, Output);
+    cuestXCDerivativeRKSComputeWorkspaceQuery(Handle, Handle, Handle, *const Size, Query, u64, Input, Output);
+    cuestXCDerivativeRKSCompute(Handle, Handle, Handle, *const Size, Work, u64, Input, Output);
+    cuestNonlocalXCDerivativeRKSComputeWorkspaceQuery(Handle, Handle, Handle, *const Size, Query, u64, Input, Output);
+    cuestNonlocalXCDerivativeRKSCompute(Handle, Handle, Handle, *const Size, Work, u64, Input, Output);
+    cuestECPDerivativeComputeWorkspaceQuery(Handle, Handle, Handle, *const Size, Query, Input, Output);
+    cuestECPDerivativeCompute(Handle, Handle, Handle, *const Size, Work, Input, Output);
+    cuestPCMDerivativeComputeWorkspaceQuery(Handle, Handle, Handle, Query, Input, Input, Output, Handle, Output);
+    cuestPCMDerivativeCompute(Handle, Handle, Handle, Work, Input, Input, Output, Handle, Output);
 
     cuestAOShellCreate(Handle, i32, u64, u64, Input, Input, Handle, Out);
     cuestAOShellDestroy(Handle);

@@ -121,8 +121,13 @@ Most functionality works without internet connectivity. If you have internet, it
 ## Parallel computing
 Use of GPU vs CPU as the computation device depends on which functionality is used. External tools like GROMACS, xTB, RFdiffusion3, ProteinMPNN, and OpenDDE each have their own requirements regarding which GPU vendors (Nvidia, AMD, Apple) are supported. Some programs like ORCA and Psi4 run primarily on CPU.
 
-## Native GPU-accelerated computations.
-Molchanica's CUDA kernels target Nvidia RTX 30 series or newer GPUs with a compatible driver. The `nocufft` downloads still accelerate short-range *Dynamics* forces, density map filtering, and wavefunction sampling. If cuFFT is unavailable, only reciprocal-space SPME falls back to the CPU.
+### Native GPU-accelerated computations.
+Molchanica's CUDA kernels target Nvidia RTX 30 series or newer GPUs with a compatible driver. The `nocufft` downloads still accelerate short-range *Dynamics* forces, density map filtering, and wavefunction sampling. If cuFFT is unavailable, only reciprocal-space SPME falls back to the CPU. This feature is also required to use the *cuEST* quantum chemistry backend. Molchanica uses GPU natively for the following:
+
+- MD with the native *Dynamics* backend
+- Quantum chemistry using cuEST
+- Crystallography mapping
+- Sampling molden wavefunctions
 
 ## CPU 
 For CPU computations, we split execution across CPU cores using thread pools, and use SIMD instructions. It uses all cores available, and either 512-bit, or 256-bit SIMD instructions, depending on CPU capability. External tools written in C++ tend to use an *MP* library (e.g. *OpenMP*) to perform this thread pooling.
@@ -140,7 +145,7 @@ It supports running MD directly on the following molecule types:
 
 It can also perform quantum molecular dynamics using [ORCA](https://www.faccts.de/orca/). This is much slower. See [this documentation page for details](https://www.athanorlab.com/docs/orca.html).
 
-### MD playback
+## MD playback
 
 Molchanica can play back molecular dynamics trajectories run from other programs, including GROMACS, OpenMM, and NAMD. It supports *TRR*, *XTC*, and *DCD* trajectory formats. It uses *GRO* to save molecule sets associated with trajectories. It saves these for runs done in Molchanica, and can load trajectories and molecule sets created elsewhere. It can load and display trajectories for known proteins remotely from [MDposit](https://mdposit.mddbr.eu/).
 

@@ -23,20 +23,32 @@ impl System {
         Ok(())
     }
 
-    pub(super) fn corrections(&self, method: Method) -> io::Result<(f64, f64)> {
+    pub(super) fn corrections(
+        &self,
+        method: Method,
+        mut gradient: Option<&mut [f64]>,
+    ) -> io::Result<(f64, f64)> {
+        let mut correction = |term| {
+            let mut contribution = gradient.as_ref().map(|g| vec![0.0; g.len()]);
+            let e = correction_energy(self, method, term, contribution.as_deref_mut())?;
+            if let (Some(g), Some(values)) = (gradient.as_deref_mut(), contribution) {
+                for (v, delta) in g.iter_mut().zip(values) {
+                    *v += delta;
+                }
+            }
+
+            Ok::<_, io::Error>(e)
+        };
+
         let dispersion = match method {
-            Method::Wb97xd3 | Method::Wb97xd3bj | Method::B3lyp3c => {
-                correction_energy(self, method, Term::D3)?
-            }
-            Method::R2scan3c | Method::Wb97xd4 | Method::Wb97x3c => {
-                correction_energy(self, method, Term::D4)?
-            }
-            Method::Wb97xd => self.chg_energy(),
+            Method::Wb97xd3 | Method::Wb97xd3bj | Method::B3lyp3c => correction(Term::D3)?,
+            Method::R2scan3c | Method::Wb97xd4 | Method::Wb97x3c => correction(Term::D4)?,
+            Method::Wb97xd => return Ok((self.chg_energy(gradient), 0.0)),
             _ => return Ok((0.0, 0.0)),
         };
 
         let gcp = if method.gcp() {
-            correction_energy(self, method, Term::Gcp)?
+            correction(Term::Gcp)?
         } else {
             0.0
         };
@@ -45,7 +57,7 @@ impl System {
     }
 
     // Chai–Head-Gordon damping with Grimme D2 radii (Å) and C6 (J nm⁶/mol).
-    fn chg_energy(&self) -> f64 {
+    fn chg_energy(&self, mut gradient: Option<&mut [f64]>) -> f64 {
         const R: [f64; 36] = [
             1.001, 1.012, 0.825, 1.408, 1.485, 1.452, 1.397, 1.342, 1.287, 1.243, 1.144, 1.364,
             1.639, 1.716, 1.705, 1.683, 1.639, 1.595, 1.485, 1.474, 1.562, 1.562, 1.562, 1.562,
@@ -70,11 +82,20 @@ impl System {
                     .sqrt()
                     * super::BOHR_ANGSTROM;
                 let damp = 1.0 + 6.0 * ((R[zi] + R[zj]) / r).powi(12);
-                energy -= (C6[zi] * C6[zj]).sqrt() / (damp * r.powi(6));
+                let pair = -(C6[zi] * C6[zj]).sqrt() * (1e6 / 2_625_499.639) / (damp * r.powi(6));
+                energy += pair;
+                if let Some(g) = gradient.as_deref_mut() {
+                    let scale = pair * (6.0 - 12.0 / damp) * (super::BOHR_ANGSTROM / r).powi(2);
+                    for axis in 0..3 {
+                        let value = scale * (a[axis] - b[axis]);
+                        g[3 * i + axis] += value;
+                        g[3 * j + axis] -= value;
+                    }
+                }
             }
         }
 
-        energy * 1e6 / 2_625_499.639
+        energy
     }
 }
 
@@ -136,7 +157,12 @@ fn library(d4: bool) -> io::Result<&'static Library> {
 }
 
 // simple-dftd3 and dftd4 share the energy, error and destruction ABIs.
-fn correction_energy(system: &System, method: Method, term: Term) -> io::Result<f64> {
+fn correction_energy(
+    system: &System,
+    method: Method,
+    term: Term,
+    gradient: Option<&mut [f64]>,
+) -> io::Result<f64> {
     let d4 = matches!(term, Term::D4);
     let lib = library(d4)?;
     let prefix = if d4 { "dftd4" } else { "dftd3" };
@@ -153,7 +179,8 @@ fn correction_energy(system: &System, method: Method, term: Term) -> io::Result<
     let xyz = system.xyz.as_ptr();
     let mut energy = 0.0;
 
-    // Both APIs expect bohr. Null lattice, gradient and stress pointers select molecular energies.
+    // Coordinates in bohr. The gradient has three entries per atom.
+    let grad = gradient.map_or(ptr::null_mut(), |g| g.as_mut_ptr());
     unsafe {
         let free_error = symbol!("delete_error", Delete);
         let free_structure = symbol!("delete_structure", Delete);
@@ -211,14 +238,14 @@ fn correction_energy(system: &System, method: Method, term: Term) -> io::Result<
             };
             let gcp = Resource(raw, free);
             check()?;
-            compute(
-                err,
-                mol,
-                gcp.0,
-                &mut energy,
-                ptr::null_mut(),
-                ptr::null_mut(),
-            );
+            // simple-dftd3 only computes gCP derivatives when both buffers are supplied.
+            let mut stress = [0.0; 9];
+            let sigma = if grad.is_null() {
+                ptr::null_mut()
+            } else {
+                stress.as_mut_ptr()
+            };
+            compute(err, mol, gcp.0, &mut energy, grad, sigma);
             check()?;
 
             return Ok(energy);
@@ -284,7 +311,7 @@ fn correction_energy(system: &System, method: Method, term: Term) -> io::Result<
             model.0,
             params.0,
             &mut energy,
-            ptr::null_mut(),
+            grad,
             ptr::null_mut(),
         );
         check()?;

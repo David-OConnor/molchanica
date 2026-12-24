@@ -1653,16 +1653,43 @@ fn scf_section_ui(params: &mut OrcaParams, ui: &mut Ui) {
                 DftGrid,
                 "DFT integration grid."
             );
-            keyword_combo!(
-                ui,
-                "RI approximation",
-                "orca_ri",
-                &mut params.ri,
-                RiApprox,
-                "Resolution of the identity, to speed up the Coulomb and exchange integrals."
-            );
-            if params.uses_basis() {
-                aux_basis_ui(params, ui);
+            #[cfg(target_os = "linux")]
+            {
+                use crate::quantum_chem::orca::OrcaGpu;
+
+                if let Some(reason) = params.gpu_unavailable() {
+                    ui.weak(reason);
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("ORCA 7 GPU").on_hover_text(
+                            "Requires the Linux GPU build of ORCA 7, NVIDIA drivers, matching CUDA 12 or 13 and cuEST 0.3+. Only RI-JK and its first derivatives use the GPU. Keep CPU cores available.",
+                        );
+                        ComboBox::from_id_salt("orca_gpu")
+                            .selected_text(params.gpu_aux().unwrap_or("Off"))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut params.gpu, OrcaGpu::Off, "Off");
+                                ui.selectable_value(&mut params.gpu, OrcaGpu::Small, "def2/JKsmall");
+                                ui.selectable_value(&mut params.gpu, OrcaGpu::Full, "def2/JK");
+                            });
+                        ui.hyperlink_to("GPU setup", "https://www.faccts.de/docs/orca/7.0/manual/contents/essentials/gpu.html");
+                    });
+                }
+            }
+
+            if params.gpu_aux().is_some() {
+                ui.weak("GPU RI-JK · Requires the ORCA 7 CUDA build and cuEST. Use CPU cores for the other terms.");
+            } else {
+                keyword_combo!(
+                    ui,
+                    "RI approximation",
+                    "orca_ri",
+                    &mut params.ri,
+                    RiApprox,
+                    "Resolution of the identity, to speed up the Coulomb and exchange integrals."
+                );
+                if params.uses_basis() {
+                    aux_basis_ui(params, ui);
+                }
             }
         },
     );
@@ -2611,6 +2638,9 @@ pub(in crate::ui::popup) fn summary_ui(
         }
         if let Some(solvation) = summary["solvation"].as_str() {
             ui.label(solvation);
+        }
+        if let Some(aux) = summary["gpu_auxjk"].as_str() {
+            ui.label(format!("GPU RI-JK requested · {aux}"));
         }
         if let Some(target) = &target {
             ui.label(format!("on {}", target.ident));

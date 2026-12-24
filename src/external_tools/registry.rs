@@ -223,8 +223,8 @@ const AXTB: LibraryInfo = LibraryInfo {
 
 #[cfg(cuest)]
 const CUEST: LibraryInfo = LibraryInfo {
-    name: "cuEST (native HF / DFT)",
-    summary: "Closed-shell HF and DFT single points on an NVIDIA GPU, with optional implicit solvent. Experimental.",
+    name: "cuEST (native)",
+    summary: "Closed-shell HF and DFT energies, gradients and optimizations on an NVIDIA GPU. Optional implicit solvent. Experimental.",
     links: &[
         ("Docs", "https://docs.nvidia.com/cuda/cuest/"),
         ("Download", "https://developer.nvidia.com/cuest-downloads"),
