@@ -1,9 +1,9 @@
-//! Local contact screening and restrained ligand placement for the reaction workflow.
+//! Local contact screening and restrained molecular placement.
 
 use std::collections::HashMap;
 
 use lin_alg::f64::{Quaternion, Vec3};
-use mol_defs::molecules::common::MoleculeCommon;
+use mol_defs::molecules::{MolType, common::MoleculeCommon};
 use na_seq::Element;
 
 use super::{centroid, conformation};
@@ -13,22 +13,18 @@ use crate::{
 };
 
 #[derive(Clone, Copy)]
-pub(crate) enum Partner {
-    Protein(usize),
-    Hetero(usize),
-    Ligand(usize, usize),
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Fixed {
-    pub partner: Partner,
-    pub position: Vec3,
-    pub element: Element,
+struct Fixed {
+    object: (MolType, usize),
+    index: usize,
+    position: Vec3,
+    element: Element,
+    protein: bool,
 }
 
 pub(crate) struct Clash {
     pub mobile: usize,
-    pub partner: Partner,
+    pub object: (MolType, usize),
+    pub partner: usize,
     pub distance: f64,
     pub overlap: f64,
 }
@@ -72,13 +68,38 @@ pub(crate) struct Environment {
     max_radius: f64,
 }
 
+pub(crate) enum Guide<'a> {
+    Current,
+    Pocket {
+        positions: &'a [Vec3],
+        explore: bool,
+    },
+}
+
 impl Environment {
-    pub fn add(&mut self, atom: Fixed) {
-        self.max_radius = self.max_radius.max(radius(atom.element));
-        self.cells
-            .entry(cell(atom.position))
-            .or_default()
-            .push(atom);
+    pub fn add(
+        &mut self,
+        object: (MolType, usize),
+        mol: &MoleculeCommon,
+        indices: impl Iterator<Item = usize>,
+    ) -> Result<(), String> {
+        for index in indices {
+            let a = &mol.atoms[index];
+            let Some(&position) = mol.atom_posits.get(index).filter(|&&v| usable(v)) else {
+                return Err(format!("Check the coordinates of {}.", mol.ident));
+            };
+
+            self.max_radius = self.max_radius.max(radius(a.element));
+            self.cells.entry(cell(position)).or_default().push(Fixed {
+                object,
+                index,
+                position,
+                element: a.element,
+                protein: object.0 == MolType::Peptide && !a.hetero,
+            });
+        }
+
+        Ok(())
     }
 
     fn contacts(&self, mol: &MoleculeCommon, pose: &[Vec3], details: bool) -> Report {
@@ -112,7 +133,7 @@ impl Environment {
 
                             if details
                                 && d2 <= 64.
-                                && matches!(other.partner, Partner::Protein(_))
+                                && other.protein
                                 && el != Element::Hydrogen
                                 && other.element != Element::Hydrogen
                             {
@@ -133,7 +154,8 @@ impl Environment {
                             if details {
                                 report.worst.push(Clash {
                                     mobile: i,
-                                    partner: other.partner,
+                                    object: other.object,
+                                    partner: other.index,
                                     distance: d,
                                     overlap: radius(el) + radius(other.element) - d,
                                 });
@@ -154,6 +176,66 @@ impl Environment {
 
         report
     }
+
+    pub fn arrange(
+        &self,
+        mol: &MoleculeCommon,
+        old: &Report,
+        guide: Guide<'_>,
+    ) -> Result<(Vec<Vec3>, Report), String> {
+        let require_contact = matches!(guide, Guide::Pocket { .. });
+        let (positions, explore) = match guide {
+            Guide::Current => (mol.atom_posits.as_slice(), old.total >= 4),
+            Guide::Pocket { positions, explore } => {
+                (positions, explore && (!old.in_contact || old.total >= 4))
+            }
+        };
+        let positions = search(mol, self, positions, explore)?;
+        let new = self.check(mol, &positions);
+        if require_contact && !new.in_contact {
+            return Err("The proposed pose is outside the pocket. Choose a closer reference. Pose unchanged.".into());
+        }
+
+        if new.total > 0
+            && ((require_contact && !old.in_contact)
+                || new.total >= old.total
+                || new.cost >= old.cost)
+        {
+            return Err("No improvement found. Try another orientation. Pose unchanged.".into());
+        }
+
+        Ok((positions, new))
+    }
+}
+
+pub(crate) fn usable(point: Vec3) -> bool {
+    point.magnitude_squared() < 1e16
+}
+
+pub(crate) fn validate_mobile(mol: &MoleculeCommon) -> Result<(), String> {
+    if mol.atoms.iter().all(|a| a.element == Element::Hydrogen) {
+        return Err("Resolution needs at least one heavy atom.".into());
+    }
+
+    if mol.atoms.len() > 256 {
+        return Err("Local arrangement supports molecules with up to 256 atoms.".into());
+    }
+
+    if mol.adjacency_list.len() != mol.atoms.len()
+        || mol
+            .adjacency_list
+            .iter()
+            .flatten()
+            .any(|&i| i >= mol.atoms.len())
+        || mol
+            .bonds
+            .iter()
+            .any(|b| b.atom_0 >= mol.atoms.len() || b.atom_1 >= mol.atoms.len())
+    {
+        return Err("Check the bonds of the molecule to move.".into());
+    }
+
+    Ok(())
 }
 
 /// Match one bound template or complementary fragments in the protein's coordinate frame.
@@ -234,17 +316,13 @@ pub(crate) fn recenter(mol: &MoleculeCommon, to: Vec3) -> Vec<Vec3> {
 }
 
 /// Search local rigid motions and acyclic single-bond rotations. The pocket stays fixed.
-pub(crate) fn arrange(
+fn search(
     mol: &MoleculeCommon,
     field: &Environment,
     guide: &[Vec3],
     explore: bool,
 ) -> Result<Vec<Vec3>, String> {
-    if mol.atoms.len() > 256 {
-        return Err("Local arrangement supports ligands up to 256 atoms.".into());
-    }
-
-    if guide.len() != mol.atoms.len() || !guide.iter().all(|p| p.magnitude_squared() < 1e16) {
+    if guide.len() != mol.atoms.len() || !guide.iter().copied().all(usable) {
         return Err("Invalid placement coordinates. Choose a different reference.".into());
     }
 

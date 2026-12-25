@@ -193,7 +193,7 @@ pub(in crate::ui::popup) struct Window {
     products: Vec<usize>,
     comparison: Option<Comparison>,
     placement: complex::Placement,
-    sterics: sterics::Panel,
+    sterics: crate::ui::popup::sterics::Panel,
     catalytic: catalytic::Controls,
     initialized: bool,
     settings: Settings,

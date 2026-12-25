@@ -19,6 +19,7 @@ mod reactions_synthesis;
 pub mod recent_files;
 pub mod selections;
 mod settings;
+pub(crate) mod sterics;
 pub mod superposition;
 pub(crate) mod tool_runner;
 
@@ -121,6 +122,7 @@ pub(in crate::ui) fn load_popups(
     external_tools::process_finished_jobs(state, ui.ctx());
     join_mols::show(state, scene, ui, redraw, updates);
     move_to::show(state, scene, ui, redraw, updates);
+    sterics::show(state, scene, ui, redraw, updates);
 
     if state.ui.popup.parquet_db
         || state.ui.popup.pharmacophore_screening
