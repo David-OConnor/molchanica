@@ -5,27 +5,29 @@ use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::{MolGenericRef, MolType, Residue, common::MoleculeCommon};
 use na_seq::Element;
 
-use super::protein_res_management::{ChainAction, chain_buttons};
+use super::{
+    protein_res_management::{ChainAction, chain_buttons},
+    sterics,
+};
 use crate::{
     cam,
     drawing::{MoleculeView, representations::MovePreview},
-    edit_history::Operation,
-    mol_manip::{self, ManipMode, ManipTarget, Pose},
+    mol_manip,
     mol_placement::place,
     selection::{
         SelAtom, Selection,
         expression::{object_key, objects},
     },
     state::{OperatingMode, State},
-    ui::COLOR_ACTION,
+    ui::{COLOR_ACTION, flag_btn},
     util::{RedrawFlags, handle_err, handle_success},
 };
 
-type Object = (MolType, usize);
+pub(super) type Object = (MolType, usize);
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Target {
-    object: Object,
+    pub(super) object: Object,
     pub residue: Option<usize>,
     chain: Option<String>,
     pub label: String,
@@ -33,6 +35,10 @@ pub(super) struct Target {
 }
 
 impl Target {
+    pub(super) fn is_current(&self, state: &State) -> bool {
+        targets(state, |object| object == self.object).contains(self)
+    }
+
     pub(super) fn resolve<'a>(
         &self,
         state: &'a State,
@@ -108,6 +114,7 @@ pub(crate) struct MoveTo {
     selected: Option<Target>,
     search: String,
     chains_excluded: HashSet<Option<String>>,
+    resolve_clashes: bool,
 }
 
 impl MoveTo {
@@ -132,19 +139,32 @@ impl MoveTo {
             None => (),
         }
 
-        let search = ui
-            .add(
-                TextEdit::singleline(&mut self.search)
-                    .hint_text("Search name, number, chain")
-                    .desired_width(240.),
-            )
-            .on_hover_text(
-                "Search by name or number. Add \"chain B\" to limit matches to chain B.",
-            );
+        let search_changed = ui
+            .horizontal(|ui| {
+                let search = ui
+                    .add(
+                        TextEdit::singleline(&mut self.search)
+                            .hint_text("Search name, number, or chain")
+                            .desired_width(240.),
+                    )
+                    .on_hover_text(
+                        "Search by name or number. Add \"chain B\" to limit matches to chain B.",
+                    );
+                flag_btn(
+                    &mut self.resolve_clashes,
+                    "Identify and resolve steric clashes",
+                    "Adjust the pose against visible surroundings, excluding the fitting target.",
+                    ui,
+                );
+
+                search.changed()
+            })
+            .inner;
+
         let query = self.search.trim().to_lowercase();
         choices.retain(|t| !excluded.contains(&t.chain) && t.matches_search(&query));
 
-        action.is_some() || search.changed()
+        action.is_some() || search_changed
     }
 
     fn target_list(
@@ -308,7 +328,7 @@ fn targets(state: &State, include: impl Fn(Object) -> bool) -> Vec<Target> {
     result
 }
 
-pub(in crate::ui) fn button(state: &mut State, ui: &mut Ui) {
+pub(in crate::ui) fn buttons(state: &mut State, ui: &mut Ui) {
     let Some(source) = state.volatile.active_mol.filter(|(kind, _)| movable(*kind)) else {
         return;
     };
@@ -325,8 +345,11 @@ pub(in crate::ui) fn button(state: &mut State, ui: &mut Ui) {
             selected: None,
             search: String::new(),
             chains_excluded: HashSet::new(),
+            resolve_clashes: true,
         });
     }
+
+    sterics::button(state, source, ui);
 }
 
 pub(super) fn show(
@@ -356,7 +379,7 @@ pub(super) fn show(
     let heading = format!("Move {} · {heavy} heavy atoms", mobile.name());
     let mut apply = false;
     let open = super::show_popup(
-        super::popup("Move to").default_width(500.),
+        super::popup("Move to").default_width(530.),
         ui.ctx(),
         |ui| {
             ui.label(heading);
@@ -384,10 +407,15 @@ pub(super) fn show(
         return;
     }
 
-    let target = dialog.selected.as_ref().unwrap();
+    let Some(target) = dialog.selected.as_ref() else {
+        return;
+    };
+
     if let Err(e) = move_to(state, scene, redraw, updates, source, target) {
         handle_err(&mut state.ui, e);
         state.ui.popup.move_to = Some(dialog);
+    } else if dialog.resolve_clashes {
+        sterics::after_move(state, scene, redraw, updates, source, target);
     }
 }
 
@@ -430,11 +458,7 @@ pub(in crate::ui) fn preview(state: &mut State) -> Option<MovePreview> {
 }
 
 pub(super) fn can_move(state: &State, heavy: usize, target: Option<&Target>) -> bool {
-    state.volatile.operating_mode == OperatingMode::Primary
-        && !state.volatile.md_local.running()
-        && !state.volatile.md_local.draw_md_mols
-        && heavy > 0
-        && target.is_some_and(|t| t.heavy > 0)
+    sterics::can_edit(state) && heavy > 0 && target.is_some_and(|t| t.heavy > 0)
 }
 
 pub(super) fn move_to(
@@ -459,25 +483,15 @@ pub(super) fn move_to(
     let placement = place(mobile.common(), fixed.common(), subset)?;
 
     mol_manip::end_transform(state, scene, false, redraw, updates);
-    let mode = ManipMode::Move(ManipTarget::Mol(source.0, source.1));
-    let before = Pose::capture(state, mode);
-    let mut mobile = state
-        .get_mol_mut(source.0, source.1)
-        .ok_or("The molecule was closed.")?;
-    mobile.common_mut().atom_posits = placement.positions;
-
-    if let (Some(before), Some(after)) = (before, Pose::capture(state, mode)) {
-        state.volatile.history.push(Operation::Pose {
-            before,
-            after,
-            label: "Move to",
-        });
-    }
-
-    redraw.set(source.0);
-    state.to_save.save_flag = true;
-    cam::frame_mol(state, scene, source, updates);
-    cam::set_fog(state, &mut scene.camera);
+    sterics::apply_pose(
+        state,
+        scene,
+        redraw,
+        updates,
+        source,
+        placement.positions,
+        "Move to",
+    )?;
 
     let detail = if placement.matched == 0 {
         "aligned heavy-atom centers".into()

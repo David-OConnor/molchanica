@@ -1107,7 +1107,7 @@ pub fn ui_handler(state: &mut State, ui: &mut Ui, scene: &mut Scene) -> EngineUp
                                 popup::superposition::open(state, Kind::Small);
                             }
                         }
-                        popup::move_to::button(state, ui);
+                        popup::move_to::buttons(state, ui);
                     });
                 });
             });

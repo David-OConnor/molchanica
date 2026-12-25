@@ -1,151 +1,28 @@
-//! Pocket-only steric checks and undoable placement.
+//! Reaction-specific surroundings and placement guides.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use egui::{Button, RichText, Ui};
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
-use mol_defs::molecules::{MolType, common::MoleculeCommon, peptide::MoleculePeptide};
-use na_seq::{AaIdent, Element};
+use mol_defs::molecules::{MolType, common::MoleculeCommon};
+use na_seq::Element;
 
 use super::{Window, complex::protein_atom};
 use crate::{
-    cam,
-    edit_history::Operation,
-    mol_manip::{self, ManipMode, ManipTarget, Pose},
+    mol_manip,
     mol_placement::{
         self,
-        pocket::{self, Environment, Fixed, Partner},
+        pocket::{self, Environment, usable},
     },
     quantum_chem::orca::qmmm,
-    selection::expression::atom_name,
-    state::{OperatingMode, State},
-    ui::{COLOR_ACTION, COLOR_ACTIVE, COLOR_AMBER},
+    state::State,
+    ui::{
+        COLOR_ACTION,
+        popup::sterics::{self, Panel},
+    },
     util::RedrawFlags,
 };
-
-/// Caches steric clashes and placement feedback for the current pocket geometry.
-#[derive(Default)]
-pub(super) struct Panel {
-    key: Option<u64>,
-    total: usize,
-    pairs: Vec<(String, String, f64, f64)>,
-    distant: Vec<usize>,
-    note: String,
-    error: String,
-    expanded: bool,
-}
-
-impl Panel {
-    pub(super) fn summary(&self, ui: &mut Ui) {
-        if !self.note.is_empty() {
-            ui.label(&self.note);
-        }
-        if !self.error.is_empty() {
-            ui.colored_label(COLOR_AMBER, &self.error);
-        }
-        if self.key.is_none() || (!self.error.is_empty() && self.total == 0) {
-            return;
-        }
-
-        for &slot in &self.distant {
-            ui.colored_label(
-                COLOR_AMBER,
-                format!("Ligand {slot} has no protein heavy atom within 8 Å. Check placement."),
-            );
-        }
-
-        if self.total > 0 {
-            let noun = if self.total == 1 { "clash" } else { "clashes" };
-            ui.colored_label(
-                COLOR_AMBER,
-                format!(
-                    "{} steric {noun}. Review placement before running.",
-                    self.total
-                ),
-            );
-        } else if self.distant.is_empty() {
-            ui.colored_label(COLOR_ACTIVE, "No intermolecular steric clashes detected.");
-        }
-    }
-
-    fn show(&mut self, ui: &mut Ui) {
-        self.summary(ui);
-        if self.pairs.is_empty() {
-            return;
-        }
-
-        let label = if self.expanded {
-            "Hide atom pairs"
-        } else {
-            "Show worst atom pairs"
-        };
-        if ui.small_button(label).clicked() {
-            self.expanded = !self.expanded;
-        }
-        if !self.expanded {
-            return;
-        }
-
-        egui::Grid::new("pocket_clashes")
-            .striped(true)
-            .show(ui, |ui| {
-                for title in ["Reactant atom", "Clashes with", "Distance", "Overlap"] {
-                    ui.strong(title);
-                }
-                ui.end_row();
-
-                for (a, b, d, overlap) in &self.pairs {
-                    ui.label(a);
-                    ui.label(b);
-                    ui.label(format!("{d:.2} Å"));
-                    ui.label(format!("{overlap:.2} Å"));
-                    ui.end_row();
-                }
-            });
-        if self.total > self.pairs.len() {
-            ui.weak(format!(
-                "Showing the {} largest overlaps.",
-                self.pairs.len()
-            ));
-        }
-    }
-}
-
-fn label(p: &MoleculePeptide, index: usize) -> String {
-    let a = &p.common.atoms[index];
-    let name = atom_name(a);
-    let Some(r) = a.residue.and_then(|i| p.residues.get(i)) else {
-        return format!("{}{}", a.element.to_letter(), a.serial_number);
-    };
-    let chain = a
-        .chain
-        .and_then(|i| p.chains.get(i))
-        .map_or("?", |c| c.id.as_str());
-    let code = match &r.res_type {
-        bio_files::ResidueType::AminoAcid(aa) => aa.to_str(AaIdent::ThreeLetters),
-        other => other.to_string(),
-    };
-
-    format!(
-        "{chain}:{code}{} {name} #{}",
-        r.serial_number, a.serial_number
-    )
-}
-
-fn add_ligand(field: &mut Environment, mol: &MoleculeCommon, slot: usize) {
-    for (i, a) in mol.atoms.iter().enumerate() {
-        field.add(Fixed {
-            position: mol.atom_posits[i],
-            element: a.element,
-            partner: Partner::Ligand(slot, i),
-        });
-    }
-}
-
-fn usable(point: Vec3) -> bool {
-    point.magnitude_squared() < 1e16
-}
 
 impl Window {
     fn environment(&self, state: &State) -> Result<Environment, String> {
@@ -156,30 +33,24 @@ impl Window {
         }
 
         let mut field = Environment::default();
+        let visible = qmmm::visible_indices(&p.common, Some(p)).filter(|&i| {
+            !p.common.atoms[i]
+                .residue
+                .is_some_and(|r| self.placement.omits(r))
+        });
         let mut protein = false;
-        for i in qmmm::visible_indices(&p.common, Some(p)) {
-            let atom = &p.common.atoms[i];
-            if atom.residue.is_some_and(|r| self.placement.omits(r)) {
-                continue;
-            }
-
-            let Some(&position) = p.common.atom_posits.get(i).filter(|&&v| usable(v)) else {
-                return Err("Check the protein coordinates.".into());
-            };
-            protein |= protein_atom(p, atom) && atom.element != Element::Hydrogen;
-            field.add(Fixed {
-                position,
-                element: atom.element,
-                partner: if atom.hetero {
-                    Partner::Hetero(i)
-                } else {
-                    Partner::Protein(i)
-                },
-            });
-        }
+        field.add(
+            (MolType::Peptide, self.protein),
+            &p.common,
+            visible.inspect(|&i| {
+                let atom = &p.common.atoms[i];
+                protein |= protein_atom(p, atom) && atom.element != Element::Hydrogen;
+            }),
+        )?;
         if !protein {
             return Err("Show a protein chain with 3D coordinates.".into());
         }
+
         for &i in &self.ligands {
             let m = &state.ligands[i].common;
             if m.atoms.iter().all(|a| a.element == Element::Hydrogen)
@@ -208,17 +79,7 @@ impl Window {
                     .iter()
                     .filter_map(|&i| state.ligands.get(i).map(|l| &l.common)),
             ) {
-                m.ident.hash(&mut hash);
-                m.is_2d.hash(&mut hash);
-                m.atoms.len().hash(&mut hash);
-                m.atom_posits.len().hash(&mut hash);
-                for (a, v) in m.atoms.iter().zip(&m.atom_posits) {
-                    a.element.hash(&mut hash);
-                    a.serial_number.hash(&mut hash);
-                    a.chain.hash(&mut hash);
-                    a.residue.hash(&mut hash);
-                    [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()].hash(&mut hash);
-                }
+                sterics::hash_molecule(m, &mut hash);
             }
         }
 
@@ -227,10 +88,15 @@ impl Window {
 
     fn screen(&self, state: &State) -> Result<Panel, String> {
         let mut field = self.environment(state)?;
-        let p = &state.peptides[self.protein];
         let mut panel = Panel::default();
-        let atom = |slot: usize, index: usize| {
-            let a = &state.ligands[self.ligands[slot]].common.atoms[index];
+        let label = |(kind, i): (MolType, usize), index: usize| {
+            if kind == MolType::Peptide {
+                return sterics::protein_label(&state.peptides[i], index);
+            }
+
+            let slot = self.ligands.iter().position(|&j| j == i).unwrap();
+            let a = &state.ligands[i].common.atoms[index];
+
             format!(
                 "{} · {}{}",
                 slot + 1,
@@ -243,26 +109,14 @@ impl Window {
         for (slot, &i) in self.ligands.iter().enumerate() {
             let m = &state.ligands[i].common;
             let report = field.check(m, &m.atom_posits);
-            panel.total += report.total;
             if !report.near_protein {
                 panel.distant.push(slot + 1);
             }
-            for pair in report.worst {
-                let partner = match pair.partner {
-                    Partner::Protein(index) | Partner::Hetero(index) => label(p, index),
-                    Partner::Ligand(j, index) => atom(j, index),
-                };
-                panel.pairs.push((
-                    atom(slot, pair.mobile),
-                    partner,
-                    pair.distance,
-                    pair.overlap,
-                ));
-            }
-            add_ligand(&mut field, m, slot);
+
+            let source = (MolType::Ligand, i);
+            panel.add_report(source, &report, label);
+            field.add(source, m, 0..m.atoms.len())?;
         }
-        panel.pairs.sort_by(|a, b| b.3.total_cmp(&a.3));
-        panel.pairs.truncate(12);
         panel.key = Some(self.pose_key(state));
 
         Ok(panel)
@@ -296,14 +150,16 @@ impl Window {
 
         ui.horizontal_wrapped(|ui| {
             if ui.button("Check for steric clashes")
-                .on_hover_text("Check all reactants against each other and visible QM/MM surroundings. Flags van der Waals overlaps over 0.8 Å, or 1.2 Å for H with N, O or S.")
+                .on_hover_text(format!(
+                    "Check all reactants against each other and visible QM/MM surroundings. {}",
+                    sterics::THRESHOLDS
+                ))
                 .clicked()
             {
                 self.check_clashes(state, true);
             }
 
-            let ready = state.volatile.operating_mode == OperatingMode::Primary
-                && !state.volatile.md_local.running() && !state.volatile.md_local.draw_md_mols;
+            let ready = sterics::can_edit(state);
             if ui.add_enabled(ready, Button::new(RichText::new("Arrange in pocket").color(COLOR_ACTION)))
                 .on_hover_text("Fit the selected ligand using the chosen reference, nearby excluded templates, or the current pocket. Adjust its pose and flexible bonds. The protein and other reactants stay fixed. Undo restores the pose.")
                 .on_disabled_hover_text("Pause MD and return to the main molecular view.")
@@ -469,23 +325,14 @@ impl Window {
         let mut field = self.environment(state)?;
         for (j, &i) in self.ligands.iter().enumerate() {
             if j != slot {
-                add_ligand(&mut field, &state.ligands[i].common, j);
+                let m = &state.ligands[i].common;
+                field.add((MolType::Ligand, i), m, 0..m.atoms.len())?;
             }
         }
 
         let m = &state.ligands[index].common;
-        if m.atoms.len() > 256
-            || m.adjacency_list.len() != m.atoms.len()
-            || m.adjacency_list
-                .iter()
-                .flatten()
-                .any(|&i| i >= m.atoms.len())
-            || m.bonds
-                .iter()
-                .any(|b| b.atom_0 >= m.atoms.len() || b.atom_1 >= m.atoms.len())
-        {
-            return Err("Choose a bonded 3D ligand with at most 256 atoms.".into());
-        }
+        pocket::validate_mobile(m)?;
+
         let old = field.check(m, &m.atom_posits);
         if old.total == 0 && old.in_contact && self.placement.target.is_none() {
             return Ok(format!(
@@ -495,40 +342,21 @@ impl Window {
         }
 
         let (guide, source, explore) = self.arrangement_guide(state, m, old.in_contact)?;
-        let positions = pocket::arrange(
-            m,
-            &field,
-            &guide,
-            explore && (!old.in_contact || old.total >= 4),
-        )?;
-        let new = field.check(m, &positions);
-        if !new.in_contact {
-            return Err("The proposed pose is outside the pocket. Choose a closer reference. Pose unchanged.".into());
-        }
-        if new.total > 0 && (!old.in_contact || new.total >= old.total || new.cost >= old.cost) {
-            return Err(
-                "No improvement found. Try a different reference or orientation. Pose unchanged."
-                    .into(),
-            );
-        }
-
-        let mode = ManipMode::Move(ManipTarget::Mol(MolType::Ligand, index));
-        let before = Pose::capture(state, mode).ok_or("Cannot record the starting pose.")?;
-        let previous = std::mem::replace(&mut state.ligands[index].common.atom_posits, positions);
-        let Some(after) = Pose::capture(state, mode) else {
-            state.ligands[index].common.atom_posits = previous;
-            return Err("Unable to record the proposed pose.".into());
+        let guide = pocket::Guide::Pocket {
+            positions: &guide,
+            explore,
         };
+        let (positions, new) = field.arrange(m, &old, guide)?;
+        sterics::apply_pose(
+            state,
+            scene,
+            redraw,
+            updates,
+            (MolType::Ligand, index),
+            positions,
+            "Arrange in pocket",
+        )?;
 
-        state.volatile.history.push(Operation::Pose {
-            before,
-            after,
-            label: "Arrange in pocket",
-        });
-        redraw.set(MolType::Ligand);
-        state.to_save.save_flag = true;
-        cam::frame_mol(state, scene, (MolType::Ligand, index), updates);
-        cam::set_fog(state, &mut scene.camera);
         self.placement.placed = true;
         self.seed = None;
         self.use_reference = false;
@@ -537,10 +365,9 @@ impl Window {
         self.check_clashes(state, true);
 
         Ok(format!(
-            "Ligand {} · {source} · {} → {} clashes. Undo restores the previous pose.",
+            "Ligand {} · {source} · {} Undo restores the previous pose.",
             slot + 1,
-            old.total,
-            new.total
+            sterics::change_summary(old.total, new.total)
         ))
     }
 }

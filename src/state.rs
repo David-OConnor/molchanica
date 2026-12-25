@@ -1196,6 +1196,7 @@ pub struct PopupState {
     pub recent_files_hidden_types: Vec<OpenType>,
     pub metadata: Option<MetadataTarget>,
     pub(crate) move_to: Option<crate::ui::popup::move_to::MoveTo>,
+    pub(crate) sterics: Option<crate::ui::popup::sterics::Dialog>,
     pub alignment_screening: bool,
     pub pharmacophore_boolean: bool,
     pub pharmacophore_screening: bool,
