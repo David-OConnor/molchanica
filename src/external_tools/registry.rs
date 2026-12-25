@@ -825,7 +825,7 @@ pub static REGISTRY: &[ToolSpec] = &[
         version_marker: "",
         slow_probe: false,
     },
-    // HF, DFT, and post-HF in the quantum chemistry window; see `quantum_chem_native::hartree_qc`.
+    // HF, DFT, and post-HF in the quantum chemistry window. See `quantum_chem::hartree_qc`.
     ToolSpec {
         tool: Tool::Hartree,
         catalog_slug: "hartree",
@@ -843,7 +843,7 @@ pub static REGISTRY: &[ToolSpec] = &[
         version_marker: "",
         slow_probe: false,
     },
-    // GFN2-xTB and g-xTB in the quantum chemistry window; see `quantum_chem_native::axtb_qc`.
+    // GFN2-xTB and g-xTB in the quantum chemistry window. See `quantum_chem::axtb_qc`.
     ToolSpec {
         tool: Tool::Axtb,
         catalog_slug: "axtb",

@@ -66,16 +66,17 @@ jobs:
       - name: Remove private deps
         run: sed -i '' -E '/^(adme|synthesis)[[:space:]]*=.*path/d' Cargo.toml
 
-      # Unpublished deps that `[patch.crates-io]` points to, cloned to the same relative paths as
-      # locally. Builds their pushed `main`, not local working trees.
+      # Clone local dependencies to the relative paths in Cargo.toml.
       - name: Fetch local deps
         run: |
           clone() { git clone --depth 1 "https://github.com/David-OConnor/$1" "$2"; }
 
           clone bio_files ../bio_files
           clone bio_apis ../bio_apis
+          clone seq ../na_seq
           clone dynamics ../dynamics
           clone mol_defs ../mol_defs
+          clone pauli_effect ../pauli_effect
           clone ewald ../ewald
           clone mcubes ../mcubes
           clone Bio-tools ../bio_tools
