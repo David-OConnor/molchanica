@@ -7,6 +7,9 @@ use std::{
 };
 
 use hartree::core::units::HARTREE_TO_EV;
+use pauli_effect::{
+    Iteration, Method, Optimization, OptimizationEvent, Settings, Solvation, System,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -17,9 +20,6 @@ use super::{
 use crate::{
     external_tools::{RunControl, shared_adapter::AdapterResult},
     project::qc,
-    quantum_chem_native::{
-        self, Iteration, Method, Optimization, OptimizationEvent, Settings, Solvation, System,
-    },
 };
 
 pub const OUTPUT: &str = "cuest.out";
@@ -176,7 +176,8 @@ pub fn run(
     let mut log = File::create(directory.join(OUTPUT))?;
     writeln!(
         log,
-        "cuEST 0.3   {method}/{basis}   FP64   charge {}   singlet",
+        "cuEST 0.3   {method}/{basis}   {}   charge {}   singlet",
+        settings.math_mode.name(),
         params.charge
     )?;
     match auxiliary {
@@ -228,14 +229,10 @@ pub fn run(
     };
     let mut optimization = None;
     let result = match params.task {
-        Task::SinglePoint => {
-            quantum_chem_native::solve(&system, settings, |it| scf(&mut log, it, ""))
-                .map(|energy| (energy, None))
-        }
-        Task::Gradient => {
-            quantum_chem_native::gradient(&system, settings, |it| scf(&mut log, it, ""))
-                .map(|(energy, g)| (energy, Some(g)))
-        }
+        Task::SinglePoint => pauli_effect::solve(&system, settings, |it| scf(&mut log, it, ""))
+            .map(|energy| (energy, None)),
+        Task::Gradient => pauli_effect::gradient(&system, settings, |it| scf(&mut log, it, ""))
+            .map(|(energy, g)| (energy, Some(g))),
         Task::Optimize => {
             let mut trajectory = File::create(directory.join(TRAJECTORY))?;
             let options = params.optimization;
@@ -246,7 +243,7 @@ pub fn run(
                 options.max_gradient,
                 options.max_gradient * 2.0 / 3.0
             )?;
-            quantum_chem_native::optimize(&system, settings, options, |event| {
+            pauli_effect::optimize(&system, settings, options, |event| {
                 check_cancelled()?;
 
                 match event {
@@ -384,6 +381,7 @@ pub fn run(
     let mut details = json!({
         "summary": {
             "task": params.task.name(), "method": method, "basis": basis,
+            "math_mode": settings.math_mode.name(),
             "correction": settings.method.correction(), "vv10": settings.method.vv10(),
             "density_fitting": auxiliary.is_some(), "auxiliary_basis": auxiliary,
             "charge": params.charge, "multiplicity": params.multiplicity,

@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use egui::{ComboBox, DragValue, ScrollArea, Ui};
+use pauli_effect::{Basis, Grid, MathMode, Method, Solvation};
 use serde_json::Value;
 
 use super::{
@@ -16,7 +17,6 @@ use crate::{
         input_geometry::geometry_elements,
         runs::SavedInput,
     },
-    quantum_chem_native::{Basis, Grid, Method, Solvation},
     ui::{COLOR_AMBER, popup::flex_lists::PageLists},
 };
 
@@ -151,15 +151,18 @@ fn settings_ui(params: &mut Params, ui: &mut Ui) {
         current: &mut T,
         options: &[T],
         label: impl Fn(T) -> L,
-    ) {
-        ComboBox::from_id_salt(id)
+    ) -> egui::Response {
+        let response = ComboBox::from_id_salt(id)
             .selected_text(label(*current))
             .show_ui(ui, |ui| {
                 for &value in options {
                     ui.selectable_value(current, value, label(value));
                 }
-            });
+            })
+            .response;
         ui.end_row();
+
+        response
     }
 
     let settings = &mut params.settings;
@@ -288,7 +291,8 @@ fn settings_ui(params: &mut Params, ui: &mut Ui) {
         }
 
         let dft = settings.method != Method::Rhf;
-        ui.label("Presets");
+        ui.label("Presets")
+            .on_hover_text("Both presets select native FP64.");
         ui.horizontal(|ui| {
             let interactive = if dft {
                 "Medium grid, angular pruning and density fitting where available."
@@ -309,6 +313,21 @@ fn settings_ui(params: &mut Params, ui: &mut Ui) {
             }
         });
         ui.end_row();
+
+        let math_hint = "Native FP64 uses double precision throughout.\n\n\
+            Auto lets cuEST choose per GPU and operation. Some matrix products can use fixed-point math. \
+            PCM and VV10 can use two FP32 values per number (about 14 digits of precision).\n\n\
+            At each geometry, Auto switches to native FP64 once the SCF residual falls below 1e-4. \
+            SCF matrices stay in FP64 storage throughout.";
+        ui.label("Math mode").on_hover_text(math_hint);
+        choice(
+            ui,
+            "cuest_math_mode",
+            &mut settings.math_mode,
+            &[MathMode::NativeFp64, MathMode::Auto],
+            MathMode::name,
+        )
+        .on_hover_text(math_hint);
 
         if dft {
             ui.label("Integration grid")
@@ -399,6 +418,9 @@ pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, u
         });
     }
 
+    if let Some(mode) = details["summary"]["math_mode"].as_str() {
+        ui.label(format!("Math mode · {mode}"));
+    }
     if let Some(label) = details["summary"]["correction"].as_str() {
         ui.label(format!("Corrections · {label}"));
     }

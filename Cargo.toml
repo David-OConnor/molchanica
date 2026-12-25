@@ -44,8 +44,7 @@ ureq = "3.6"
 
 
 # Rust-native quantum chemistry libraries here
-# Native HF, DFT, MP2, and coupled cluster. We also use its gaussian wave functions for our native
-# cuEST-based implementation.
+# Native HF, DFT, MP2, and coupled cluster.
 hartree = "0.2.3"
 
 # todo: Consider removing rustiq; not in a usable state, and vibe-coded.
@@ -109,11 +108,11 @@ bio_files = { path = "../bio_files" }
 dynamics = { path = "../dynamics" }
 mol_defs = { path = "../mol_defs" }
 ewald = { path = "../ewald" }
+pauli_effect = { path = "../pauli_effect" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Load cuEST only when a native DFT job starts.
-libloading = { version = "0.9", optional = true }
-faer = { version = "0.24.4", default-features = false, features = ["std", "linalg", "rayon"], optional = true }
+# GPU Hartree–Fock and DFT via cuEST.
+pauli_effect = { version = "0.1.0", optional = true }
 
 
 [build-dependencies]
@@ -127,7 +126,7 @@ winresource = "0.1"
 #default = ["cuda", "synthesis", "adme"]
 default = ["cuda"]
 
-cuda = ["cuda_setup", "cudarc", "nvml-wrapper", "lin_alg/cuda", "dynamics/cuda", "dynamics/cufft", "ewald/cufft", "libloading", "faer"]
+cuda = ["cuda_setup", "cudarc", "nvml-wrapper", "lin_alg/cuda", "dynamics/cuda", "dynamics/cufft", "ewald/cufft", "dep:pauli_effect"]
 
 # `adme` and `synthesis` features are implicit, from their optional deps above. We still feature-gate
 # code out based on them, but can't include them here as they're not published.
