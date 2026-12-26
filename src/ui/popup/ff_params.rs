@@ -23,13 +23,16 @@ use dynamics::{
     },
 };
 use egui::{Color32, Label, RichText, ScrollArea, TextEdit, Ui};
-use egui_file_dialog::{FileDialog, FileDialogConfig};
+use egui_file_dialog::FileDialogConfig;
 use na_seq::AminoAcidGeneral;
 
 use crate::{
     button,
     external_tools::{Tool, find_executable},
-    file_io::ff_params::{self as ff_io, ParamsFileOp, ParamsTarget},
+    file_io::{
+        FileDialog,
+        ff_params::{self as ff_io, ParamsFileOp, ParamsTarget},
+    },
     label,
     md::force_fields::family_name,
     state::State,
@@ -1111,11 +1114,13 @@ fn open_file_dialog(state: &mut State, op: ParamsFileOp) {
             let exts: Vec<_> = target.load_formats().iter().map(|(_, e)| *e).collect();
             let filter = format!("{} parameters", target.descrip());
 
-            let mut dialog = FileDialog::with_config(cfg.add_file_filter_extensions(&filter, exts))
+            let mut dialog = FileDialog::with_config(cfg)
+                .add_file_filter_extensions(&filter, exts)
                 .title(&format!("Load {filter}"))
                 .default_file_filter(&filter);
 
             dialog.pick_file();
+
             dialog
         }
         ParamsFileOp::Save(target) => {
@@ -1131,6 +1136,7 @@ fn open_file_dialog(state: &mut State, op: ParamsFileOp) {
                 .default_file_name(&format!("{}.{ext}", target.file_stem()));
 
             dialog.save_file();
+
             dialog
         }
     };

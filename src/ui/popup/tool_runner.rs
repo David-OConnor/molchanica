@@ -19,7 +19,7 @@ use egui::{
     Button, CollapsingHeader, Color32, ComboBox, DragValue, RichText, ScrollArea, TextEdit, Ui,
     UiBuilder,
 };
-use egui_file_dialog::{FileDialog, FileDialogConfig, Filter, OpeningMode};
+use egui_file_dialog::{Filter, OpeningMode};
 use graphics::{AdapterInfo, DeviceType, EngineUpdates, Scene};
 use mol_defs::molecules::peptide::MoleculePeptide;
 use na_seq::{AminoAcid, SeqType, Sequence, SequenceData};
@@ -47,7 +47,10 @@ use crate::{
         shared_adapter::{self, AdapterResult},
         tool_form::{FieldGroup, FieldKind, FormContract, FormField, Preset},
     },
-    file_io::sequence::{load_sequences, seq_exts_open},
+    file_io::{
+        FileDialog,
+        sequence::{load_sequences, seq_exts_open},
+    },
     project::qc,
     quantum_chem::{
         input_geometry, pocket,
@@ -69,15 +72,38 @@ use crate::{
 const MAX_PREVIEW_BYTES: u64 = 2_000_000;
 
 const REMOTE_NOTE: &str = "Runs on athanortools.com. Raw outputs are downloaded and saved locally.";
-const OPEN_RUN_HELP: &str = "Open a saved run's results and inputs. Choose its folder \
-    (double-click it), or a file in it, e.g. result.json, input.inp, xtb.out, \
-    submitted-form.json, or raw-results.zip. Select several to open them all.";
 
 /// Taller errors scroll, so a run's output can't crowd out the form.
 const ERROR_MAX_HEIGHT: f32 = 160.;
 
 /// PCI vendor ID, as `AdapterInfo::vendor` reports it.
 const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
+enum RunSource {
+    Folders,
+    Files,
+}
+
+fn run_source(ui: &mut Ui, label: &str) -> Option<RunSource> {
+    let mut source = None;
+    ui.menu_button(label, |ui| {
+        if ui.button("Run folders…").clicked() {
+            source = Some(RunSource::Folders);
+            ui.close();
+        }
+
+        if ui
+            .button("Files or archives…")
+            .on_hover_text("Select files inside saved runs or raw-results.zip archives.")
+            .clicked()
+        {
+            source = Some(RunSource::Files);
+            ui.close();
+        }
+    });
+
+    source
+}
 
 /// Whether `tool` is better run locally or remotely on this machine, and why. `None` while the GPU
 /// check is still running.
@@ -299,7 +325,7 @@ pub(in crate::ui) fn poll_quantum_chem(
             wavefunction::open(state, &path, name, false)
                 .map_err(|e| format!("Couldn't load {}: {e}", path.display()))
         }) {
-            Ok(i) => wavefunction::start_plots(state, &[i], ctx),
+            Ok(i) => wavefunction::start_density(state, i, ctx),
             Err(error) => handle_err(&mut state.ui, error),
         },
         QuickFinish::Geometry(Ok(apply)) => quantum_chem::apply_result(state, apply, redraw),
@@ -1281,7 +1307,7 @@ pub(crate) struct ToolWindow {
     preview: Option<String>,
     dialog: FileDialog,
     file_action: Option<FileAction>,
-    /// Opens a run folder instead of entering it.
+    /// Saved run folders, files and archives.
     run_dialog: FileDialog,
     sequence_dialog: FileDialog,
     sequence_file_target: Option<(Tool, SequenceTarget)>,
@@ -1355,11 +1381,9 @@ impl ToolWindow {
 
                 dialog
             },
-            sequence_dialog: FileDialog::with_config(
-                FileDialogConfig::default()
-                    .add_file_filter_extensions("Sequence files", seq_exts_open()),
-            )
-            .default_file_filter("Sequence files"),
+            sequence_dialog: FileDialog::new()
+                .add_file_filter_extensions("Sequence files", seq_exts_open())
+                .default_file_filter("Sequence files"),
             sequence_file_target: None,
             pending_sequence: None,
             results_heading: None,
@@ -1487,7 +1511,7 @@ impl ToolWindow {
     }
 
     pub(super) fn pick_qmmm_project(&mut self, geometry: PathBuf) {
-        quantum_chem::orca::filter_extension(self.dialog.config_mut(), "mcproj");
+        quantum_chem::orca::filter_extension(&mut self.dialog, "mcproj");
         self.file_action = Some(FileAction::QmmmProject(geometry));
         self.dialog.pick_file();
     }
@@ -1784,12 +1808,8 @@ impl ToolWindow {
                     )
                     .clicked();
             }
-            if ui
-                .button("Open saved run")
-                .on_hover_text(OPEN_RUN_HELP)
-                .clicked()
-            {
-                self.open_run_dialog(tool);
+            if let Some(source) = run_source(ui, "Open saved run") {
+                self.open_run_dialog(tool, source);
             }
         });
         if install {
@@ -2096,8 +2116,11 @@ impl ToolWindow {
             if matches!(self.tool, Tool::Psi4 | Tool::PyScf)
                 && let Some(field) = form.contract.field(&field)
             {
-                quantum_chem::filter_input_files(self.dialog.config_mut(), self.tool, field);
+                quantum_chem::filter_input_files(&mut self.dialog, self.tool, field);
+            } else {
+                self.dialog.clear_filters();
             }
+
             self.file_action = Some(FileAction::Input(self.tool, field));
             self.dialog.pick_file();
         }
@@ -2112,7 +2135,7 @@ impl ToolWindow {
 
         let mut install = false;
         let mut run = false;
-        let mut open_runs = false;
+        let mut open_runs = None;
         let installed = !install_pending && external_tools::is_installed(self.tool);
         let busy = busy || project_input;
 
@@ -2144,10 +2167,7 @@ impl ToolWindow {
 
             // Quantum chemistry has its own run controls.
             if kind != ToolWindowKind::QuantumChemistry {
-                open_runs = ui
-                    .button("Open saved run")
-                    .on_hover_text(OPEN_RUN_HELP)
-                    .clicked();
+                open_runs = run_source(ui, "Open saved run");
             }
         });
 
@@ -2299,8 +2319,8 @@ impl ToolWindow {
             }
         }
 
-        if open_runs {
-            self.open_run_dialog(tool);
+        if let Some(source) = open_runs {
+            self.open_run_dialog(tool, source);
         }
 
         self.footer_end(footer, busy, ui);
@@ -2333,7 +2353,7 @@ impl ToolWindow {
         } = event;
 
         if pick_file {
-            quantum_chem::orca::filter_input_files(self.dialog.config_mut());
+            quantum_chem::orca::filter_input_files(&mut self.dialog);
             self.file_action = Some(FileAction::OrcaInput);
             self.dialog.pick_file();
         }
@@ -2341,22 +2361,22 @@ impl ToolWindow {
             self.error = Some(error.to_string());
         }
         if pick_qmmm_ff {
-            quantum_chem::orca::filter_extension(self.dialog.config_mut(), "prms");
+            quantum_chem::orca::filter_extension(&mut self.dialog, "prms");
             self.file_action = Some(FileAction::OrcaForceField);
             self.dialog.pick_file();
         }
         if pick_hessian {
-            quantum_chem::orca::filter_hessian_files(self.dialog.config_mut());
+            quantum_chem::orca::filter_hessian_files(&mut self.dialog);
             self.file_action = Some(FileAction::OrcaHessian);
             self.dialog.pick_file();
         }
         if pick_goat_ensemble {
-            quantum_chem::orca::filter_extension(self.dialog.config_mut(), "xyz");
+            quantum_chem::orca::filter_extension(&mut self.dialog, "xyz");
             self.file_action = Some(FileAction::OrcaGoatEnsemble);
             self.dialog.pick_file();
         }
         if let Some(slot) = pick_from_disk {
-            quantum_chem::orca::filter_slot_files(self.dialog.config_mut(), &slot);
+            quantum_chem::orca::filter_slot_files(&mut self.dialog, &slot);
             self.file_action = Some(FileAction::OrcaFile(slot));
             self.dialog.pick_file();
         }
@@ -2495,7 +2515,7 @@ impl ToolWindow {
         } = event;
 
         if pick_file {
-            quantum_chem::rustiq::filter_input_files(self.dialog.config_mut());
+            quantum_chem::rustiq::filter_input_files(&mut self.dialog);
             self.file_action = Some(FileAction::RustiqInput);
             self.dialog.pick_file();
         }
@@ -2924,23 +2944,22 @@ impl ToolWindow {
     }
 
     /// Choose saved runs to open, starting in `tool`'s runs folder.
-    fn open_run_dialog(&mut self, tool: Tool) {
+    fn open_run_dialog(&mut self, tool: Tool, source: RunSource) {
         if let Some(folder) = runs::folder(tool) {
             let config = self.run_dialog.config_mut();
             config.opening_mode = OpeningMode::AlwaysInitialDir;
             config.initial_directory = folder;
         }
 
-        self.run_dialog.pick_multiple();
+        match source {
+            RunSource::Files => self.run_dialog.pick_multiple(),
+            RunSource::Folders => self.run_dialog.pick_directories(),
+        }
     }
 
     pub(super) fn open_run_btn(&mut self, ui: &mut Ui) {
-        if ui
-            .button("Open run from disk")
-            .on_hover_text(OPEN_RUN_HELP)
-            .clicked()
-        {
-            self.open_run_dialog(self.tool);
+        if let Some(source) = run_source(ui, "Open run from disk") {
+            self.open_run_dialog(self.tool, source);
         }
     }
 
@@ -3383,7 +3402,7 @@ impl ToolWindow {
         });
 
         if let Some(path) = export {
-            self.dialog.config_mut().default_file_filter = None;
+            self.dialog.clear_filters();
             self.dialog.config_mut().default_file_name = path
                 .file_name()
                 .unwrap_or_default()

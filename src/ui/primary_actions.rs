@@ -41,6 +41,9 @@ fn commands(state: &State) -> Vec<action_search::Command<Run>> {
         ("Open molecule or other file", |state, _, _, _| {
             state.volatile.dialogs.load.pick_multiple();
         }),
+        ("Open quantum chemistry run folders", |state, _, _, _| {
+            state.volatile.dialogs.load.pick_directories();
+        }),
         ("Open recent files", |state, _, _, _| {
             state.ui.popup.recent_files = true;
         }),

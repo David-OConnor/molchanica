@@ -24,7 +24,7 @@ use bio_files::{
 };
 use chrono::Utc;
 use dynamics::params::amber::ProtFfChargeMapSet;
-use egui_file_dialog::{FileDialog, FileDialogConfig, Filter};
+use egui_file_dialog::{FileDialogConfig, Filter};
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::{
@@ -69,6 +69,8 @@ use crate::{
     util::{handle_err, handle_success},
 };
 
+mod dialog;
+pub use dialog::FileDialog;
 pub mod download_mols;
 pub mod ff_params;
 pub(crate) mod managed_mols;
@@ -666,7 +668,16 @@ impl State {
             return Ok(());
         }
 
-        if path.is_dir() || crate::quantum_chem::runs::is_run_file(path) {
+        // Some Molden exporters use the same extension as ORCA input decks.
+        let molden_input = ext == "inp" && {
+            let mut header = [0; 15];
+            File::open(path)
+                .and_then(|mut f| f.read_exact(&mut header))
+                .is_ok()
+                && header.eq_ignore_ascii_case(b"[Molden Format]")
+        };
+
+        if path.is_dir() || (!molden_input && crate::quantum_chem::runs::is_run_file(path)) {
             return self.open_quantum_chem(path);
         }
 
@@ -691,7 +702,7 @@ impl State {
             }
             "map" | "mtz" => self.open_density_file(path, scene, engine_updates)?,
             "cube" | "cub" => crate::volume::open(self, path, None, scene, engine_updates)?,
-            _ if bio_files::molden::is_molden(path) => {
+            _ if molden_input || bio_files::molden::is_molden(path) => {
                 crate::wavefunction::open(self, path, None, true)?;
             }
             // todo: lib, .dat etc as required. Using Amber force fields and its format
@@ -1774,9 +1785,7 @@ pub fn save_mol(
         format!("{name}.{}", mol_type.default_file_ext())
     };
 
-    dialog.config_mut().default_file_name = fname_default.to_string();
-    dialog.config_mut().default_file_filter = Some("Molecule (small)".to_owned());
-
+    dialog.config_mut().default_file_name = fname_default;
     dialog.save_file();
 
     Ok(())
@@ -1841,9 +1850,7 @@ pub fn save_trajectory(dialog: &mut FileDialog) -> io::Result<()> {
         format!("{name}.{ext_default}")
     };
 
-    dialog.config_mut().default_file_name = fname_default.to_string();
-    dialog.config_mut().default_file_filter = Some("DCD (trajectory)".to_owned());
-
+    dialog.config_mut().default_file_name = fname_default;
     dialog.save_file();
 
     Ok(())
@@ -1893,16 +1900,27 @@ impl Default for FileDialogs {
         let parquet_descrip = "Parquet mol DB".to_owned();
 
         let mut exts_all = vec![
-            "mcproj", "cif", "mol", "mol2", "mol2c", "sdf", "xyz", "pdbqt", "gro", "map", "mtz",
-            "frcmod", "dat", "prmtop", "pmp", "parquet", "trr", "xtc", "dcd", "mdp",
+            "mcproj", "cif", "pdb", "mol", "mol2", "mol2c", "sdf", "xyz", "pdbqt", "gro", "map",
+            "mtz", "frcmod", "dat", "prmtop", "pmp", "parquet", "trr", "xtc", "dcd", "mdp",
         ];
         exts_all.extend(sequence::seq_exts_open());
         exts_all.extend(["cube", "cub"]);
 
-        let cfg_all = FileDialogConfig::default()
+        let molden = ["molden", "molden.input"];
+        let run = [
+            "json", "zip", "toml", "inp", "out", "hess", "carthess", "allxyz", "dat", "xyz",
+        ];
+        let mut supported = exts_all.clone();
+        supported.extend(molden);
+        supported.extend(run);
+        supported.sort_unstable();
+        supported.dedup();
+
+        let mut load = FileDialog::new()
             .add_file_filter_extensions("Molchanica project", vec!["mcproj"])
             .add_file_filter(
-                "All",
+                "All supported files",
+                &supported,
                 Filter::new(move |path: &Path| {
                     bio_files::molden::is_molden(path)
                         || crate::quantum_chem::runs::is_run_file(path)
@@ -1922,7 +1940,11 @@ impl Default for FileDialogs {
             .add_file_filter_extensions("Protein (CIF)", vec!["cif"])
             .add_file_filter_extensions("Density", vec!["map", "mtz", "cif"])
             .add_file_filter_extensions("Gaussian Cube", vec!["cube", "cub"])
-            .add_file_filter("Molden orbitals", Filter::new(bio_files::molden::is_molden))
+            .add_file_filter(
+                "Molden orbitals",
+                &molden,
+                Filter::new(bio_files::molden::is_molden),
+            )
             .add_file_filter_extensions("Mol dynamics", vec!["frcmod", "dat", "lib", "prmtop"])
             //
             .add_file_filter_extensions("TRR (trajectory)", vec!["trr"])
@@ -1938,13 +1960,21 @@ impl Default for FileDialogs {
             )
             .add_file_filter(
                 "Quantum chemistry run or ORCA input/output",
+                &run,
                 Filter::new(|path| {
                     crate::quantum_chem::runs::is_run_file(path)
                         || crate::quantum_chem::vibrations::standalone(path)
                         || crate::quantum_chem::pes::is_pes_file(path)
                 }),
             )
-            //
+            .default_file_filter("All supported files");
+
+        // Double-clicking a quantum chemistry run's folder opens it in the egui picker.
+        load.set_open_directory_filter(Filter::new(|dir: &Path| {
+            !crate::quantum_chem::runs::is_run_folder(dir)
+        }));
+
+        let cfg_save = FileDialogConfig::default()
             .add_save_extension("Protein (CIF)", "cif")
             .add_save_extension("Mol2", "mol2")
             .add_save_extension("SDF", "sdf")
@@ -1962,12 +1992,7 @@ impl Default for FileDialogs {
             //
             .add_save_extension("Pharmacophore", "pmp"); // Our own phormacophore format
 
-        let mut load = FileDialog::with_config(cfg_all.clone()).default_file_filter("All");
-        // Double-clicking a quantum chemistry run's folder opens it.
-        load.set_open_directory_filter(Filter::new(|dir: &Path| {
-            !crate::quantum_chem::runs::is_run_folder(dir)
-        }));
-        let save = FileDialog::with_config(cfg_all).default_save_extension("Protein");
+        let save = FileDialog::with_config(cfg_save);
 
         let cfg_screening = FileDialogConfig {
             title: Some("Select screening folder".to_string()),
@@ -1979,30 +2004,25 @@ impl Default for FileDialogs {
 
         let mol_file_descrip = "Molecule (SDF, Mol2)".to_owned();
 
-        let cfg_parquet_mol_file = FileDialogConfig {
-            title: Some("Select a molecule file".to_string()),
-            ..Default::default()
-        }
-        .add_file_filter_extensions(&mol_file_descrip, vec!["sdf", "mol2", "mol"]);
+        let parquet_mol_file = FileDialog::new()
+            .title("Select a molecule file")
+            .add_file_filter_extensions(&mol_file_descrip, vec!["sdf", "mol2", "mol"])
+            .default_file_filter(&mol_file_descrip);
 
-        let parquet_mol_file =
-            FileDialog::with_config(cfg_parquet_mol_file).default_file_filter(&mol_file_descrip);
-
-        let cfg_parquet_db = FileDialogConfig::default()
+        let parquet_db_load = FileDialog::new()
             .add_file_filter_extensions(&parquet_descrip, vec!["parquet"])
-            .add_save_extension(&parquet_descrip, "parquet");
+            .default_file_filter(&parquet_descrip);
 
-        let parquet_db_load =
-            FileDialog::with_config(cfg_parquet_db.clone()).default_file_filter(&parquet_descrip);
-
-        let parquet_db_save =
-            FileDialog::with_config(cfg_parquet_db).default_save_extension(&parquet_descrip);
+        let parquet_db_save = FileDialog::new()
+            .add_save_extension(&parquet_descrip, "parquet")
+            .default_save_extension(&parquet_descrip)
+            .default_file_name("molecules.parquet");
 
         let cfg_save_md = FileDialogConfig {
             title: Some("Select a folder to save MD files".to_string()),
             ..Default::default()
         };
-        let save_md = FileDialog::with_config(cfg_save_md.clone());
+        let save_md = FileDialog::with_config(cfg_save_md);
 
         let cfg_save_gro = FileDialogConfig::default().add_save_extension("GRO", "gro");
         let save_gro = FileDialog::with_config(cfg_save_gro).default_save_extension("GRO");
@@ -2022,14 +2042,12 @@ impl Default for FileDialogs {
                 .add_save_extension("Mol2 conformer set", "mol2c")
                 .default_save_extension("Mol2 conformer set"),
             conformer_save_source: None,
-            project_load: FileDialog::with_config(
-                FileDialogConfig::default()
-                    .add_file_filter_extensions("Molchanica project", vec!["mcproj"]),
-            ),
-            project_save: FileDialog::with_config(
-                FileDialogConfig::default().add_save_extension("Molchanica project", "mcproj"),
-            )
-            .default_save_extension("Molchanica project"),
+            project_load: FileDialog::new()
+                .add_file_filter_extensions("Molchanica project", vec!["mcproj"]),
+            project_save: FileDialog::new()
+                .add_save_extension("Molchanica project", "mcproj")
+                .default_save_extension("Molchanica project")
+                .default_file_name("project.mcproj"),
             screening,
             parquet_db_save,
             parquet_db_load,

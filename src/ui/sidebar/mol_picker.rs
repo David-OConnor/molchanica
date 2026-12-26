@@ -1254,7 +1254,7 @@ pub fn mol_picker(
     }
 
     crate::volume::sidebar(state, scene, updates, redraw, ui);
-    crate::ui::wavefunction::sidebar(state, ui);
+    crate::ui::wavefunction::sidebar(state, scene, updates, redraw, ui);
     seq_picker(state, ui);
     density_picker(state, scene, updates, ui);
 }

@@ -15,6 +15,7 @@ use mol_defs::molecules::MolType;
 
 use crate::{
     cam,
+    file_io::FileDialog,
     selection::expression,
     state::State,
     superposition::{
@@ -107,7 +108,7 @@ pub struct Superposition {
     comparison_layers: bool,
     pending: Option<Pending>,
     message: String,
-    export_dialog: egui_file_dialog::FileDialog,
+    export_dialog: FileDialog,
     export_kind: Option<Kind>,
     /// Frame the reference on the next draw.
     frame_reference: bool,
@@ -125,7 +126,7 @@ impl Default for Superposition {
             comparison_layers: true,
             pending: None,
             message: String::new(),
-            export_dialog: egui_file_dialog::FileDialog::new(),
+            export_dialog: FileDialog::new(),
             export_kind: None,
             frame_reference: false,
         }
@@ -738,10 +739,11 @@ fn results(
 
     ui.add_enabled_ui(valid.is_ok() && !pending, |ui| {
         ui.horizontal(|ui| {
-            let export = match kind {
-                Kind::Protein => "Export fitted mmCIF",
-                Kind::Small => "Export fitted SDF",
+            let (export, format, ext) = match kind {
+                Kind::Protein => ("Export fitted mmCIF", "mmCIF", "cif"),
+                Kind::Small => ("Export fitted SDF", "SDF", "sdf"),
             };
+
             if ui
                 .button(export)
                 .on_hover_text(
@@ -751,7 +753,10 @@ fn results(
                 .clicked()
             {
                 editor.export_kind = Some(kind);
-                editor.export_dialog.config_mut().default_file_name = result.export_name().into();
+                editor.export_dialog = FileDialog::new()
+                    .add_save_extension(format, ext)
+                    .default_save_extension(format)
+                    .default_file_name(result.export_name());
                 editor.export_dialog.save_file();
             }
 

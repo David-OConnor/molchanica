@@ -19,7 +19,7 @@ png = "0.18"
 egui_extras = { version = "0.37.0", default-features = false, features = ["svg"] }
 
 #egui_tiles = "0.12.0" # For layouts etc. Experimenting
-egui-file-dialog = "0.16.0" #  For file dialogs.
+egui-file-dialog = "0.16.0" # Fallback file dialogs.
 egui_plot = "0.38.0"  # For Rama plots
 
 # My own libraries here, many of which were designed specilfically for use
@@ -109,6 +109,9 @@ dynamics = { path = "../dynamics" }
 mol_defs = { path = "../mol_defs" }
 ewald = { path = "../ewald" }
 pauli_effect = { path = "../pauli_effect" }
+
+[target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # GPU Hartree–Fock and DFT via cuEST.

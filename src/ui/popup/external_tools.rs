@@ -18,11 +18,11 @@ use std::{
 
 use dynamics::ForceFieldFamily;
 use egui::{Color32, RichText, ScrollArea, Ui};
-use egui_file_dialog::FileDialog;
 
 use crate::{
     button,
     external_tools::{self, CheckResult, Tool, ToolCheckUpdate, ToolStatus},
+    file_io::FileDialog,
     state::{ComputationType, Computations},
     ui::{
         COL_SPACING, COLOR_ACTION, COLOR_AMBER, COLOR_HIGHLIGHT, COLOR_INACTIVE, ROW_SPACING,
@@ -265,8 +265,10 @@ impl ExternalToolsUi {
             .add_enabled(checking.is_none(), egui::Button::new("Locate executable…"))
             .clicked()
         {
-            let mut dialog = FileDialog::new().id(egui::Id::unique("external_tool_executable"));
-            dialog.labels_mut().title_select_file = format!("Locate {tool} executable");
+            let mut dialog = FileDialog::new()
+                .id(egui::Id::unique("external_tool_executable"))
+                .title(&format!("Locate {tool} executable"));
+
             let current = saved.or_else(|| self.statuses.get(&tool)?.path.as_deref());
             if let Some(parent) = current.and_then(Path::parent).filter(|path| path.is_dir()) {
                 dialog.config_mut().initial_directory = parent.to_owned();

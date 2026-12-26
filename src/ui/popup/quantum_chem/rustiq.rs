@@ -9,7 +9,6 @@ use egui::{
     Button, CollapsingHeader, Color32, ComboBox, DragValue, Grid, RichText, ScrollArea, TextEdit,
     Ui,
 };
-use egui_file_dialog::{FileDialogConfig, Filter};
 use na_seq::Element;
 use serde_json::Value;
 
@@ -23,6 +22,7 @@ use super::{
     results::orbital_energies_ui,
 };
 use crate::{
+    file_io::FileDialog,
     quantum_chem::{
         input_geometry::{self, geometry_elements},
         runs::{MolTarget, SavedInput},
@@ -582,16 +582,8 @@ fn exponent_field(ui: &mut Ui, value: &mut f64, range: RangeInclusive<i32>) {
     }
 }
 
-pub(in crate::ui::popup) fn filter_input_files(config: &mut FileDialogConfig) {
-    *config = std::mem::take(config).add_file_filter(
-        "RustiQ runfiles",
-        Filter::new(|path: &Path| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("toml"))
-        }),
-    );
-    config.default_file_filter = Some("RustiQ runfiles".into());
+pub(in crate::ui::popup) fn filter_input_files(dialog: &mut FileDialog) {
+    dialog.set_extensions("RustiQ runfiles", vec!["toml".into()]);
 }
 
 // ---------------------------------------------------------------------------------------------

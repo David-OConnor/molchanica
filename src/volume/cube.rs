@@ -323,6 +323,7 @@ impl Cube {
 
     pub fn matches_grid(&self, other: &Self) -> bool {
         const TOLERANCE: f32 = 1.0e-4;
+
         self.dims == other.dims
             && (self.origin - other.origin).magnitude() < TOLERANCE
             && self
@@ -330,7 +331,13 @@ impl Cube {
                 .iter()
                 .zip(other.axes)
                 .all(|(a, b)| (*a - b).magnitude() < TOLERANCE)
-            && self.atoms.len() == other.atoms.len()
+            && self.matches_atoms(other)
+    }
+
+    pub fn matches_atoms(&self, other: &Self) -> bool {
+        const TOLERANCE: f32 = 1.0e-4;
+
+        self.atoms.len() == other.atoms.len()
             && self.atoms.iter().zip(&other.atoms).all(|(a, b)| {
                 a.number == b.number && (a.position - b.position).magnitude() < TOLERANCE
             })

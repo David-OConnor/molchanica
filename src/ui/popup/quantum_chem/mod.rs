@@ -32,7 +32,6 @@ use egui::{
     Button, CollapsingHeader, Color32, ComboBox, DragValue, Grid, Id, RichText, TextBuffer,
     TextEdit, TextFormat, TextStyle, Ui, text::LayoutJob,
 };
-use egui_file_dialog::{FileDialogConfig, Filter};
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::{
@@ -59,6 +58,7 @@ use crate::{
         shared_adapter::AdapterResult,
         tool_form::{FieldKind, FieldOption, FormContract, FormField},
     },
+    file_io::FileDialog,
     mol_editor::QmOptimization,
     mol_manip::ManipMode,
     project::qc,
@@ -2157,22 +2157,8 @@ const PSI4_PROPERTIES: &[Choice] = &[
     c("oscillator_strength", "Oscillator strengths", "", "Coupled-cluster excited states."),
 ];
 
-pub(super) fn filter_input_files(config: &mut FileDialogConfig, tool: Tool, field: &FormField) {
-    let label = format!("{tool} inputs");
-    let extensions = field.accepted_extensions();
-    *config = std::mem::take(config).add_file_filter(
-        &label,
-        Filter::new(move |path: &Path| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    extensions
-                        .iter()
-                        .any(|ext| ext.eq_ignore_ascii_case(extension))
-                })
-        }),
-    );
-    config.default_file_filter = Some(label);
+pub(super) fn filter_input_files(dialog: &mut FileDialog, tool: Tool, field: &FormField) {
+    dialog.set_extensions(&format!("{tool} inputs"), field.accepted_extensions());
 }
 
 pub(super) fn set_file_format(values: &mut HashMap<String, String>, path: &Path) {

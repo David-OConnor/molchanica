@@ -322,7 +322,7 @@ fn apply_action(
             dialogs.conformer_save.save_file();
         }
         Action::Import(i) => {
-            let mut dialog = egui_file_dialog::FileDialog::new()
+            let mut dialog = crate::file_io::FileDialog::new()
                 .title("Import conformer")
                 .add_file_filter_extensions("Small molecule", vec!["sdf", "mol", "mol2", "xyz"])
                 .default_file_filter("Small molecule");

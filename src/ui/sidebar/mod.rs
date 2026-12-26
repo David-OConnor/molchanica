@@ -612,6 +612,15 @@ pub(in crate::ui) fn sidebar(
                         ui.close();
                     }
 
+                    if ui
+                        .button("Open run folders…")
+                        .on_hover_text("Open saved quantum chemistry runs.")
+                        .clicked()
+                    {
+                        state.volatile.dialogs.load.pick_directories();
+                        ui.close();
+                    }
+
                     let in_place = in_place_save_path(state);
                     let mut save = ui
                         .add_enabled(in_place.is_some(), egui::Button::new("Save mol"))

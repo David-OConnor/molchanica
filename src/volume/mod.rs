@@ -1,9 +1,10 @@
 //! Volumetric fields and their molecular geometry.
 
 pub(crate) mod cube;
+mod wire;
 
 use std::{
-    io,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -37,7 +38,8 @@ use crate::{
         misc::{active_color, opacity_slider},
         sidebar::mol_picker::{RowInfo, RowPart, picker_row, row_drop},
     },
-    util::{RedrawFlags, clear_mol_entity_indices, orbit_center},
+    util::{RedrawFlags, clear_mol_entity_indices, handle_err, orbit_center},
+    wavefunction,
 };
 
 const DENSITY: [u8; 3] = [85, 200, 208];
@@ -219,7 +221,59 @@ fn default_contour(kind: Kind, peak: f32) -> f32 {
     recommended
 }
 
+#[derive(Clone, Copy, Decode, Encode, PartialEq)]
+struct SurfaceStyle {
+    visible: bool,
+    positive: [u8; 3],
+    negative: [u8; 3],
+    mesh: bool,
+    sticks: bool,
+    spacing: f32,
+    width: f32,
+}
+
+#[derive(Decode, Encode)]
+pub(crate) struct SavedSurface {
+    style: SurfaceStyle,
+    preview: Option<(wavefunction::Request, Quaternion, Vec3)>,
+}
+
+impl SurfaceStyle {
+    fn new(kind: Kind) -> Self {
+        Self {
+            visible: true,
+            positive: if kind == Kind::Density {
+                DENSITY
+            } else {
+                POSITIVE
+            },
+            negative: NEGATIVE,
+            mesh: false,
+            sticks: false,
+            spacing: 0.14,
+            width: 0.023,
+        }
+    }
+}
+
+fn preview_contour(kind: Kind, peak: f32) -> f32 {
+    let iso = match kind {
+        Kind::Orbital => 0.07,
+        Kind::Density => 0.05,
+        Kind::Spin => 0.01,
+        _ => return default_contour(kind, peak),
+    };
+
+    if peak > 0. && peak <= iso {
+        peak * 0.25
+    } else {
+        iso
+    }
+}
+
 struct Volume {
+    style: SurfaceStyle,
+    saving: Option<mpsc::Receiver<io::Result<()>>>,
     view: SavedVolume,
     /// E.g. the molecule it was computed for. Shown instead of the file name.
     name: Option<String>,
@@ -241,10 +295,12 @@ struct Volume {
 
 impl Volume {
     fn new(view: SavedVolume, name: Option<String>, id: u64) -> Self {
-        let atoms = atom_entities(&view.grid);
+        let atoms = atom_entities(&view.grid, false);
         let contour_peak = contour_peak(&view.grid, view.dataset);
 
         Self {
+            style: SurfaceStyle::new(view.grid.kind),
+            saving: None,
             view,
             name,
             mesh: None,
@@ -256,6 +312,23 @@ impl Volume {
             placement: RigidTransform::default(),
             baked: RigidTransform::default(),
         }
+    }
+
+    fn keep(&mut self, prefs_dir: &Path, ctx: &Context) {
+        let name = self.name();
+        let path = wavefunction::grid_path(prefs_dir, &name);
+        self.view.path = path.clone();
+        let grid = Arc::clone(&self.view.grid);
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.saving = Some(rx);
+
+        thread::spawn(move || {
+            let result =
+                fs::create_dir_all(path.parent().unwrap()).and_then(|_| grid.save(&path, &name));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
     }
 
     fn name(&self) -> String {
@@ -332,6 +405,7 @@ impl Volume {
 
         // The mesh is stored without the unbaked transform; bring the ray to it instead.
         if let Some(mesh) = &self.mesh
+            && self.style.visible
             && self.view.opacity > 0.
         {
             let inv = t.rotation.inverse();
@@ -356,22 +430,25 @@ impl Volume {
         if let Some(job) = &self.job {
             match job.try_recv() {
                 Ok(mesh) => {
-                    self.mesh = Some(mesh);
                     self.job = None;
-                    ready = true;
+                    if !self.stale {
+                        self.mesh = Some(mesh);
+                        ready = true;
+                    }
                 }
                 Err(TryRecvError::Disconnected) => self.job = None,
                 Err(TryRecvError::Empty) => {}
             }
         }
 
-        if self.stale && self.job.is_none() {
+        if self.stale && self.job.is_none() && self.style.visible {
             self.stale = false;
             let (tx, rx) = mpsc::channel();
             let view = self.view.clone();
+            let style = self.style;
             let ctx = ctx.clone();
             thread::spawn(move || {
-                let _ = tx.send(surface(&view));
+                let _ = tx.send(surface(&view, style));
                 ctx.request_repaint();
             });
             self.job = Some(rx);
@@ -395,6 +472,45 @@ pub(crate) struct Volumes {
 }
 
 impl Volumes {
+    /// Live previews use the source path. Kept volumes have their own Cube paths.
+    pub fn preview(&self, path: &Path) -> Option<usize> {
+        self.items.iter().position(|v| v.view.path == path)
+    }
+
+    pub fn change_source(&mut self, i: usize, path: &Path) {
+        self.items[i].view.path = path.to_owned();
+    }
+
+    pub fn preview_ready(&self, path: &Path) -> bool {
+        self.preview(path).is_some_and(|i| {
+            let v = &self.items[i];
+
+            !v.view.visible || !v.style.visible || (!v.stale && v.job.is_none())
+        })
+    }
+
+    pub fn preview_controls(&mut self, i: usize, ui: &mut Ui) {
+        let volume = &mut self.items[i];
+        if !volume.view.visible {
+            if ui.button("Show hidden volume").clicked() {
+                volume.view.visible = true;
+                self.dirty = true;
+            }
+
+            return;
+        }
+
+        let (update, remesh) = settings_ui(volume, ui);
+        self.dirty |= update;
+        volume.stale |= remesh;
+    }
+
+    pub fn keep_preview(&mut self, i: usize, prefs_dir: &Path, ctx: &Context) {
+        self.items[i].bake();
+        self.items[i].keep(prefs_dir, ctx);
+        self.dirty = true;
+    }
+
     pub fn push(&mut self, volume: SavedVolume, name: Option<String>) -> usize {
         self.items.push(Volume::new(volume, name, self.next_id));
         self.next_id += 1;
@@ -470,6 +586,88 @@ impl Volumes {
             .iter()
             .map(|volume| volume.name.clone())
             .collect()
+    }
+
+    pub fn surfaces(&self, items: &[wavefunction::Item]) -> Vec<SavedSurface> {
+        if self
+            .items
+            .iter()
+            .all(|v| v.style == SurfaceStyle::new(v.view.grid.kind) && is_cube(&v.view.path))
+        {
+            return Vec::new();
+        }
+
+        self.items
+            .iter()
+            .map(|v| {
+                let preview = items
+                    .iter()
+                    .find(|w| w.path == v.view.path)
+                    .and_then(|w| w.displayed)
+                    .map(|request| (request, v.placement.rotation, v.placement.translation));
+
+                SavedSurface {
+                    style: v.style,
+                    preview,
+                }
+            })
+            .collect()
+    }
+
+    pub fn restore_surfaces(
+        &mut self,
+        surfaces: Vec<SavedSurface>,
+        items: &mut [wavefunction::Item],
+    ) -> io::Result<()> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid volume surface settings",
+            )
+        };
+        if self.items.len() != surfaces.len() {
+            return Err(invalid());
+        }
+
+        for (v, surface) in self.items.iter_mut().zip(surfaces) {
+            let style = surface.style;
+            if !(0.06..=0.5).contains(&style.spacing) || !(0.004..=0.08).contains(&style.width) {
+                return Err(invalid());
+            }
+
+            v.style = style;
+            if style.sticks {
+                v.atoms = atom_entities(&v.view.grid, true);
+            }
+            let Some((request, rotation, translation)) = surface.preview else {
+                continue;
+            };
+            let item = items
+                .iter_mut()
+                .find(|w| w.path == v.view.path)
+                .ok_or_else(invalid)?;
+            if request.orbital >= item.data.orbitals.len()
+                || request.region.resolution > 10
+                || request.region.dimensions()?.0 != v.view.grid.dims
+                || request.field.kind() != v.view.grid.kind
+                || !rotation.magnitude().is_finite()
+                || (rotation.magnitude() - 1.).abs() > 1e-3
+                || !translation.magnitude().is_finite()
+            {
+                return Err(invalid());
+            }
+
+            v.placement = RigidTransform {
+                rotation,
+                translation,
+            };
+            v.baked = v.placement;
+            item.view = request;
+            item.displayed = Some(request);
+            item.live = true;
+        }
+
+        Ok(())
     }
 
     /// `names` may be shorter than `views`.
@@ -591,24 +789,79 @@ pub(crate) fn open(
     Ok(())
 }
 
-/// Shows a grid sampled here. `saved`: it was written to `path`, so can reopen next session.
+/// Replace the live volume in place, keeping the camera and any rigid transform.
 pub(crate) fn show_sampled(
     state: &mut State,
     scene: &mut Scene,
     updates: &mut EngineUpdates,
-    path: PathBuf,
+    ctx: &Context,
+    source: Option<PathBuf>,
     grid: Cube,
     name: String,
-    saved: bool,
 ) {
-    let view = SavedVolume::from_grid(&path, grid, None);
-    let i = state.volumes.push(view, Some(name.clone()));
+    let path = source.as_deref().unwrap_or(Path::new(""));
+    let mut view = SavedVolume::from_grid(path, grid, None);
 
-    if saved {
-        state.update_history(&path, OpenType::Cube, Some(name));
+    if let Some(i) = source.as_ref().and_then(|p| state.volumes.preview(p)) {
+        let v = &mut state.volumes.items[i];
+        if v.baked != RigidTransform::default() {
+            place_view(&mut view, v.baked);
+        }
+
+        v.contour_peak = contour_peak(&view.grid, 0);
+        if v.view.grid.kind != view.grid.kind {
+            v.view.contour = preview_contour(view.grid.kind, v.contour_peak);
+        }
+
+        if !v.view.grid.matches_atoms(&view.grid) {
+            v.atoms = atom_entities(&view.grid, v.style.sticks);
+        }
+        v.view.grid = view.grid;
+        v.name = Some(name);
+        v.mesh = None;
+        v.stale = true;
+        state.volumes.dirty = true;
+
+        return;
+    }
+
+    let i = state.volumes.push(view, Some(name));
+    let v = &mut state.volumes.items[i];
+    if source.is_some() {
+        v.view.contour = preview_contour(v.view.grid.kind, v.contour_peak);
+        v.view.opacity = 1.;
+        v.style.positive = [10, 44, 218];
+        v.style.negative = [193, 15, 15];
+        v.style.sticks = true;
+        v.atoms = atom_entities(&v.view.grid, true);
+    } else {
+        v.keep(&state.volatile.prefs_dir, ctx);
     }
 
     focus(state, scene, updates, i);
+}
+
+fn receive_saves(state: &mut State) {
+    let mut saved = Vec::new();
+    for volume in &mut state.volumes.items {
+        let Some(job) = &volume.saving else {
+            continue;
+        };
+
+        match job.try_recv() {
+            Ok(Ok(())) => saved.push((volume.view.path.clone(), volume.name())),
+            Ok(Err(error)) => handle_err(&mut state.ui, format!("Couldn't save volume: {error}")),
+            Err(TryRecvError::Empty) => continue,
+            Err(TryRecvError::Disconnected) => {
+                handle_err(&mut state.ui, "Grid writer stopped".into())
+            }
+        }
+        volume.saving = None;
+    }
+
+    for (path, name) in saved {
+        state.update_history(&path, OpenType::Cube, Some(name));
+    }
 }
 
 /// Makes a volume the active one, and orbits around it.
@@ -642,6 +895,14 @@ fn focus(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates, inde
 
 pub(crate) fn close(state: &mut State, scene: &mut Scene, index: usize) {
     let path = state.volumes.items.remove(index).view.path;
+    if let Some(item) = state
+        .wavefunctions
+        .iter_mut()
+        .find(|item| item.path == path)
+    {
+        item.stop_preview();
+    }
+
     state.volumes.dirty = true;
     for history in &mut state.to_save.open_history {
         if history.type_ == OpenType::Cube && history.path == path {
@@ -735,8 +996,7 @@ pub(crate) fn sidebar(
                 }
                 RowPart::Body => {
                     if active {
-                        let (update, remesh) =
-                            settings_ui(&mut volume.view, &mut volume.contour_peak, ui);
+                        let (update, remesh) = settings_ui(volume, ui);
                         changed |= update;
                         volume.stale |= remesh;
                     }
@@ -797,11 +1057,37 @@ pub(crate) fn sidebar(
     }
 }
 
-fn settings_ui(view: &mut SavedVolume, peak: &mut f32, ui: &mut Ui) -> (bool, bool) {
+fn settings_ui(volume: &mut Volume, ui: &mut Ui) -> (bool, bool) {
+    fn color(ui: &mut Ui, rgb: &mut [u8; 3]) -> bool {
+        let mut linear = rgb.map(|c| c as f32 / 255.);
+        if !ui.color_edit_button_rgb(&mut linear).changed() {
+            return false;
+        }
+
+        *rgb = linear.map(|c| (c * 255.).round() as u8);
+
+        true
+    }
+
+    let view = &mut volume.view;
+    let style = &mut volume.style;
+    let peak = &mut volume.contour_peak;
+    let live = !is_cube(&view.path);
     let mut update = false;
     let mut remesh = false;
     ui.indent("cube_settings", |ui| {
-        ui.small(view.label());
+        ui.horizontal_wrapped(|ui| {
+            update |= ui.checkbox(&mut style.visible, "Show surface").changed();
+            if !view.grid.atoms.is_empty() {
+                update |= ui
+                    .checkbox(&mut view.show_atoms, "Atoms and bonds")
+                    .changed();
+                if view.show_atoms && ui.checkbox(&mut style.sticks, "Sticks").changed() {
+                    volume.atoms = atom_entities(&view.grid, style.sticks);
+                    update = true;
+                }
+            }
+        });
         if view.grid.datasets.len() > 1 {
             let previous = view.dataset;
             ComboBox::from_id_salt("dataset")
@@ -818,19 +1104,23 @@ fn settings_ui(view: &mut SavedVolume, peak: &mut f32, ui: &mut Ui) -> (bool, bo
             }
         }
         ui.horizontal(|ui| {
-            let default = default_contour(view.grid.kind, *peak);
+            let default = if live {
+                preview_contour(view.grid.kind, *peak)
+            } else {
+                default_contour(view.grid.kind, *peak)
+            };
             let min = (default * 0.01).max(f32::MIN_POSITIVE);
             let max = peak.max(2. * default);
             let previous = view.contour;
             if ui
                 .add(
                     Slider::new(&mut view.contour, min..=max)
-                        .text("Contour")
+                        .text("Isovalue")
                         .logarithmic(true)
                         .clamping(SliderClamping::Never)
                         .max_decimals(8),
                 )
-                .on_hover_text("Isovalue in the Cube file's units")
+                .on_hover_text("Isovalue in the grid’s units")
                 .changed()
             {
                 if view.contour.is_finite() && view.contour > 0. {
@@ -845,10 +1135,11 @@ fn settings_ui(view: &mut SavedVolume, peak: &mut f32, ui: &mut Ui) -> (bool, bo
             }
         });
         update |= opacity_slider(ui, &mut view.opacity);
-        if !view.grid.atoms.is_empty() {
-            update |= ui
-                .checkbox(&mut view.show_atoms, "Show atoms and bonds")
-                .changed();
+        if style.visible && view.contour >= *peak {
+            ui.colored_label(
+                Color32::LIGHT_YELLOW,
+                format!("No surface at this isovalue. Peak {peak:.4e}"),
+            );
         }
         if view.potential.is_some() {
             ui.horizontal(|ui| {
@@ -862,26 +1153,37 @@ fn settings_ui(view: &mut SavedVolume, peak: &mut f32, ui: &mut Ui) -> (bool, bo
                     .changed();
             });
         }
-        if view.potential.is_some() || view.grid.kind != Kind::Density {
-            ui.horizontal(|ui| {
-                ui.colored_label(
-                    Color32::from_rgb(NEGATIVE[0], NEGATIVE[1], NEGATIVE[2]),
-                    "− Negative",
-                );
-                ui.colored_label(
-                    Color32::from_rgb(POSITIVE[0], POSITIVE[1], POSITIVE[2]),
-                    "+ Positive",
-                );
-            });
+        ui.horizontal_wrapped(|ui| {
+            remesh |= ui
+                .selectable_value(&mut style.mesh, false, "Solid")
+                .changed();
+            remesh |= ui.selectable_value(&mut style.mesh, true, "Mesh").changed();
+            let signed = view.grid.kind != Kind::Density || view.potential.is_some();
+            ui.label(if signed { "+" } else { "Color" });
+            remesh |= color(ui, &mut style.positive);
+            if signed {
+                ui.label("−");
+                remesh |= color(ui, &mut style.negative);
+            }
+        });
+
+        if style.mesh {
+            remesh |= ui
+                .add(Slider::new(&mut style.spacing, 0.06..=0.50).text("Mesh spacing (Å)"))
+                .changed();
+            remesh |= ui
+                .add(Slider::new(&mut style.width, 0.004..=0.08).text("Line width (Å)"))
+                .changed();
         }
     });
 
     (update, remesh)
 }
 
-fn atom_entities(grid: &Cube) -> Vec<Entity> {
+fn atom_entities(grid: &Cube, sticks: bool) -> Vec<Entity> {
     let mut entities = Vec::new();
     let mut atoms = Vec::new();
+    let thickness = if sticks { 1.35 } else { 0.85 };
     for (i, atom) in grid.atoms.iter().enumerate() {
         if let Ok(element) = Element::from_atomic_number(atom.number) {
             atoms.push(AtomGeneric {
@@ -890,7 +1192,11 @@ fn atom_entities(grid: &Cube) -> Vec<Entity> {
                 posit: atom.position.into(),
                 ..Default::default()
             });
-            let radius = (element.covalent_radius() as f32 * 0.48).clamp(0.17, 0.44);
+            let radius = if sticks {
+                BOND_RADIUS_BASE * thickness
+            } else {
+                (element.covalent_radius() as f32 * 0.48).clamp(0.17, 0.44)
+            };
             entities.push(Entity::new(
                 MESH_SPHERE_MEDRES,
                 atom.position,
@@ -917,7 +1223,7 @@ fn atom_entities(grid: &Cube) -> Vec<Entity> {
                 color,
                 0.3,
             );
-            entity.scale_partial = Some(Vec3::new(0.85, length * 0.5, 0.85));
+            entity.scale_partial = Some(Vec3::new(thickness, length * 0.5, thickness));
             entities.push(entity);
         }
     }
@@ -928,8 +1234,12 @@ fn atom_entities(grid: &Cube) -> Vec<Entity> {
     entities
 }
 
-fn potential_color(value: f32, range: f32) -> [u8; 3] {
-    let sign_color = if value >= 0. { POSITIVE } else { NEGATIVE };
+fn potential_color(value: f32, range: f32, style: SurfaceStyle) -> [u8; 3] {
+    let sign_color = if value >= 0. {
+        style.positive
+    } else {
+        style.negative
+    };
     let t = (value.abs() / range).min(1.);
 
     std::array::from_fn(|i| ((1. - t) * NEUTRAL[i] as f32 + t * sign_color[i] as f32).round() as u8)
@@ -1002,7 +1312,7 @@ fn mesh_hit(mesh: &Mesh, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<f32> 
     nearest.is_finite().then_some(nearest)
 }
 
-fn surface(view: &SavedVolume) -> Mesh {
+fn surface(view: &SavedVolume, style: SurfaceStyle) -> Mesh {
     let grid = &view.grid;
     let [nx, ny, nz] = grid.dims;
     let [a, b, c] = grid.axes;
@@ -1038,10 +1348,11 @@ fn surface(view: &SavedVolume) -> Mesh {
                 UP_VEC
             };
             let [r, g, b] = match &view.potential {
-                Some(potential) => potential_color(sample(potential, p), view.potential_range),
-                None if grid.kind == Kind::Density => DENSITY,
-                None if sign > 0. => POSITIVE,
-                None => NEGATIVE,
+                Some(potential) => {
+                    potential_color(sample(potential, p), view.potential_range, style)
+                }
+                None if sign > 0. => style.positive,
+                None => style.negative,
             };
             let mut vertex = Vertex::new(world.to_arr(), normal);
             vertex.color = Some((r, g, b, 255));
@@ -1057,6 +1368,10 @@ fn surface(view: &SavedVolume) -> Mesh {
             .extend(contour.indices.into_iter().map(|i| offset + i));
     }
 
+    if style.mesh {
+        return wire::net(&mesh, grid.origin, [ra, rb, rc], style);
+    }
+
     mesh
 }
 
@@ -1070,6 +1385,7 @@ impl Volumes {
 
         let mut combined = Mesh::default();
         let mut apart = Mesh::default();
+        let mut double_sided = [false; 2];
 
         if show {
             let mut geometry: Vec<&Cube> = Vec::new();
@@ -1080,8 +1396,12 @@ impl Volumes {
 
                 let is_apart = self.apart == Some(i);
 
-                if let Some(mesh) = &volume.mesh {
+                if let Some(mesh) = &volume.mesh
+                    && volume.style.visible
+                {
                     let target = if is_apart { &mut apart } else { &mut combined };
+                    double_sided[is_apart as usize] |=
+                        volume.style.mesh || volume.view.opacity < 1.;
                     append_translucent_mesh(target, mesh, volume.view.opacity);
                 }
 
@@ -1098,7 +1418,7 @@ impl Volumes {
                         }));
                 } else if !geometry
                     .iter()
-                    .any(|grid| volume.view.grid.matches_grid(grid))
+                    .any(|grid| volume.view.grid.matches_atoms(grid))
                 {
                     scene.entities.extend_from_slice(&volume.atoms);
                     geometry.push(&volume.view.grid);
@@ -1123,8 +1443,10 @@ impl Volumes {
                 );
                 entity.class = EntityClass::Volume as u32;
                 entity.id = id;
-                // Select the translucent pass. Surface alpha comes from each vertex.
-                entity.opacity = 0.5;
+                // The translucent pass also draws the back of the wire mesh.
+                if double_sided[id as usize] {
+                    entity.opacity = 0.5;
+                }
                 scene.entities.push(entity);
             }
 
@@ -1166,6 +1488,7 @@ pub(crate) fn sync_scene(
     updates: &mut EngineUpdates,
     ctx: &Context,
 ) {
+    receive_saves(state);
     let viewing = state.volatile.operating_mode == OperatingMode::Primary;
     let volumes = &mut state.volumes;
 

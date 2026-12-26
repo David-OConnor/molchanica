@@ -60,6 +60,7 @@ const META_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x07";
 const ACTIVE_SITE_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x08";
 const CONFORMER_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x09";
 const TOPOLOGY_PICKER_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x0a";
+const SURFACE_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x0b";
 const TOPOLOGY_KIND: u8 = 6;
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -1490,13 +1491,19 @@ pub(crate) fn write_snapshot(state: &State, scene: &Scene, path: &Path) -> io::R
         topology.to_mol2_set()?.write_to(&mut data)?;
         sets.push(String::from_utf8(data).map_err(invalid)?);
     }
-    let magic = if sets.is_empty() {
+    let surfaces = state.volumes.surfaces(&state.wavefunctions);
+    let magic = if sets.is_empty() && surfaces.is_empty() {
         ACTIVE_SITE_MAGIC
     } else {
         bytes.extend(bincode::encode_to_vec(sets, cfg).map_err(invalid)?);
         bytes
             .extend(bincode::encode_to_vec(&state.ui.mol_picker.topologies, cfg).map_err(invalid)?);
-        TOPOLOGY_PICKER_MAGIC
+        if surfaces.is_empty() {
+            TOPOLOGY_PICKER_MAGIC
+        } else {
+            bytes.extend(bincode::encode_to_vec(surfaces, cfg).map_err(invalid)?);
+            SURFACE_MAGIC
+        }
     };
 
     if bytes.len() as u64 > MAX_BYTES {
@@ -1607,6 +1614,7 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
         ACTIVE_SITE_MAGIC,
         CONFORMER_MAGIC,
         TOPOLOGY_PICKER_MAGIC,
+        SURFACE_MAGIC,
     ]
     .contains(&magic.as_slice())
     {
@@ -1624,7 +1632,7 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
         bincode::config::standard().with_limit::<1073741824>(),
     )
     .map_err(invalid)?;
-    let has_picker = magic == TOPOLOGY_PICKER_MAGIC;
+    let has_picker = magic == TOPOLOGY_PICKER_MAGIC || magic == SURFACE_MAGIC;
     let has_conformers = magic == CONFORMER_MAGIC || has_picker;
     let has_active_site = magic == ACTIVE_SITE_MAGIC || has_conformers;
     let has_meta = magic == META_MAGIC || has_active_site;
@@ -1741,14 +1749,28 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
     } else {
         Default::default()
     };
-    if offset + picker_bytes != bytes.len() {
+    let offset = offset + picker_bytes;
+    let mut volumes = crate::volume::Volumes::restore(volumes, volume_names, active_volume)?;
+    let surface_bytes = if magic == SURFACE_MAGIC {
+        let (surfaces, consumed) = bincode::decode_from_slice(
+            &bytes[offset..],
+            bincode::config::standard().with_limit::<1073741824>(),
+        )
+        .map_err(invalid)?;
+        volumes.restore_surfaces(surfaces, &mut wavefunctions)?;
+
+        consumed
+    } else {
+        0
+    };
+
+    if offset + surface_bytes != bytes.len() {
         return Err(invalid("Trailing project data"));
     }
     if active_sites.len() != project.molecules.len() {
         return Err(invalid("Invalid active-site residues"));
     }
 
-    let volumes = crate::volume::Volumes::restore(volumes, volume_names, active_volume)?;
     for (item, name) in wavefunctions.iter_mut().zip(wavefunction_names) {
         item.name = name;
     }

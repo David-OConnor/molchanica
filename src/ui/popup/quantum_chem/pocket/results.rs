@@ -5,7 +5,7 @@ use std::{path::PathBuf, time::Duration};
 
 use bio_files::{BondType, Xyz, create_bonds};
 use egui::{Color32, Grid, RichText, Stroke, Ui};
-use egui_file_dialog::{DialogState, FileDialog};
+use egui_file_dialog::DialogState;
 use egui_plot::{Line, Plot, PlotPoints};
 use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::{Bond, small::MoleculeSmall};
@@ -14,6 +14,7 @@ use na_seq::Element;
 use super::{Report, Request, Until, Window};
 use crate::{
     external_tools::Tool,
+    file_io::FileDialog,
     quantum_chem::{KCAL_PER_HARTREE, pocket::STAGES},
     state::State,
     ui::{COLOR_ACTION, COLOR_AMBER, ROW_SPACING, util::open_dir},

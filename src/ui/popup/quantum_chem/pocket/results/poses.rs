@@ -3,7 +3,7 @@
 use std::{io, path::Path};
 
 use bio_files::Xyz;
-use egui_file_dialog::{FileDialog, FileDialogConfig};
+use egui_file_dialog::FileDialogConfig;
 use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::{MolType, MoleculeGeneric, common::MolVisibility};
 
@@ -11,6 +11,7 @@ use super::{Report, product_molecules};
 use crate::{
     cam::{MolCameraTarget, move_cam_to_target_front},
     drawing::MoleculeView,
+    file_io::FileDialog,
     project::{self, qc},
     quantum_chem::orca::qmmm,
     state::{DistFilter, State},

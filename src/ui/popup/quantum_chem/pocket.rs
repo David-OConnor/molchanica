@@ -18,7 +18,6 @@ use egui::{
     ComboBox, DragValue, Label, RichText, Sense, Ui,
     collapsing_header::{CollapsingState, paint_default_icon},
 };
-use egui_file_dialog::FileDialog;
 use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::MolType;
 use na_seq::Element;
@@ -26,6 +25,7 @@ use na_seq::Element;
 use super::{MolRef, capture_geometry, electronic, mol_name, orca, qmmm};
 use crate::{
     external_tools::Tool,
+    file_io::FileDialog,
     quantum_chem::{
         atom_order,
         orca::{MAX_SCAN_COORDS, OrcaParams},

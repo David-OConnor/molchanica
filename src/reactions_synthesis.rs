@@ -7,12 +7,15 @@ use std::{
 };
 
 use bio_apis::rhea;
-use egui_file_dialog::{DialogState, FileDialog, FileDialogConfig};
+use egui_file_dialog::DialogState;
 use synthesis::broad_target::{
     LibraryInventory, LibraryRoute, ReactionFilters, ReactionLibrary, create_protocol_for_route,
 };
 
-use crate::file_io::download_mols::{DownloadedSmallMol, load_sdf_chebi, load_sdf_pubchem};
+use crate::file_io::{
+    FileDialog,
+    download_mols::{DownloadedSmallMol, load_sdf_chebi, load_sdf_pubchem},
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum SynthesisParticipantAction {
@@ -215,11 +218,10 @@ pub struct ProtocolExport {
 
 impl Default for ProtocolExport {
     fn default() -> Self {
-        let config = FileDialogConfig::default()
-            .add_file_filter_extensions("Markdown", vec!["md"])
-            .add_save_extension("Markdown", "md");
         Self {
-            dialog: FileDialog::with_config(config)
+            dialog: FileDialog::new()
+                .add_file_filter_extensions("Markdown", vec!["md"])
+                .add_save_extension("Markdown", "md")
                 .id(egui::Id::unique("synthesis_protocol_save"))
                 .title("Save synthesis protocol")
                 .default_save_extension("Markdown"),

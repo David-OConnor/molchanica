@@ -61,7 +61,7 @@ pub struct InspectionUi {
     pub message: String,
     pub csv: String,
     pub csv_name: String,
-    pub import: egui_file_dialog::FileDialog,
+    pub import: crate::file_io::FileDialog,
 }
 
 impl InspectionUi {

@@ -9,7 +9,6 @@ use egui::{
     Button, CollapsingHeader, Color32, ComboBox, DragValue, Frame, Grid, RichText, ScrollArea,
     TextEdit, TextWrapMode, Ui,
 };
-use egui_file_dialog::{FileDialogConfig, Filter};
 use lin_alg::f64::Vec3;
 use na_seq::Element;
 use serde_json::Value;
@@ -25,6 +24,7 @@ use super::{
     zero_is_default,
 };
 use crate::{
+    file_io::FileDialog,
     project::qc,
     quantum_chem::{
         KCAL_PER_HARTREE,
@@ -2066,53 +2066,32 @@ fn scan_ui(params: &mut OrcaParams, atoms: &Atoms, ui: &mut Ui) {
     });
 }
 
-pub(in crate::ui::popup) fn filter_input_files(config: &mut FileDialogConfig) {
-    *config = std::mem::take(config).add_file_filter(
-        "ORCA inputs",
-        Filter::new(|path: &Path| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    ["inp", "txt", "in"]
-                        .iter()
-                        .any(|ext| ext.eq_ignore_ascii_case(extension))
-                })
-        }),
-    );
-    config.default_file_filter = Some("ORCA inputs".into());
+pub(in crate::ui::popup) fn filter_input_files(dialog: &mut FileDialog) {
+    dialog.set_extensions("ORCA inputs", vec!["inp".into(), "txt".into(), "in".into()]);
 }
 
-pub(in crate::ui::popup) fn filter_hessian_files(config: &mut FileDialogConfig) {
-    filter_extension(config, "hess");
+pub(in crate::ui::popup) fn filter_hessian_files(dialog: &mut FileDialog) {
+    filter_extension(dialog, "hess");
 }
 
 /// Files for a product or file `slot`: XYZ, or files with the extension of the name the input
 /// refers to.
-pub(in crate::ui::popup) fn filter_slot_files(config: &mut FileDialogConfig, slot: &GeometrySlot) {
+pub(in crate::ui::popup) fn filter_slot_files(dialog: &mut FileDialog, slot: &GeometrySlot) {
     let extension = match slot {
         GeometrySlot::Product => Some("xyz"),
         GeometrySlot::File(name) => Path::new(name).extension().and_then(|ext| ext.to_str()),
     };
 
     match extension {
-        Some(extension) => filter_extension(config, extension),
-        None => config.default_file_filter = None,
+        Some(extension) => filter_extension(dialog, extension),
+        None => dialog.clear_filters(),
     }
 }
 
-pub(in crate::ui::popup) fn filter_extension(config: &mut FileDialogConfig, extension: &str) {
+pub(in crate::ui::popup) fn filter_extension(dialog: &mut FileDialog, extension: &str) {
     let label = format!(".{} files", extension.to_ascii_lowercase());
-    let wanted = extension.to_owned();
 
-    *config = std::mem::take(config).add_file_filter(
-        &label,
-        Filter::new(move |path: &Path| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case(&wanted))
-        }),
-    );
-    config.default_file_filter = Some(label);
+    dialog.set_extensions(&label, vec![extension.into()]);
 }
 
 // ---------------------------------------------------------------------------------------------

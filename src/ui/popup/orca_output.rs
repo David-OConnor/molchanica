@@ -13,11 +13,12 @@ use std::{
 
 use bio_files::orca::output::index::{Energy, Output, Step, StepKind};
 use egui::{Button, Grid, Id, RichText, ScrollArea, Ui};
-use egui_file_dialog::{FileDialog, Filter};
+use egui_file_dialog::Filter;
 use egui_plot::{Line, Plot, PlotPoints, Points};
 
 use super::{popup, show_popup};
 use crate::{
+    file_io::FileDialog,
     quantum_chem::{
         KCAL_PER_HARTREE,
         pes::Source,
@@ -81,22 +82,20 @@ impl Browser {
 
     fn pick(&mut self) {
         let dialog = self.dialog.get_or_insert_with(|| {
-            let mut dialog = FileDialog::new().id(Id::unique("pick_orca_output"));
-            let config = dialog.config_mut();
             let label = "ORCA and xTB outputs, Hessians, scans and trajectories";
-            *config = std::mem::take(config).add_file_filter(
-                label,
-                Filter::new(|path: &Path| {
-                    standalone(path)
-                        || Source::direct(path).is_some()
-                        || path
-                            .extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("out"))
-                }),
-            );
-            config.default_file_filter = Some(label.into());
 
-            dialog
+            FileDialog::new()
+                .id(Id::unique("pick_orca_output"))
+                .add_file_filter(
+                    label,
+                    &["out", "hess", "carthess", "json", "xyz", "dat", "allxyz"],
+                    Filter::new(|path: &Path| {
+                        standalone(path)
+                            || Source::direct(path).is_some()
+                            || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("out"))
+                    }),
+                )
+                .default_file_filter(label)
         });
         dialog.pick_file();
     }

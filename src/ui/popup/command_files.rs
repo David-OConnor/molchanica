@@ -10,7 +10,7 @@ pub struct CommandFiles {
     message: String,
     body: String,
     macro_name: String,
-    file: egui_file_dialog::FileDialog,
+    file: crate::file_io::FileDialog,
 }
 
 pub fn command_window(

@@ -14,11 +14,12 @@ use std::{
 
 use bio_files::orca::output::index::Output;
 use egui::{Button, Color32, Id, RichText, ScrollArea, Slider, Ui};
-use egui_file_dialog::{DialogState, FileDialog, FileDialogConfig};
+use egui_file_dialog::{DialogState, FileDialogConfig};
 use egui_plot::{Line, PlotPoints, Points};
 
 use super::{chart, table};
 use crate::{
+    file_io::FileDialog,
     quantum_chem::vibrations::{Analysis, Mode},
     ui::{
         COL_SPACING, COLOR_ACTION, COLOR_ACTIVE, COLOR_AMBER, COLOR_HIGHLIGHT, COLOR_REMOVE,

@@ -24,7 +24,7 @@ use lin_alg::f32::Vec3;
 use serde::{Deserialize, Serialize};
 pub(crate) use worker::worker_main;
 
-use crate::{selection::expression, state::State};
+use crate::{file_io::FileDialog, selection::expression, state::State};
 
 /// Stage next to the destination, so a failed write leaves an existing figure/style file intact.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -212,7 +212,7 @@ pub struct Publication {
     figure: Option<Arc<Figure>>,
     pending_save: Option<Arc<Figure>>,
     preview: Option<TextureHandle>,
-    dialog: egui_file_dialog::FileDialog,
+    dialog: FileDialog,
     status: String,
 }
 
@@ -247,7 +247,7 @@ impl Publication {
         self.figure = None;
         self.preview = None;
         self.pending_save = None;
-        self.dialog = egui_file_dialog::FileDialog::new();
+        self.dialog = FileDialog::new();
     }
 
     fn persist(&mut self, dir: &Path) {
@@ -620,7 +620,7 @@ pub fn show(state: &mut State, scene: &Scene, ctx: &Context) {
                     let ready = p.figure.as_ref().is_some_and(|f| f.settings == p.library.settings);
                     if ui.add_enabled(ready, egui::Button::new("Save PNG…")).clicked() {
                         p.pending_save = p.figure.clone();
-                        p.dialog = egui_file_dialog::FileDialog::new()
+                        p.dialog = FileDialog::new()
                             .default_file_name("figure.png")
                             .add_save_extension("PNG", "png")
                             .default_save_extension("PNG");
