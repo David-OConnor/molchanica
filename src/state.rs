@@ -126,6 +126,7 @@ pub struct State {
     pub chebi_mol_db: Option<ParquetMolDb>,
     /// The open project: its file and name. Its contents are the rest of `State`.
     pub project: Option<crate::project::Project>,
+    pub(crate) experiment: crate::project::experiment::Experiment,
 }
 
 impl Default for State {
@@ -170,6 +171,7 @@ impl Default for State {
             hmdb_mol_db: None,
             chebi_mol_db: None,
             project: None,
+            experiment: Default::default(),
         }
     }
 }
@@ -684,6 +686,8 @@ impl Default for AaSelection {
 /// Ui text fields and similar.
 #[derive(Default)]
 pub struct StateUi {
+    pub(crate) project_table: crate::ui::project_table::Table,
+    pub(crate) experiment_export: crate::ui::experiment_export::Export,
     pub(crate) imd_enabled: bool,
     pub command_files: crate::ui::popup::command_files::CommandFiles,
     /// Last error from centering the slab.

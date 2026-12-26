@@ -7,6 +7,8 @@ use cuda_setup::{GpuArchitecture, build_ptx};
 use winresource::WindowsResource;
 
 fn main() {
+    backend_versions();
+
     println!("cargo:rustc-check-cfg=cfg(cuest)");
     if cfg!(feature = "cuda") && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         println!("cargo:rustc-cfg=cuest");
@@ -35,5 +37,28 @@ fn main() {
             .set_icon("resources/icon.ico")
             .compile()
             .unwrap();
+    }
+}
+
+fn backend_versions() {
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    let lock = std::fs::read_to_string("Cargo.lock").expect("Read Cargo.lock");
+    let lock: toml::Table = toml::from_str(&lock).expect("Parse Cargo.lock");
+
+    for package in lock["package"].as_array().unwrap() {
+        let name = package["name"].as_str().unwrap();
+        if matches!(
+            name,
+            "axtb"
+                | "axtb-gxtb"
+                | "axtb-gfnff"
+                | "hartree"
+                | "dynamics"
+                | "rustiq-chem-core"
+                | "bio_tools"
+        ) {
+            let version = package["version"].as_str().unwrap();
+            println!("cargo:rustc-env=MC_VERSION_{name}={version}");
+        }
     }
 }

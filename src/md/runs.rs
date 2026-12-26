@@ -276,9 +276,19 @@ pub fn open(
     }
 
     let max_gb = state.to_save.md.max_traj_auto_load_gb;
-    let result = dir
-        .canonicalize()
-        .and_then(|dir| load(&dir, legacy, max_gb)?.install(state, scene, updates, &dir));
+    let result = dir.canonicalize().and_then(|dir| {
+        let run = load(&dir, legacy, max_gb)?;
+        let backend = run.backend;
+        let name = run.trajectory.display_name.clone();
+        let message = run.install(state, scene, updates, &dir)?;
+
+        // Legacy trajectories share a directory with unrelated runs.
+        if legacy.is_none() {
+            state.experiment.add_md(&dir, backend, name);
+        }
+
+        Ok(message)
+    });
     match result {
         Ok(message) => {
             if legacy.is_none()
@@ -1203,6 +1213,7 @@ impl LoadedRun {
         md.gromacs_output = None;
         md.pep_atom_set.clear();
         md.mol_dynamics = None;
+
         show_playback(
             state,
             scene,
@@ -1293,6 +1304,10 @@ fn show_run_output(
         Err(_) if trajectories.is_empty() => return Ok(None),
         Err(error) => return Err(error),
     };
+
+    state
+        .experiment
+        .add_md(dir, backend, run.trajectory.display_name.clone());
 
     show_playback(
         state,

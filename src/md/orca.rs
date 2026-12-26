@@ -475,6 +475,11 @@ pub fn poll_md(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates
     trajectory.source_frame_step = load.step;
     trajectory.ui_active = true;
     trajectory.run_mol_set_path = Some(run_path);
+    state.experiment.add_md(
+        &output.directory,
+        crate::md::MdBackend::Orca,
+        trajectory.display_name.clone(),
+    );
     state.trajectories.push(trajectory);
 
     state.volatile.md_local.replace_snaps(snaps);

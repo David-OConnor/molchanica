@@ -42,6 +42,7 @@ pub(super) fn run_in(
     directory: PathBuf,
 ) -> io::Result<AdapterResult> {
     control.set_directory(&directory);
+    crate::project::experiment::record_native(&directory, "axtb");
     runs::save_form(&directory, job.form.as_ref());
     crate::project::qc::save(&directory, "geometry.xyz", &job.inputs)?;
 

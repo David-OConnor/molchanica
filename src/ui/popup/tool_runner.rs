@@ -51,7 +51,10 @@ use crate::{
         FileDialog,
         sequence::{load_sequences, seq_exts_open},
     },
-    project::qc,
+    project::{
+        experiment::{Kind, Run},
+        qc,
+    },
     quantum_chem::{
         input_geometry, orca, pocket,
         runs::{self, MolTarget, RecentRun, SavedInput},
@@ -254,6 +257,27 @@ impl Default for ToolWindows {
 }
 
 impl ToolWindows {
+    fn windows(&mut self) -> [&mut ToolWindow; 4] {
+        [
+            &mut self.quantum_chem,
+            &mut self.structure_prediction,
+            &mut self.sequence_design,
+            &mut self.backbone_design,
+        ]
+    }
+
+    pub(crate) fn clear_project_runs(&mut self) {
+        for window in self.windows() {
+            window.clear_project_runs();
+        }
+    }
+
+    pub(crate) fn collect_runs(&mut self, experiment: &mut crate::project::experiment::Experiment) {
+        for window in self.windows() {
+            window.collect_runs(experiment);
+        }
+    }
+
     /// Load a sequence into the structure prediction window's input, and set the job name, the
     /// next time it's drawn.
     pub(crate) fn load_structure_pred_seq(&mut self, sequence: Sequence, job_name: String) {
@@ -1318,6 +1342,7 @@ pub(crate) struct ToolWindow {
     message: Option<String>,
     /// Each run's tool, result, and wall-clock time; `None` for saved runs loaded from disk.
     results: Vec<(Tool, AdapterResult, Option<Duration>)>,
+    project_runs: Vec<Run>,
     /// The molecules the running job is for, for naming its results.
     job_name: Option<String>,
     /// Runs' output files, and the molecules the runs were for.
@@ -1369,6 +1394,23 @@ pub(crate) struct ToolWindow {
 }
 
 impl ToolWindow {
+    pub(super) fn clear_project_runs(&mut self) {
+        self.project_runs.clear();
+        self.results.clear();
+        self.run_names.clear();
+        self.selected_result = 0;
+        self.results_heading = None;
+        self.selected_file = None;
+        self.preview = None;
+        self.boltz_outputs.clear();
+    }
+
+    pub(super) fn collect_runs(&mut self, experiment: &mut crate::project::experiment::Experiment) {
+        for run in self.project_runs.drain(..) {
+            experiment.add(run);
+        }
+    }
+
     fn new(kind: ToolWindowKind) -> Self {
         let tools = kind.tools();
         let tool = tools
@@ -1387,6 +1429,7 @@ impl ToolWindow {
             error: None,
             message: None,
             results: Vec::new(),
+            project_runs: Vec::new(),
             job_name: None,
             run_names: Vec::new(),
             selected_result: 0,
@@ -1766,7 +1809,19 @@ impl ToolWindow {
                     self.run_names.push((vec![path], name));
                 }
             }
-            JobResult::Pocket(Ok(report)) => self.pocket.finished(report),
+            JobResult::Pocket(Ok(report)) => {
+                let mut run = Run::new(Kind::Pocket, &report.root, "orca", report.name.clone());
+                run.version = report.version.map(|(a, b, c)| format!("{a}.{b}.{c}"));
+                run.geometry = report
+                    .points
+                    .iter()
+                    .flatten()
+                    .next_back()
+                    .and_then(|p| p.xyz.strip_prefix(&report.root).ok())
+                    .map(Path::to_owned);
+                self.project_runs.push(run);
+                self.pocket.finished(report);
+            }
             JobResult::Pocket(Err(error)) => self.error = Some(error.to_string()),
             JobResult::Run(Ok(result)) => {
                 if let Some(name) = job_name {
@@ -1786,6 +1841,11 @@ impl ToolWindow {
                     } else {
                         "Run complete"
                     });
+                self.project_runs.push(Run::from_result(
+                    self.tool,
+                    &result,
+                    self.kind == ToolWindowKind::QuantumChemistry,
+                ));
                 self.results.push((self.tool, result, Some(elapsed)));
                 self.selected_result = self.results.len() - 1;
                 self.preview = first.as_ref().map(|path| preview_text(path));
@@ -2881,6 +2941,11 @@ impl ToolWindow {
         };
 
         let (tool, result, _) = &self.results[index];
+        self.project_runs.push(Run::from_result(
+            *tool,
+            result,
+            self.kind == ToolWindowKind::QuantumChemistry,
+        ));
         self.selected_file = primary_file(*tool, result);
         self.preview = self.selected_file.as_ref().map(|path| preview_text(path));
         self.selected_result = index;

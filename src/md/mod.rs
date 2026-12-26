@@ -158,6 +158,8 @@ impl MdStateLocal {
 
 /// Runs `md` on a worker thread. See [`DynamicsRun`].
 fn start_run(state: &mut State, md: MdState, output_dir: PathBuf, (num_steps, dt): (u32, f32)) {
+    crate::project::experiment::record_dynamics(&output_dir, md.cfg.ff_family);
+
     let dev = state.computation_device();
     let cancel = Arc::new(AtomicBool::new(false));
     let step = Arc::new(AtomicUsize::new(md.step_count));
@@ -1330,8 +1332,10 @@ pub fn custom_solvents_to_mol_commons(
 }
 
 /// Called directly from the UI; computes energy.
-// pub fn launch_md_energy_computation(state: &mut State) -> Result<Snapshot, ParamError> {
-pub fn launch_md_energy_computation(state: &State) -> Result<Snapshot, ParamError> {
+fn launch_md_energy_computation(
+    state: &State,
+    placement: MdPlacement,
+) -> Result<(Snapshot, Vec<MolDynamics>), ParamError> {
     state
         .check_md_force_fields()
         .map_err(|e| ParamError::new(&e))?;
@@ -1345,19 +1349,19 @@ pub fn launch_md_energy_computation(state: &State) -> Result<Snapshot, ParamErro
 
     let residues = peptide_residue_map(state);
     let selected_params = state.selected_force_field();
-    let (mols, pep_atom_set) = setup_mols_dyn_with_residues(
+    let (mols, _) = setup_mols_dyn_with_residues(
         &mols_in,
         &state.mol_specific_params,
         state.ui.md.peptide_static,
         peptide_only_near_lig,
-        MdPlacement::Pack(None),
+        placement,
         Some(&residues),
         selected_params.family,
     )?;
 
-    // state.volatile.md_local.pep_atom_set = pep_atom_set;
+    let snapshot = compute_energy_snapshot(&state.computation_device(), &mols, selected_params)?;
 
-    compute_energy_snapshot(&state.computation_device(), &mols, selected_params)
+    Ok((snapshot, mols))
 }
 
 /// A helper to reduce repetition. Loads references to mols in state that are selected for MD.
@@ -1536,6 +1540,7 @@ pub(crate) fn place_system(
 pub(crate) enum MdPlacement {
     Pack(Option<(f32, f32, f32)>),
     PreserveInput(Option<(Vec3, Vec3)>),
+    SavedEnergy(Vec<AtomGeneric>),
 }
 
 pub(crate) fn setup_mols_dyn_with_residues(
@@ -1678,6 +1683,41 @@ pub(crate) fn setup_mols_dyn_with_residues(
         }
         MdPlacement::PreserveInput(fixed_box) => {
             place_additional_copies(templates, &copies_requested, fixed_box)?
+        }
+        MdPlacement::SavedEnergy(atoms) => {
+            let mut remaining = atoms.as_slice();
+            let mut placed = Vec::new();
+            let mismatch = || ParamError::new("Saved geometry does not match the energy inputs");
+
+            for (template, (copies, _)) in templates.into_iter().zip(copies_requested) {
+                if template.atoms.is_empty() {
+                    return Err(mismatch());
+                }
+
+                for _ in 0..copies {
+                    let (group, rest) = remaining
+                        .split_at_checked(template.atoms.len())
+                        .ok_or_else(mismatch)?;
+                    if !group.iter().zip(&template.atoms).all(|(a, b)| {
+                        a.element == b.element
+                            && a.posit.x.is_finite()
+                            && a.posit.y.is_finite()
+                            && a.posit.z.is_finite()
+                    }) {
+                        return Err(mismatch());
+                    }
+
+                    let mut mol = template.clone();
+                    mol.atom_posits = Some(group.iter().map(|a| a.posit).collect());
+                    placed.push(mol);
+                    remaining = rest;
+                }
+            }
+            if !remaining.is_empty() {
+                return Err(mismatch());
+            }
+
+            placed
         }
     };
 
@@ -1932,14 +1972,16 @@ pub fn start_md(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdate
 }
 
 pub fn start_md_energy_computation(state: &mut State) {
-    // todo: WIP
     if !ready_to_run_helper(state) {
         return;
     }
 
-    let mut pep_md = state.volatile.md_local.pep_atom_set.clone(); // Avoids borrow problem.
-    match launch_md_energy_computation(state) {
-        Ok(snap) => {
+    compute_md_energy(state, MdPlacement::Pack(None));
+}
+
+pub(crate) fn compute_md_energy(state: &mut State, placement: MdPlacement) {
+    match launch_md_energy_computation(state, placement) {
+        Ok((snap, mols)) => {
             if let Some(en) = &snap.energy_data {
                 let data = if let Some(method) = state.force_fields.family.xtb_method() {
                     format!(
@@ -1958,7 +2000,12 @@ pub fn start_md_energy_computation(state: &mut State) {
                 println!("{data}");
                 handle_success(&mut state.ui, data);
 
-                state.volatile.md_local.pep_atom_set = pep_md;
+                match crate::project::experiment::save_energy(state, &mols, en) {
+                    Ok(run) => state.experiment.add(run),
+                    Err(e) => {
+                        handle_err(&mut state.ui, format!("Could not save energy result: {e}"))
+                    }
+                }
             }
         }
         Err(e) => handle_err(&mut state.ui, format!("Error computing energy: {:?}", e)),

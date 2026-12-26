@@ -800,10 +800,17 @@ pub fn handle_thread_rx(
     state.volatile.thread_receivers.log_p_jobs.retain(|job| {
         match job.poll(&mut state.ligands) {
             None => return true,
-            Some(Ok(value)) => handle_success(
-                &mut state.ui,
-                format!("GFN2-xTB LogP for {} is {value:.2}", job.ident),
-            ),
+            Some(Ok(value)) => {
+                handle_success(
+                    &mut state.ui,
+                    format!("GFN2-xTB LogP for {} is {value:.2}", job.ident),
+                );
+
+                match job.save_result(value) {
+                    Ok(run) => state.experiment.add(run),
+                    Err(e) => handle_err(&mut state.ui, format!("Could not save LogP result: {e}")),
+                }
+            }
             Some(Err(e)) => handle_err(
                 &mut state.ui,
                 format!("Could not calculate LogP for {}. {e}", job.ident),

@@ -53,7 +53,7 @@ const ID_APART: u32 = 1;
 
 #[derive(Clone, Decode, Encode)]
 pub(crate) struct SavedVolume {
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     // Shared so meshing threads can take cheap snapshots.
     grid: Arc<Cube>,
     potential: Option<Arc<Cube>>,
@@ -588,6 +588,10 @@ impl Volumes {
             .collect()
     }
 
+    pub fn titles(&self) -> impl Iterator<Item = String> + '_ {
+        self.items.iter().map(Volume::name)
+    }
+
     pub fn surfaces(&self, items: &[wavefunction::Item]) -> Vec<SavedSurface> {
         if self
             .items
@@ -879,6 +883,17 @@ pub(crate) fn select(state: &mut State, scene: &mut Scene, index: usize) {
 }
 
 /// Selects a volume, and frames it.
+pub(crate) fn show_and_focus(
+    state: &mut State,
+    scene: &mut Scene,
+    updates: &mut EngineUpdates,
+    index: usize,
+) {
+    state.volumes.items[index].view.visible = true;
+    state.volumes.dirty = true;
+    focus(state, scene, updates, index);
+}
+
 fn focus(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates, index: usize) {
     let (center, radius) = state.volumes.items[index].bounds();
     select(state, scene, index);

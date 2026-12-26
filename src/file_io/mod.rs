@@ -757,6 +757,7 @@ impl State {
         };
 
         self.ui.popup.quantum_chem = true;
+        self.ui.tool_windows.collect_runs(&mut self.experiment);
         handle_success(&mut self.ui, message);
 
         Ok(())
@@ -1239,6 +1240,8 @@ impl State {
         });
 
         if promote {
+            self.experiment.remember_input(path);
+
             if let Some(old_path) = &previous_path {
                 self.to_save
                     .open_history
@@ -1473,6 +1476,7 @@ impl State {
 
         if let Some(path) = path {
             mol.common_mut().update_path(path);
+            self.experiment.remember_input(path);
         }
 
         let mol_type = mol.mol_type();

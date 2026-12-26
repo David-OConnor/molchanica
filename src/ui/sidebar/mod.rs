@@ -653,6 +653,16 @@ pub(in crate::ui) fn sidebar(
                         state.volatile.dialogs.project_save.save_file();
                         ui.close();
                     }
+
+                    if ui.button("Project Table").clicked() {
+                        state.ui.project_table.open = true;
+                        ui.close();
+                    }
+
+                    if ui.button("Export experiment…").clicked() {
+                        state.ui.experiment_export.open = true;
+                        ui.close();
+                    }
                 });
 
                 if ui

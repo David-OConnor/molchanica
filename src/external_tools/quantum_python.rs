@@ -19,6 +19,25 @@ fn python(tool: Tool) -> io::Result<CommandSpec> {
     Ok(managed_installer()?.tool_python_command(recipe))
 }
 
+pub(super) fn package_version(tool: Tool) -> Option<String> {
+    let package = match tool {
+        Tool::Psi4 => "psi4",
+        Tool::PyScf => "pyscf",
+        _ => return None,
+    };
+
+    let command = python(tool).ok()?.args([
+        "-I",
+        "-c",
+        "import importlib.metadata, sys; print(importlib.metadata.version(sys.argv[1]))",
+        package,
+    ]);
+    let output = run::run(&command).ok()?;
+    let version = std::str::from_utf8(&output.stdout).ok()?.trim();
+
+    (!version.is_empty()).then(|| version.to_owned())
+}
+
 fn with_adapter(python: CommandSpec, script: &str) -> io::Result<CommandSpec> {
     let bootstrap = format!(
         "import sys; sys.path.insert(0,sys.argv.pop(1)); \

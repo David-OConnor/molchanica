@@ -692,9 +692,9 @@ pub fn close_mol(
 
     state.volatile.mol_manip.removed_molecule(mol_type, i);
 
-    if let Some(path) = path {
+    if let Some(path) = &path {
         for history in &mut state.to_save.open_history {
-            if history.path == path && history.last_session {
+            if history.path == *path && history.last_session {
                 history.last_session = false;
                 state.to_save.save_flag = true;
             }
@@ -748,6 +748,14 @@ pub fn close_mol(
             }
         }
         MolType::Water => (),
+    }
+
+    if let Some(path) = path
+        && !crate::selection::expression::objects(state)
+            .iter()
+            .any(|(_, _, m)| m.common().path.as_ref() == Some(&path))
+    {
+        state.experiment.originals.remove(&path);
     }
 
     state.ui.mol_picker.on_close(mol_type, i);

@@ -118,7 +118,11 @@ pub(in crate::ui) fn load_popups(
         ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
     }
 
-    state.volatile.md_local.quantum_workflow.show_results(ui);
+    state
+        .volatile
+        .md_local
+        .quantum_workflow
+        .show_results(ui, &mut state.experiment);
     external_tools::process_finished_jobs(state, ui.ctx());
     join_mols::show(state, scene, ui, redraw, updates);
     move_to::show(state, scene, ui, redraw, updates);

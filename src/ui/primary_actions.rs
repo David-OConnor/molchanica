@@ -53,6 +53,12 @@ fn commands(state: &State) -> Vec<action_search::Command<Run>> {
         ("Save project", |state, _, _, _| {
             state.volatile.dialogs.project_save.save_file();
         }),
+        ("Project Table", |state, _, _, _| {
+            state.ui.project_table.open = true;
+        }),
+        ("Export experiment ZIP", |state, _, _, _| {
+            state.ui.experiment_export.open = true;
+        }),
         ("Settings", |state, _, _, _| {
             state.ui.popup.show_settings = true;
         }),

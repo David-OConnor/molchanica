@@ -12,15 +12,23 @@ use lin_alg::f64::Vec3;
 use mol_defs::molecules::small::MoleculeSmall;
 use na_seq::Element;
 
-use crate::quantum_chem::{KCAL_PER_HARTREE, input_geometry::xyz_rows};
+use crate::{
+    project::experiment::{Kind, Run, record_native},
+    quantum_chem::{
+        KCAL_PER_HARTREE,
+        input_geometry::xyz_rows,
+        runs::{MolTarget, create_results_dir},
+    },
+};
+
+const TEMPERATURE: f64 = 298.15;
 
 fn calculate(geometry: &str) -> io::Result<f32> {
     const R: f64 = 0.001_987_204_1; // kcal/(mol K)
-    const T: f64 = 298.15;
 
     // The gas-phase reference cancels at the shared geometry.
     let [water, octanol] = gfn2_alpb_energies(geometry, ["water", "woctanol"])?;
-    let log_p = (water - octanol) * KCAL_PER_HARTREE / (R * T * LN_10);
+    let log_p = (water - octanol) * KCAL_PER_HARTREE / (R * TEMPERATURE * LN_10);
 
     Ok(log_p as f32)
 }
@@ -74,6 +82,39 @@ impl LogPJob {
         self.ident == mol.common.ident
             && self.atoms.len() == mol.common.atoms.len()
             && atoms(mol).eq(self.atoms.iter().copied())
+    }
+
+    pub fn save_result(&self, value: f32) -> io::Result<Run> {
+        let dir = create_results_dir("logp")?;
+        record_native(&dir, "axtb");
+        let mut run = Run::new(Kind::LogP, &dir, "axtb", self.ident.clone());
+        let target = MolTarget {
+            mol_type: mol_defs::molecules::MolType::Ligand,
+            index: self.index,
+            ident: self.ident.clone(),
+            atom_count: self.atoms.len(),
+            atom_ids: Vec::new(),
+        };
+        run.target = Some(target.to_json().to_string());
+        run.properties.insert("LogP (QC)".into(), value.to_string());
+        run.properties
+            .insert("Method".into(), "GFN2-xTB / ALPB water and woctanol".into());
+        run.properties
+            .insert("Temperature (K)".into(), TEMPERATURE.to_string());
+        run.geometry = Some("geometry.xyz".into());
+
+        let xyz = format!(
+            "{}\nLogP input\n{}\n",
+            self.atoms.len(),
+            xyz_rows(&self.atoms)
+        );
+        std::fs::write(dir.join("geometry.xyz"), xyz)?;
+        std::fs::write(
+            dir.join("logp.json"),
+            serde_json::to_vec_pretty(&run.properties)?,
+        )?;
+
+        Ok(run)
     }
 
     /// Apply only to the original molecule and geometry, even if the selection changed.

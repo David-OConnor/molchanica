@@ -114,6 +114,9 @@ pub(crate) fn create_results_dir(slug: &str) -> io::Result<PathBuf> {
         .join(format!("{stamp}-{}", std::process::id()));
 
     fs::create_dir_all(&directory)?;
+    if matches!(slug, "hartree" | "rustiq") {
+        crate::project::experiment::record_native(&directory, slug);
+    }
 
     Ok(directory)
 }
@@ -479,13 +482,21 @@ fn details(dir: &Path) -> io::Result<Value> {
 /// unpacked archive, are found there.
 pub fn load_result(dir: &Path) -> io::Result<AdapterResult> {
     let mut details = details(dir)?;
-    let log = details["run_log_dir"].as_str().map(PathBuf::from);
+    // A saved run may have crossed platforms.
+    let recorded_path = |s: &str| {
+        if cfg!(windows) {
+            PathBuf::from(s)
+        } else {
+            PathBuf::from(s.replace('\\', "/"))
+        }
+    };
+    let log = details["run_log_dir"].as_str().map(recorded_path);
 
     let mut files: Vec<PathBuf> = match details["output_files"].as_array() {
         Some(outputs) => outputs
             .iter()
             .filter_map(Value::as_str)
-            .map(PathBuf::from)
+            .map(recorded_path)
             .collect(),
         None => {
             let mut files = Vec::new();
@@ -502,36 +513,15 @@ pub fn load_result(dir: &Path) -> io::Result<AdapterResult> {
         unpacked: false,
     };
 
-    // Prefer the chosen run's XYZ even when the original folder still exists.
-    if details["tool_slug"] == "orca"
-        && let Some(log) = recovery.log.as_deref().filter(|&log| log != dir)
+    // Prefer the chosen copy even when the original run still exists.
+    if recovery.log.as_deref() != Some(dir)
+        || files.is_empty()
+        || files.iter().any(|file| !file.exists())
     {
-        let local = |path: &Path| {
-            let local = dir.join(path.strip_prefix(log).ok()?);
-
-            local.is_file().then_some(local)
-        };
-
-        for file in &mut files {
-            if let Some(found) = local(file) {
-                *file = found;
-            }
-        }
-
-        if let Some(found) = details["final_geometry"]
-            .as_str()
-            .and_then(|p| local(Path::new(p)))
-        {
-            details["final_geometry"] = json!(found);
-        }
-    }
-
-    if files.is_empty() || files.iter().any(|file| !file.exists()) {
         files = recovery.files(files)?;
     }
     for key in ["final_geometry", "input_geometry"] {
-        let path = details[key].as_str().map(PathBuf::from);
-        if let Some(path) = path.filter(|path| !path.exists())
+        if let Some(path) = details[key].as_str().map(recorded_path)
             && let Some(found) = recovery.find(&path)
         {
             details[key] = json!(found);
@@ -609,11 +599,11 @@ impl Recovery<'_> {
 
     /// Where `path`, as recorded, is now.
     fn find(&mut self, path: &Path) -> Option<PathBuf> {
-        let relative = path.strip_prefix(self.log.as_deref()?).ok()?.to_owned();
+        let relative = path.strip_prefix(self.log.as_deref()?).ok()?;
         let search = |roots: Vec<PathBuf>| {
             roots
                 .into_iter()
-                .map(|root| root.join(&relative))
+                .filter_map(|root| crate::project::experiment::resolve(&root, relative).ok())
                 .find(|path| path.is_file())
         };
 
@@ -627,9 +617,9 @@ impl Recovery<'_> {
     fn files(&mut self, recorded: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
         let mut files: Vec<PathBuf> = recorded
             .iter()
-            .filter_map(|file| match file.exists() {
-                true => Some(file.clone()),
-                false => self.find(file),
+            .filter_map(|file| {
+                self.find(file)
+                    .or_else(|| file.is_file().then(|| file.clone()))
             })
             .collect();
 
@@ -671,7 +661,10 @@ pub fn save_form(directory: &Path, form: Option<&Value>) {
 pub fn is_output(path: &Path) -> bool {
     !crate::project::qc::files::is_input(path)
         && path.file_name().is_some_and(|name| {
-            name != RESULT_FILE && name != FORM_FILE && name != crate::project::qc::FILE
+            name != RESULT_FILE
+                && name != FORM_FILE
+                && name != crate::project::qc::FILE
+                && name != "backend.json"
         })
 }
 

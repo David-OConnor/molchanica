@@ -46,6 +46,7 @@ use crate::{
 
 mod action_search;
 mod camera;
+pub(crate) mod experiment_export;
 mod mdposit;
 pub(crate) mod measurements;
 pub mod misc;
@@ -54,6 +55,7 @@ mod mol_type_tools;
 mod panels;
 pub mod popup;
 mod primary_actions;
+pub(crate) mod project_table;
 mod safety;
 pub(crate) mod sidebar;
 pub mod util;
@@ -1249,6 +1251,9 @@ pub fn ui_handler(state: &mut State, ui: &mut Ui, scene: &mut Scene) -> EngineUp
     }
 
     measurements::show(state, ui.ctx(), &mut redraw);
+    state.ui.tool_windows.collect_runs(&mut state.experiment);
+    project_table::show(state, scene, &mut updates, &mut redraw, ui.ctx());
+    experiment_export::show(state, scene, ui.ctx());
     popup::command_files::command_window(state, scene, &mut updates, &mut redraw, ui.ctx());
     let scene_restored = std::mem::take(&mut state.volatile.flags.scene_restored);
     if scene_restored {

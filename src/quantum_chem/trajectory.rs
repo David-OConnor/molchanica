@@ -233,6 +233,7 @@ impl Row {
 
 /// Per-frame results and the atom pairs selected for plotting and bond analysis.
 struct Results {
+    backend: &'static str,
     analysis: BondAnalysis,
     title: String,
     index: &'static str,
@@ -759,6 +760,12 @@ fn analyze(
         Method::Xtb(_) | Method::Gxtb | Method::Orca(_) => 0.1, // xTB wbo file cutoff.
     };
     let result = Results {
+        backend: match method {
+            Method::Native | Method::Orca(_) => "orca",
+            Method::Xtb(_) => "xtb",
+            Method::Gxtb => "gxtb",
+            Method::Axtb(_) => "axtb",
+        },
         analysis: BondAnalysis::new(&rows, &pairs, cutoff),
         title,
         index: method.index(),
@@ -782,7 +789,11 @@ fn analyze(
 }
 
 impl Workflow {
-    pub fn show_results(&mut self, ui: &mut Ui) {
+    pub fn show_results(
+        &mut self,
+        ui: &mut Ui,
+        experiment: &mut crate::project::experiment::Experiment,
+    ) {
         if self.run.as_ref().is_some_and(|r| r.worker.is_finished()) {
             let run = self.run.take().unwrap();
             match run.worker.join().unwrap_or_else(|_| {
@@ -791,6 +802,30 @@ impl Workflow {
                 ))
             }) {
                 Ok(result) => {
+                    use crate::project::experiment::{Kind, Run};
+
+                    let mut record = Run::new(
+                        Kind::FrameAnalysis,
+                        &result.directory,
+                        result.backend,
+                        result.title.clone(),
+                    );
+                    record
+                        .properties
+                        .insert("Frames".into(), result.rows.len().to_string());
+                    if let Some(row) = result.rows.first() {
+                        let frame = PathBuf::from(format!("frame-{}", row.number));
+                        record.version = crate::project::experiment::recorded_version(
+                            &result.directory.join(&frame),
+                            result.backend,
+                        );
+                        record.geometry = ["geometry.xyz", "input.xyz"]
+                            .iter()
+                            .map(|name| frame.join(name))
+                            .find(|p| result.directory.join(p).is_file());
+                    }
+                    experiment.add(record);
+
                     self.message =
                         format!("Saved {}", result.directory.join("results.tsv").display());
                     self.results = Some(result);

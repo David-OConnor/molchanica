@@ -178,6 +178,10 @@ pub fn run_prepared(
     fs::write(&request, serde_json::to_vec_pretty(&payload)?)?;
 
     let mut command = coordinator_command(tool)?;
+    if let Some(version) = super::quantum_python::package_version(tool) {
+        crate::project::experiment::record_version(&directory, spec.catalog_slug, &version);
+    }
+
     command
         .arg(slug(tool))
         .arg(&request)

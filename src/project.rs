@@ -1,6 +1,7 @@
 //! A set of molecules opened, and state associated them. These represent a multiple-molecule
 //! session which can be saved and restored. Retains all molecule conformations, settings, etc.
 
+pub(crate) mod experiment;
 pub(crate) mod qc;
 
 use std::{
@@ -61,6 +62,7 @@ const ACTIVE_SITE_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x08";
 const CONFORMER_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x09";
 const TOPOLOGY_PICKER_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x0a";
 const SURFACE_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x0b";
+const EXPERIMENT_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x0c";
 const TOPOLOGY_KIND: u8 = 6;
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -1382,6 +1384,69 @@ struct SavedProject {
     active: Option<(u8, usize)>,
 }
 
+impl SavedProject {
+    /// Selections and annotations use the molecule path as an object key.
+    fn remap_objects(&mut self, paths: &HashMap<String, String>) {
+        let key = |s: &mut String| {
+            if let Some(new) = paths.get(s) {
+                s.clone_from(new);
+            }
+        };
+        let quoted: Vec<_> = paths
+            .iter()
+            .map(|(from, to)| (expression::quote(from), expression::quote(to)))
+            .collect();
+        let remap_expression = |s: &mut String| {
+            for (from, to) in &quoted {
+                if s.contains(from) {
+                    *s = s.replace(from, to);
+                }
+            }
+        };
+
+        for view in std::iter::once(&mut self.appearance)
+            .chain(self.scenes.iter_mut().filter_map(|s| s.scene.as_mut()))
+        {
+            if let Some(active) = &mut view.active {
+                key(active);
+            }
+            for (id, _, _) in &mut view.objects {
+                key(id);
+            }
+            for id in &mut view.hidden_defaults {
+                key(id);
+            }
+            remap_expression(&mut view.selection);
+            for layer in &mut view.layers {
+                remap_expression(&mut layer.expression);
+                remap_expression(&mut layer.name);
+            }
+            for selection in &mut view.selections {
+                remap_expression(&mut selection.expression);
+            }
+
+            let inspection = &mut view.inspection;
+            for atom in inspection
+                .measurements
+                .iter_mut()
+                .flat_map(|m| &mut m.atoms)
+                .chain(inspection.labels.iter_mut().flat_map(|l| &mut l.atoms))
+            {
+                if !atom.trajectory {
+                    key(&mut atom.object);
+                }
+            }
+            for color in &mut inspection.colors {
+                key(&mut color.object);
+            }
+            for (mut id, colors) in std::mem::take(&mut inspection.solid_colors) {
+                key(&mut id);
+                inspection.solid_colors.insert(id, colors);
+            }
+        }
+    }
+}
+
 fn active_site(mol: &MolGenericRef<'_>) -> Vec<usize> {
     let MolGenericRef::Peptide(p) = mol else {
         return Vec::new();
@@ -1397,6 +1462,7 @@ fn active_site(mol: &MolGenericRef<'_>) -> Vec<usize> {
 
 /// Saves, and sets this as the open project.
 pub fn save(state: &mut State, scene: &Scene, path: &Path) -> io::Result<()> {
+    state.ui.tool_windows.collect_runs(&mut state.experiment);
     state.project = Some(write_snapshot(state, scene, path)?);
     record_history(state, path);
 
@@ -1405,9 +1471,39 @@ pub fn save(state: &mut State, scene: &Scene, path: &Path) -> io::Result<()> {
 
 /// Write a project without switching scenes or changing recent files.
 pub(crate) fn write_snapshot(state: &State, scene: &Scene, path: &Path) -> io::Result<Project> {
+    let temporary = path.with_file_name(format!(".molchanica-{:016x}.tmp", rand::random::<u64>()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let result = (|| {
+        let name = encode_snapshot(state, scene, &mut file, None)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)?;
+
+        Ok(Project {
+            name,
+            path: path.to_owned(),
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+
+    result
+}
+
+fn encode_snapshot(
+    state: &State,
+    scene: &Scene,
+    mut file: impl Write,
+    portable: Option<&[experiment::Run]>,
+) -> io::Result<String> {
     if state.volatile.operating_mode != OperatingMode::Primary {
         return Err(invalid("Finish molecule editing before saving a project"));
     }
+
     let viewer = &state.volatile.md_local.viewer;
     let mut parameters = Vec::new();
     for (name, params) in &state.mol_specific_params {
@@ -1419,7 +1515,7 @@ pub(crate) fn write_snapshot(state: &State, scene: &Scene, path: &Path) -> io::R
     // Per molecule saved: indices of its active-site residues.
     let active_sites: Vec<Vec<usize>> = objects.iter().map(|(_, _, m)| active_site(m)).collect();
 
-    let project = SavedProject {
+    let mut project = SavedProject {
         sequences: state.sequences.iter().map(SavedSequence::capture).collect(),
         parameters,
         molecules: objects
@@ -1433,9 +1529,46 @@ pub(crate) fn write_snapshot(state: &State, scene: &Scene, path: &Path) -> io::R
         mol_sets: viewer.mol_sets.iter().map(MolSet::capture).collect(),
         active: state.volatile.active_mol.map(|(k, i)| (kind_byte(k), i)),
     };
+    let mut originals = HashMap::new();
+    let mut paths = HashMap::new();
+    for (i, mol) in project.molecules.iter_mut().enumerate() {
+        let common = &mut mol.common;
+        let source = common
+            .path
+            .as_ref()
+            .and_then(|path| state.experiment.originals.get(path));
+        if portable.is_some()
+            && let Some(old) = common.path.take()
+        {
+            common.path = source.map(|_| experiment::archive::original_path(i, &old));
+            let new = common
+                .path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| common.ident.clone());
+            paths.insert(old.to_string_lossy().into_owned(), new);
+        }
+
+        if let (Some(path), Some(bytes)) = (&common.path, source) {
+            originals.insert(path.clone(), bytes.clone());
+        }
+    }
+    if portable.is_some() {
+        project.remap_objects(&paths);
+        for seq in &mut project.sequences {
+            seq.path = None;
+        }
+        for set in &mut project.mol_sets {
+            for (_, mol, _) in &mut set.mols {
+                mol.path = None;
+            }
+        }
+    }
+    let runs = portable.unwrap_or(&state.experiment.runs);
+    let has_experiment = portable.is_some() || !runs.is_empty() || !originals.is_empty();
     let cfg = bincode::config::standard();
     let mut bytes = bincode::encode_to_vec(project, cfg).map_err(invalid)?;
-    let volumes: Vec<_> = state.volumes.saved().collect();
+    let mut volumes: Vec<_> = state.volumes.saved().collect();
     let names = (
         state.volumes.names(),
         state
@@ -1444,7 +1577,7 @@ pub(crate) fn write_snapshot(state: &State, scene: &Scene, path: &Path) -> io::R
             .map(|item| item.name.clone())
             .collect::<Vec<_>>(),
     );
-    let maps = state
+    let mut maps = state
         .density_maps
         .items
         .iter()
@@ -1453,8 +1586,34 @@ pub(crate) fn write_snapshot(state: &State, scene: &Scene, path: &Path) -> io::R
     let orbitals: Vec<_> = state
         .wavefunctions
         .iter()
-        .map(|item| (&item.path, item.source.as_ref()))
+        .enumerate()
+        .map(|(i, item)| {
+            let path = if portable.is_some() {
+                experiment::archive::wavefunction_path(i).into()
+            } else {
+                item.path.clone()
+            };
+
+            (path, item.source.as_ref())
+        })
         .collect();
+    if portable.is_some() {
+        for map in &mut maps {
+            map.path = None;
+        }
+        for volume in &mut volumes {
+            // A wavefunction and its orbital preview share a path.
+            volume.path = match state
+                .wavefunctions
+                .iter()
+                .position(|w| w.path == volume.path)
+            {
+                Some(i) => orbitals[i].0.clone(),
+                None => volume.path.file_name().unwrap_or_default().into(),
+            };
+        }
+    }
+
     let meta = SavedMeta {
         name: state
             .project
@@ -1492,44 +1651,38 @@ pub(crate) fn write_snapshot(state: &State, scene: &Scene, path: &Path) -> io::R
         sets.push(String::from_utf8(data).map_err(invalid)?);
     }
     let surfaces = state.volumes.surfaces(&state.wavefunctions);
-    let magic = if sets.is_empty() && surfaces.is_empty() {
+    let magic = if !has_experiment && sets.is_empty() && surfaces.is_empty() {
         ACTIVE_SITE_MAGIC
     } else {
         bytes.extend(bincode::encode_to_vec(sets, cfg).map_err(invalid)?);
         bytes
             .extend(bincode::encode_to_vec(&state.ui.mol_picker.topologies, cfg).map_err(invalid)?);
-        if surfaces.is_empty() {
+        if !has_experiment && surfaces.is_empty() {
             TOPOLOGY_PICKER_MAGIC
         } else {
             bytes.extend(bincode::encode_to_vec(surfaces, cfg).map_err(invalid)?);
-            SURFACE_MAGIC
+            if has_experiment {
+                bytes.extend(
+                    bincode::encode_to_vec((portable.is_some(), originals, runs), cfg)
+                        .map_err(invalid)?,
+                );
+                EXPERIMENT_MAGIC
+            } else {
+                SURFACE_MAGIC
+            }
         }
     };
 
     if bytes.len() as u64 > MAX_BYTES {
         return Err(invalid("Project exceeds 1 GiB"));
     }
-    let temporary = path.with_file_name(format!(".molchanica-{:016x}.tmp", rand::random::<u64>()));
-    let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        file.write_all(magic)?;
-        let mut encoder = GzEncoder::new(file, Compression::default());
-        encoder.write_all(&bytes)?;
-        encoder.finish()?.sync_all()?;
-        fs::rename(&temporary, path)
-    })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
 
-    Ok(Project {
-        name: meta.name,
-        path: path.to_owned(),
-    })
+    file.write_all(magic)?;
+    let mut encoder = GzEncoder::new(file, Compression::default());
+    encoder.write_all(&bytes)?;
+    encoder.finish()?;
+
+    Ok(meta.name)
 }
 
 /// Adds the project to recent files, to reopen at startup. Items it holds or replaced won't also
@@ -1567,6 +1720,7 @@ pub fn load(
 
 /// A project read and validated, but not applied. Built off the UI thread at startup.
 pub(crate) struct Loaded {
+    experiment: experiment::Experiment,
     conformer_sets: Vec<MoleculeSmallTopology>,
     topology_picker: TopologyPicker,
     mols: RestoredMols,
@@ -1615,6 +1769,7 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
         CONFORMER_MAGIC,
         TOPOLOGY_PICKER_MAGIC,
         SURFACE_MAGIC,
+        EXPERIMENT_MAGIC,
     ]
     .contains(&magic.as_slice())
     {
@@ -1627,12 +1782,13 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(invalid("Project exceeds 1 GiB"));
     }
-    let (project, read): (SavedProject, usize) = bincode::decode_from_slice(
+    let (mut project, read): (SavedProject, usize) = bincode::decode_from_slice(
         &bytes,
         bincode::config::standard().with_limit::<1073741824>(),
     )
     .map_err(invalid)?;
-    let has_picker = magic == TOPOLOGY_PICKER_MAGIC || magic == SURFACE_MAGIC;
+    let has_surfaces = magic == SURFACE_MAGIC || magic == EXPERIMENT_MAGIC;
+    let has_picker = magic == TOPOLOGY_PICKER_MAGIC || has_surfaces;
     let has_conformers = magic == CONFORMER_MAGIC || has_picker;
     let has_active_site = magic == ACTIVE_SITE_MAGIC || has_conformers;
     let has_meta = magic == META_MAGIC || has_active_site;
@@ -1640,7 +1796,7 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
     let has_orbitals = magic == ORBITAL_MAGIC || named;
     let has_density = magic == DENSITY_MAGIC || has_orbitals;
 
-    let ((volumes, active_volume), volume_bytes): (
+    let ((mut volumes, active_volume), volume_bytes): (
         (Vec<crate::volume::SavedVolume>, Option<usize>),
         _,
     ) = if magic == VOLUME_MAGIC || has_density {
@@ -1750,25 +1906,75 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
         Default::default()
     };
     let offset = offset + picker_bytes;
-    let mut volumes = crate::volume::Volumes::restore(volumes, volume_names, active_volume)?;
-    let surface_bytes = if magic == SURFACE_MAGIC {
-        let (surfaces, consumed) = bincode::decode_from_slice(
+    let (surfaces, surface_bytes): (Vec<crate::volume::SavedSurface>, _) = if has_surfaces {
+        bincode::decode_from_slice(
             &bytes[offset..],
             bincode::config::standard().with_limit::<1073741824>(),
         )
-        .map_err(invalid)?;
-        volumes.restore_surfaces(surfaces, &mut wavefunctions)?;
-
-        consumed
+        .map_err(invalid)?
     } else {
-        0
+        Default::default()
     };
 
-    if offset + surface_bytes != bytes.len() {
+    let offset = offset + surface_bytes;
+    let (experiment, used) = if magic == EXPERIMENT_MAGIC {
+        let ((portable, mut data), used): ((bool, experiment::Experiment), _) =
+            bincode::decode_from_slice(
+                &bytes[offset..],
+                bincode::config::standard().with_limit::<1073741824>(),
+            )
+            .map_err(invalid)?;
+        if portable {
+            let root = std::path::absolute(path)?
+                .parent()
+                .ok_or_else(|| invalid("Missing experiment folder"))?
+                .to_owned();
+            for run in &mut data.runs {
+                run.directory = experiment::resolve(&root, &run.directory)?;
+            }
+            for volume in &mut volumes {
+                if volume.path.starts_with("results") {
+                    volume.path = experiment::resolve(&root, &volume.path)?;
+                }
+            }
+            for item in &mut wavefunctions {
+                item.path = experiment::resolve(&root, &item.path)?;
+            }
+
+            let mut paths = HashMap::new();
+            for molecule in &mut project.molecules {
+                if let Some(input) = &mut molecule.common.path {
+                    let full = experiment::resolve(&root, input)?;
+                    paths.insert(
+                        input.to_string_lossy().into_owned(),
+                        full.to_string_lossy().into_owned(),
+                    );
+                    let source = data
+                        .originals
+                        .remove(input)
+                        .ok_or_else(|| invalid("Missing experiment input"))?;
+                    data.originals.insert(full.clone(), source);
+                    *input = full;
+                }
+            }
+            project.remap_objects(&paths);
+        }
+
+        (data, used)
+    } else {
+        Default::default()
+    };
+
+    if offset + used != bytes.len() {
         return Err(invalid("Trailing project data"));
     }
     if active_sites.len() != project.molecules.len() {
         return Err(invalid("Invalid active-site residues"));
+    }
+
+    let mut volumes = crate::volume::Volumes::restore(volumes, volume_names, active_volume)?;
+    if magic == SURFACE_MAGIC || !surfaces.is_empty() {
+        volumes.restore_surfaces(surfaces, &mut wavefunctions)?;
     }
 
     for (item, name) in wavefunctions.iter_mut().zip(wavefunction_names) {
@@ -1860,6 +2066,7 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
     });
 
     Ok(Loaded {
+        experiment,
         mols: restored,
         conformer_sets,
         topology_picker,
@@ -1989,6 +2196,7 @@ pub(crate) fn apply(
     path: &Path,
 ) {
     let Loaded {
+        experiment,
         mols: restored,
         conformer_sets,
         topology_picker,
@@ -2006,6 +2214,10 @@ pub(crate) fn apply(
         meta,
     } = project;
 
+    state.experiment = experiment;
+    state.ui.project_table = Default::default();
+    state.ui.tool_windows.clear_project_runs();
+    state.ui.experiment_export.reset();
     state.peptides = restored.peptides;
     state.ligands = restored.ligands;
     state.ui.binding.reset_inputs();
@@ -2168,6 +2380,10 @@ pub fn close(
     }
 
     state.mol_specific_params.clear();
+    state.experiment = Default::default();
+    state.ui.project_table = Default::default();
+    state.ui.tool_windows.clear_project_runs();
+    state.ui.experiment_export.reset();
     state
         .volatile
         .md_local

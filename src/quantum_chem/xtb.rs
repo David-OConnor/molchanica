@@ -55,6 +55,7 @@ struct PreparedInput {
 
 /// Completed xTB trajectory with timing, frame selection and molecule data for playback.
 struct RunResult {
+    backend: MdBackend,
     output: XtbOutput,
     mols: ViewerMols,
     peptide_atoms: HashSet<(usize, usize)>,
@@ -299,6 +300,11 @@ pub fn launch_md(state: &mut State) {
                 }
 
                 RunResult {
+                    backend: if method == XtbMdMethod::Gxtb {
+                        MdBackend::Gxtb
+                    } else {
+                        MdBackend::xTb
+                    },
                     output,
                     mols: prepared.mols,
                     peptide_atoms: prepared.peptide_atoms,
@@ -419,6 +425,11 @@ pub fn poll_md(state: &mut State, scene: &mut Scene, updates: &mut EngineUpdates
     trajectory.source_frame_step = load.step;
     trajectory.ui_active = true;
     trajectory.run_mol_set_path = Some(run_path);
+    state.experiment.add_md(
+        &result.output.directory,
+        result.backend,
+        trajectory.display_name.clone(),
+    );
     state.trajectories.push(trajectory);
     state.volatile.md_local.replace_snaps(snaps);
     reset_camera(state, scene, updates, VIEW_DIR_FRONT);

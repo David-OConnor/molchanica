@@ -112,6 +112,7 @@ impl BindingUi {
     }
 
     pub(crate) fn reset_inputs(&mut self) {
+        self.runner.clear_project_runs();
         self.protein = Choice::Initial;
         self.ligand = Choice::Initial;
         self.chains.clear();
@@ -124,6 +125,7 @@ impl BindingUi {
 pub fn poll(state: &mut State, ui: &Ui) {
     let editor = &mut state.ui.binding;
     editor.runner.poll();
+    editor.runner.collect_runs(&mut state.experiment);
     if let Some(receiver) = &editor.pending {
         match receiver.try_recv() {
             Ok(result) => {
