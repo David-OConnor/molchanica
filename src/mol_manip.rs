@@ -289,13 +289,14 @@ impl Axis {
     }
 }
 
-/// Allows movement to be in any axis, or restricted to an axis, or plane. Axis
-/// is generally for rotation, and plane for movement.
+/// Determination if manipulation to be unrestricted, or restricted to an axis, or plane.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum Constraint {
     #[default]
     Free,
+    /// For rotation or movement. (Movement along an axis; rotation around one)
     Axis(Axis),
+    /// A fixed plane to move an object through.
     Plane(Axis),
 }
 
