@@ -472,8 +472,7 @@ impl Window {
             {
                 self.protein = i;
                 let p = &state.peptides[i];
-                let ids = crate::quantum_chem::orca::qmmm::visible_indices(&p.common, Some(p))
-                    .collect::<Vec<_>>();
+                let ids = super::hetero::indices(p, &settings).collect::<Vec<_>>();
                 let list = crate::quantum_chem::pocket::residues(p, &ids, &[]);
                 changed_qm = settings.quantum.iter().any(|key| {
                     list.iter().find(|res| &res.key == key).map(|res| &res.name)

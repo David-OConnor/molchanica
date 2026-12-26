@@ -128,17 +128,20 @@ pub(crate) struct Settings {
     pub legacy_dft: Option<bool>,
     #[serde(default, skip_serializing_if = "Method::is_empty")]
     pub method: Method,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub included_hetero: BTreeSet<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             changes: Vec::new(),
-            shell: Shell::Union,
+            shell: Shell::Marked,
             radius: 5.,
             include: BTreeSet::new(),
             exclude: BTreeSet::new(),
             quantum: BTreeSet::new(),
+            included_hetero: BTreeSet::new(),
             charge: 0,
             ligand_charge: 0,
             multiplicity: 1,

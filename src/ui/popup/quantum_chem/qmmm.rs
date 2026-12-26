@@ -17,16 +17,21 @@ use crate::{
 pub(super) fn prepare(state: &State, from: GeometryFrom) -> Result<Arc<str>, String> {
     let mols = geometry_mols(state, from)
         .into_iter()
-        .map(|(kind, i, _)| state.get_mol(kind, i))
+        .map(|entry @ (kind, i, _)| {
+            let mol = state.get_mol(kind, i)?;
+            let ids = visible_indices(state, entry).collect::<Vec<_>>();
+
+            Some((mol, ids))
+        })
         .collect::<Option<Vec<_>>>()
         .ok_or("Missing input molecule.")?;
 
     prepare_molecules(state, mols.into_iter())
 }
 
-pub(super) fn prepare_molecules<'a>(
+pub(super) fn prepare_molecules<'a, I: AsRef<[usize]>>(
     state: &State,
-    mols: impl Iterator<Item = MolGenericRef<'a>>,
+    mols: impl Iterator<Item = (MolGenericRef<'a>, I)>,
 ) -> Result<Arc<str>, String> {
     let set = state.selected_force_field();
     if set.family != ForceFieldFamily::Amber {
@@ -39,7 +44,7 @@ pub(super) fn prepare_molecules<'a>(
     let mut torsions = String::new();
     let mut offset = 0;
 
-    for entry in mols {
+    for (entry, ids) in mols {
         let (ff_mol_type, peptide) = match &entry {
             MolGenericRef::Peptide(p) => (FfMolType::Peptide, Some(*p)),
             MolGenericRef::Small(_) => (FfMolType::SmallOrganic, None),
@@ -51,7 +56,7 @@ pub(super) fn prepare_molecules<'a>(
         };
 
         let mol = entry.common();
-        let ids: Vec<_> = crate::quantum_chem::orca::qmmm::visible_indices(mol, peptide).collect();
+        let ids = ids.as_ref();
         if ids.is_empty() {
             continue;
         }
@@ -61,7 +66,18 @@ pub(super) fn prepare_molecules<'a>(
             ff_mol_type,
             bonds: crate::md::filter_peptide_bonds(mol, &input_atoms),
             atoms: input_atoms,
-            residues: peptide.map(|p| crate::md::PeptideMdResidues::new(p).residues),
+            residues: peptide.map(|p| {
+                let mut included = vec![false; mol.atoms.len()];
+                for &i in ids {
+                    included[i] = true;
+                }
+
+                p.residues
+                    .iter()
+                    .filter(|r| r.atoms.iter().all(|&i| included[i]))
+                    .map(|r| r.to_generic())
+                    .collect()
+            }),
             mol_specific_params: state.mol_specific_params.get(&mol.ident).cloned(),
             ..Default::default()
         };

@@ -1,18 +1,14 @@
 //! Choose the assembly and place reactants before taking the QC snapshot.
 
-use std::sync::Arc;
-
 use bio_files::ResidueType;
 use egui::{Button, ComboBox, PopupCloseBehavior, RichText, TextEdit, Ui};
 use graphics::{EngineUpdates, Scene};
-use mol_defs::molecules::{Atom, MolType, MoleculeGeneric, peptide::MoleculePeptide};
+use mol_defs::molecules::{Atom, MolType, peptide::MoleculePeptide};
 use na_seq::Element;
 
 use super::{Window, mol_name, section_header};
 use crate::{
     drawing::peptide::PointGrid,
-    project::qc,
-    quantum_chem::orca::qmmm,
     state::State,
     ui::{
         COLOR_ACTION, COLOR_ACTIVE, COLOR_AMBER,
@@ -92,14 +88,13 @@ fn reference_filter(p: &MoleculePeptide) -> impl FnMut(&Target) -> bool + '_ {
     }
 }
 
-/// Tracks the reactant being placed, its target and any targets omitted from the assembly.
+/// Tracks the reactant being placed and its target.
 #[derive(Default)]
 pub(super) struct Placement {
     pub(super) slot: usize,
     pub(super) target: Option<Target>,
     pub(super) placed: bool,
     search: String,
-    pub(super) omitted: Vec<Target>,
 }
 
 fn ligand_name(state: &State, i: usize) -> String {
@@ -235,7 +230,10 @@ impl Window {
             self.settings.include.clear();
             self.settings.exclude.clear();
             self.settings.quantum.clear();
+            self.settings.included_hetero.clear();
+            self.hetero_search.clear();
             self.manual_electronic.qm = false;
+            self.catalytic.search.clear();
             self.filter.clear();
             self.seed = None;
         }
@@ -356,6 +354,8 @@ impl Window {
         }
 
         let p = &state.peptides[self.protein];
+        self.hetero_controls(p, ui);
+
         let visible = has_visible_protein(p);
         if !visible {
             self.placement.target = None;
@@ -371,6 +371,7 @@ impl Window {
                 redraw,
                 ui,
             );
+            self.reference_control(&state.peptides[self.protein], ui);
             self.steric_controls(state, scene, updates, redraw, ui);
         }
 
@@ -397,56 +398,6 @@ impl Placement {
     pub(super) fn clear_target(&mut self) {
         self.target = None;
         self.search.clear();
-    }
-
-    pub(super) fn omits(&self, index: usize) -> bool {
-        self.omitted.iter().any(|t| t.residue == Some(index))
-    }
-
-    pub(super) fn review_omissions(&self, ui: &mut Ui) {
-        for t in &self.omitted {
-            ui.label(format!("Reference omitted from QM/MM   {}", t.label));
-        }
-    }
-
-    /// Remove isolated references only from the newly captured protein.
-    pub(super) fn omit_references(&self, inputs: &mut qc::Inputs) -> Result<(), String> {
-        if self.omitted.is_empty() {
-            return Ok(());
-        }
-
-        let source = Arc::get_mut(inputs)
-            .and_then(|s| s.first_mut())
-            .ok_or("Missing protein snapshot.")?;
-        let MoleculeGeneric::Peptide(p) = &mut source.molecule else {
-            return Err("Choose a protein with visible atoms.".into());
-        };
-
-        let mut indices: Vec<_> = self.omitted.iter().filter_map(|t| t.residue).collect();
-        indices.sort_unstable();
-        for i in indices.into_iter().rev() {
-            let res = p
-                .residues
-                .get(i)
-                .ok_or("Choose the placement reference again.")?;
-            if !p.is_ligand_res(i)
-                || p.het_group(i).map_err(|e| e.to_string())? != [i]
-                || p.common
-                    .bonds
-                    .iter()
-                    .any(|b| res.atoms.contains(&b.atom_0) != res.atoms.contains(&b.atom_1))
-            {
-                return Err(
-                    "Only isolated hetero residues can be omitted. Check the bonds.".into(),
-                );
-            }
-
-            p.remove_het_residue(i).map_err(|e| e.to_string())?;
-        }
-
-        source.indices = qmmm::visible_indices(&p.common, Some(p)).collect();
-
-        Ok(())
     }
 
     fn reference_picker(
@@ -521,7 +472,6 @@ impl Placement {
         ui: &mut Ui,
     ) {
         let choices = move_to::pocket_targets(state, protein, ligands);
-        self.omitted.retain(|t| choices.contains(t));
 
         ui.horizontal_wrapped(|ui| {
             if ligands.len() > 1 {
@@ -597,44 +547,6 @@ impl Placement {
                     Err(error) => handle_err(&mut state.ui, error),
                 }
             }
-        });
-
-        let p = &state.peptides[protein];
-        if let Some(t) = &self.target
-            && let Some(r) = t.residue
-            && p.is_ligand_res(r)
-            && !self.omits(r)
-        {
-            ui.horizontal_wrapped(|ui| {
-                let hidden = p.residues[r].atoms.iter().all(|&i| {
-                    p.common.atoms[i]
-                        .chain
-                        .and_then(|c| p.chains.get(c))
-                        .is_some_and(|c| !c.visible)
-                });
-                if hidden {
-                    ui.weak("The reference chain is hidden and already excluded from QM/MM.");
-                    return;
-                }
-
-                if ui
-                    .button("Omit reference from QM/MM")
-                    .on_hover_text(
-                        "Keep the reference in the scene but leave it out of the calculation.",
-                    )
-                    .clicked()
-                {
-                    self.omitted.push(t.clone());
-                }
-                ui.weak("Omit a placeholder if the ligand replaces it.");
-            });
-        }
-        self.omitted.retain(|t| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("Omitted from QM/MM   {}", t.label));
-                !ui.small_button("Restore").clicked()
-            })
-            .inner
         });
     }
 }

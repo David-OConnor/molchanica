@@ -60,7 +60,7 @@ pub(in crate::ui) fn res_chain_id<'a>(mol: &'a MoleculePeptide, res: &Residue) -
 /// Each whitespace-separated term must match the name, serial number, or chain ID. "chain" limits
 /// the next term to the chain ID. "ser42", "ser 42" or "s42" match that residue exactly. `query`
 /// must be lowercase.
-fn res_matches_search(query: &str, res: &Residue, chain: &str) -> bool {
+pub(super) fn res_matches_search(query: &str, res: &Residue, chain: &str) -> bool {
     let name = if res.res_type == ResidueType::AminoAcid(AminoAcid::Cit) {
         "cit (x) cir citrulline".to_owned()
     } else {

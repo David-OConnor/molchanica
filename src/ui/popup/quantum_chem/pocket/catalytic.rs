@@ -2,11 +2,11 @@
 
 use std::collections::BTreeSet;
 
-use egui::{Button, DragValue, RichText, ScrollArea, TextWrapMode, Ui};
-use mol_defs::molecules::{MolType, peptide::MoleculePeptide};
+use egui::{Button, DragValue, RichText, ScrollArea, TextEdit, TextWrapMode, Ui};
+use mol_defs::molecules::peptide::MoleculePeptide;
 use na_seq::Element;
 
-use super::{Window, regions::RegionData, section_header};
+use super::{Window, hetero, regions::RegionData, section_header};
 use crate::{
     quantum_chem::pocket::{self, Residue},
     reactions::{Entry, McsaEntry, Query, ReactionsState, mcsa_residue_matches},
@@ -15,15 +15,16 @@ use crate::{
         COLOR_ACTION, COLOR_ACTIVE, COLOR_AMBER, COLOR_REMOVE,
         misc::active_color,
         popup::{
-            quantum_chem::visible_indices,
+            protein_res_management::{res_chain_id, res_matches_search},
             reactions::{McsaFilter, mcsa_results, nearest_copy},
         },
     },
     util::RedrawFlags,
 };
 
-/// Distance filters and M-CSA search used to review potential catalytic residues.
+/// Residue search, distance filters and M-CSA lookup.
 pub(super) struct Controls {
+    pub(super) search: String,
     nearby: bool,
     side_cutoff: f64,
     mcsa_cutoff: f64,
@@ -33,6 +34,7 @@ pub(super) struct Controls {
 impl Default for Controls {
     fn default() -> Self {
         Self {
+            search: String::new(),
             nearby: false,
             side_cutoff: 4.,
             mcsa_cutoff: 8.,
@@ -110,13 +112,7 @@ impl Window {
         }
 
         // Omit before numbering so the ORCA preview uses the prepared atom order.
-        let ids = visible_indices(state, (MolType::Peptide, self.protein, &p.common))
-            .filter(|&i| {
-                !p.common.atoms[i]
-                    .residue
-                    .is_some_and(|r| self.placement.omits(r))
-            })
-            .collect::<Vec<_>>();
+        let ids = hetero::indices(p, &self.settings).collect::<Vec<_>>();
         let mut data = RegionData {
             list: pocket::residues(p, &ids, &ligand_atoms),
             indices: ids,
@@ -153,10 +149,27 @@ impl Window {
 
         let p = &mut state.peptides[self.protein];
         ui.horizontal_wrapped(|ui| {
-            let label = if controls.nearby {
-                RichText::new("Hide nearby residues").color(COLOR_REMOVE)
-            } else {
-                RichText::new("Find nearby residues")
+            let search = ui
+                .add(
+                    TextEdit::singleline(&mut controls.search)
+                        .hint_text("Search residues (Arg, 42, Arg 90)")
+                        .desired_width(200.),
+                )
+                .on_hover_text(
+                    "A number alone matches that residue number exactly. Try 42, R90 or Arg 90 chain B.",
+                );
+            if !controls.search.is_empty() && ui.small_button("Clear").clicked() {
+                controls.search.clear();
+                search.request_focus();
+            }
+
+            let nearby = controls.nearby && pose.is_ok();
+            let searching = !controls.search.trim().is_empty();
+            let label = match (nearby, searching) {
+                (true, false) => RichText::new("Hide nearby residues").color(COLOR_REMOVE),
+                (false, false) => RichText::new("Find nearby residues"),
+                (true, true) => RichText::new("Search all visible residues"),
+                (false, true) => RichText::new("Limit to nearby residues"),
             };
             if ui
                 .add_enabled(pose.is_ok(), Button::new(label))
@@ -177,14 +190,8 @@ impl Window {
             );
         });
 
-        if controls.nearby && pose.is_ok() {
-            let mut contacts: Vec<_> = list
-                .iter()
-                .filter(|r| distances[r.index].is_some() && r.side_distance <= controls.side_cutoff)
-                .collect();
-            contacts.sort_by(|a, b| a.side_distance.total_cmp(&b.side_distance));
-            nearby_rows(p, &contacts, redraw, ui);
-        }
+        let cutoff = (controls.nearby && pose.is_ok()).then_some(controls.side_cutoff);
+        candidate_rows(p, list, &controls.search, cutoff, redraw, ui);
 
         controls.mcsa(
             p,
@@ -220,19 +227,47 @@ impl Window {
     }
 }
 
-fn nearby_rows(
+fn candidate_rows(
     p: &mut MoleculePeptide,
-    contacts: &[&Residue],
+    list: &[Residue],
+    search: &str,
+    cutoff: Option<f64>,
     redraw: &mut RedrawFlags,
     ui: &mut Ui,
 ) {
-    if contacts.is_empty() {
-        ui.weak("No side-chain contacts. Check the ligand pose, visible chains and cutoff.");
+    let search = search.trim().to_lowercase();
+    if cutoff.is_none() && search.is_empty() {
         return;
     }
 
+    let serial = search.parse::<u32>().ok();
+    let mut candidates: Vec<_> = list
+        .iter()
+        .filter(|r| r.protein && cutoff.is_none_or(|d| r.side_distance <= d))
+        .filter(|r| {
+            let res = &p.residues[r.index];
+            if let Some(sn) = serial {
+                return res.serial_number == sn;
+            }
+
+            search.is_empty() || res_matches_search(&search, res, res_chain_id(p, res))
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        ui.weak(if search.is_empty() {
+            "No side-chain contacts. Check the ligand pose, visible chains and cutoff."
+        } else if cutoff.is_some() {
+            "No matching residues within the side-chain cutoff."
+        } else {
+            "No matching residues on visible chains."
+        });
+        return;
+    }
+
+    candidates.sort_by(|a, b| a.side_distance.total_cmp(&b.side_distance));
     ui.horizontal_wrapped(|ui| {
-        let count = contacts.len();
+        let count = candidates.len();
         let noun = if count == 1 {
             "candidate"
         } else {
@@ -240,21 +275,28 @@ fn nearby_rows(
         };
         ui.label(format!("{count} {noun}"));
 
-        let can_add = contacts.iter().any(|r| !p.residues[r.index].active_site);
+        let can_add = candidates.iter().any(|r| !p.residues[r.index].active_site);
+        let label = if search.is_empty() {
+            "Add nearby to active site"
+        } else {
+            "Add matches to active site"
+        };
         if ui
             .add_enabled(
                 can_add,
-                Button::new(RichText::new("Add nearby to active site").color(COLOR_ACTION)),
+                Button::new(RichText::new(label).color(COLOR_ACTION)),
             )
             .clicked()
         {
-            for r in contacts {
+            for r in &candidates {
                 p.residues[r.index].active_site = true;
             }
             redraw.peptide = true;
         }
 
-        ui.weak("Proximity alone cannot establish a catalytic role.");
+        if cutoff.is_some() {
+            ui.weak("Proximity alone cannot establish a catalytic role.");
+        }
     });
 
     ScrollArea::vertical()
@@ -262,9 +304,13 @@ fn nearby_rows(
         .max_height(140.)
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for r in contacts {
+                for r in candidates {
                     let active = &mut p.residues[r.index].active_site;
-                    let label = format!("{}   {:.2} Å", r.name, r.side_distance);
+                    let label = if r.side_distance.is_finite() {
+                        format!("{}   {:.2} Å", r.name, r.side_distance)
+                    } else {
+                        r.name.clone()
+                    };
                     let button = Button::new(RichText::new(label).color(active_color(*active)))
                         .wrap_mode(TextWrapMode::Extend);
                     let hint = if *active {
