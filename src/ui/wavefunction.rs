@@ -11,7 +11,7 @@ use crate::{
     file_io::FileDialogs,
     state::State,
     ui::{
-        COLOR_ACTION,
+        COLOR_ACTION, COLOR_ACTIVE,
         sidebar::mol_picker::{RowInfo, RowPart, picker_row, row_drop},
     },
     util::{RedrawFlags, handle_err, handle_success},
@@ -270,9 +270,14 @@ fn browse(item: &mut Item, ui: &mut Ui) {
             direction = 1;
         }
         for (label, target) in [("HOMO", spin.homo), ("LUMO", spin.lumo)] {
-            if let Some(i) = target
-                && ui.button(label).clicked()
-            {
+            let Some(i) = target else { continue };
+
+            let mut text = RichText::new(label);
+            if index == i {
+                text = text.color(COLOR_ACTIVE);
+            }
+
+            if ui.button(text).clicked() {
                 index = i;
                 filter = Filter::default();
                 item.reveal = true;

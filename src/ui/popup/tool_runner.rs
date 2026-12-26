@@ -53,7 +53,7 @@ use crate::{
     },
     project::qc,
     quantum_chem::{
-        input_geometry, pocket,
+        input_geometry, orca, pocket,
         runs::{self, MolTarget, RecentRun, SavedInput},
         vibrations,
         xtb_qc::XtbProgram,
@@ -320,6 +320,12 @@ pub(in crate::ui) fn poll_quantum_chem(
     state.ui.tool_windows.optimizing_ligand = None;
 
     match quick {
+        QuickFinish::Orbitals(path) => {
+            let name = state.ui.tool_windows.quantum_chem().run_name(&path);
+            if let Err(error) = open_wavefunction(state, &path, name) {
+                handle_err(&mut state.ui, error.to_string());
+            }
+        }
         QuickFinish::Density(result) => match result.and_then(|path| {
             let name = state.ui.tool_windows.quantum_chem().run_name(&path);
             wavefunction::open(state, &path, name, false)
@@ -336,7 +342,15 @@ pub(in crate::ui) fn poll_quantum_chem(
     }
 }
 
-/// Draw one tool window's contents, loading any structure the user picks from its results.
+fn open_wavefunction(state: &mut State, path: &Path, name: Option<String>) -> io::Result<()> {
+    let i = wavefunction::open(state, path, name, true)?;
+    let msg = format!("Loaded wavefunction: {}", state.wavefunctions[i].title());
+    handle_success(&mut state.ui, msg);
+
+    Ok(())
+}
+
+/// Draw the tool window and load the selected output.
 pub(in crate::ui) fn tool_window(
     state: &mut State,
     kind: ToolWindowKind,
@@ -386,12 +400,14 @@ pub(in crate::ui) fn tool_window(
         return;
     };
 
+    if kind == ToolWindowKind::QuantumChemistry && path.ends_with(orca::GBW) {
+        window.export_orbitals(&path, computations, ui);
+        return;
+    }
+
     let name = window.run_name(&path);
     let result = if bio_files::molden::is_molden(&path) {
-        wavefunction::open(state, &path, name, true).map(|i| {
-            let msg = format!("Loaded wavefunction: {}", state.wavefunctions[i].title());
-            handle_success(&mut state.ui, msg);
-        })
+        open_wavefunction(state, &path, name)
     } else if let Some(name) = name.filter(|_| crate::volume::is_cube(&path)) {
         let name = format!("{name} {}", cube_label(&path));
         crate::volume::open(state, &path, Some(name.clone()), scene, updates).map(|()| {
@@ -1250,6 +1266,7 @@ enum SequenceTarget {
 
 enum JobResult {
     Run(Result<AdapterResult, String>),
+    Orbitals(usize, Result<PathBuf, String>),
     Pocket(io::Result<Box<crate::quantum_chem::pocket::Report>>),
     Install(Result<(), String>),
     ProjectInput(io::Result<HashMap<String, String>>),
@@ -1258,6 +1275,7 @@ enum JobResult {
 #[derive(Clone, Copy)]
 pub(super) enum JobAction {
     Run,
+    ExportOrbitals,
     QuickDensity,
     /// Optimize, then apply the final geometry to the molecule.
     QuickOpt {
@@ -1269,6 +1287,7 @@ pub(super) enum JobAction {
 
 /// What a quick run leaves to do once it finishes.
 pub(super) enum QuickFinish {
+    Orbitals(PathBuf),
     /// The Molden file to open.
     Density(Result<PathBuf, String>),
     /// The final geometry to apply.
@@ -1280,6 +1299,7 @@ impl JobAction {
     fn label(self) -> &'static str {
         match self {
             Self::Run | Self::QuickDensity | Self::QuickOpt { .. } => "Running",
+            Self::ExportOrbitals => "Loading wavefunction",
             Self::Install => "Installing",
             Self::ProjectInput => "Converting input",
         }
@@ -1638,6 +1658,33 @@ impl ToolWindow {
         self.job_name = name;
     }
 
+    fn export_orbitals(&mut self, gbw: &Path, computations: &Computations, ui: &Ui) {
+        if self.busy() {
+            self.set_error("Wait for the current job to finish before exporting orbitals.".into());
+            return;
+        }
+
+        let index = self.selected_result;
+        let directory = self.results[index].1.directory.clone();
+        let guard = computations.start(
+            ComputationType::QuantumMechanics,
+            "ORCA",
+            Some("Molden export".into()),
+        );
+        let control = RunControl::default();
+        control.set_directory(&directory);
+        self.control = Some(control.clone());
+        self.start_job(ui, JobAction::ExportOrbitals, guard, move || {
+            let export = orca::export_molden(&directory, &control);
+
+            JobResult::Orbitals(
+                index,
+                export.map_err(|error| format!("Orbital export: {error}")),
+            )
+        });
+        self.job_name = self.run_name(gbw);
+    }
+
     pub(super) fn start_pocket(
         &mut self,
         ui: &Ui,
@@ -1696,8 +1743,9 @@ impl ToolWindow {
         };
 
         let quick = match (&result, self.started) {
+            (JobResult::Orbitals(_, Ok(path)), _) => Some(QuickFinish::Orbitals(path.clone())),
             (JobResult::Run(run), Some((_, JobAction::QuickDensity))) => Some(
-                QuickFinish::Density(run.as_ref().map_err(Clone::clone).and_then(molden_file)),
+                QuickFinish::Density(run.as_ref().map_err(Clone::clone).and_then(require_molden)),
             ),
             (JobResult::Run(run), Some((_, JobAction::QuickOpt { editor }))) => {
                 let run = run.as_ref().map_err(Clone::clone);
@@ -1712,6 +1760,12 @@ impl ToolWindow {
 
         let job_name = self.job_name.take();
         match result {
+            JobResult::Orbitals(index, Ok(path)) => {
+                orca::include_molden(&mut self.results[index].1);
+                if let Some(name) = job_name {
+                    self.run_names.push((vec![path], name));
+                }
+            }
             JobResult::Pocket(Ok(report)) => self.pocket.finished(report),
             JobResult::Pocket(Err(error)) => self.error = Some(error.to_string()),
             JobResult::Run(Ok(result)) => {
@@ -1738,7 +1792,9 @@ impl ToolWindow {
                 self.selected_file = first;
                 self.message = Some(message.into());
             }
-            JobResult::Run(Err(error)) | JobResult::Install(Err(error)) => self.error = Some(error),
+            JobResult::Run(Err(error))
+            | JobResult::Orbitals(_, Err(error))
+            | JobResult::Install(Err(error)) => self.error = Some(error),
             JobResult::Install(Ok(())) => self.message = Some("Installation completed.".into()),
             JobResult::ProjectInput(result) => {
                 if let Some(form) = self.forms.get_mut(&self.tool) {
@@ -1884,7 +1940,7 @@ impl ToolWindow {
         });
     }
 
-    /// Draw the window. Returns a result file the user asked to load as a structure.
+    /// Returns the output to load.
     fn draw(
         &mut self,
         kind: ToolWindowKind,
@@ -2800,12 +2856,11 @@ impl ToolWindow {
             Some(index) => index,
             None => match runs::load_result(&directory) {
                 Ok(mut result) => {
-                    if tool == Tool::Orca && result.details["scan_peak"].is_null() {
-                        crate::quantum_chem::orca::read_scan_results(
-                            &result.directory,
-                            "",
-                            &mut result.details,
-                        );
+                    if tool == Tool::Orca {
+                        orca::include_molden(&mut result);
+                        if result.details["scan_peak"].is_null() {
+                            orca::read_scan_results(&result.directory, "", &mut result.details);
+                        }
                     }
 
                     self.results.push((tool, result, None));
@@ -2965,13 +3020,12 @@ impl ToolWindow {
 
     /// Open the selected run's folder or the backend's runs folder.
     pub(super) fn run_folder_btn(&mut self, ui: &mut Ui) {
-        let folder = self
-            .results
-            .get(self.selected_result)
-            .map(|(_, result, _)| result.directory.clone())
-            .or_else(|| runs::folder(self.tool));
+        let (label, folder) = match self.results.get(self.selected_result) {
+            Some((_, result, _)) => ("This run, OS file browser", Some(result.directory.clone())),
+            None => ("Runs, OS file browser", runs::folder(self.tool)),
+        };
         let open = ui
-            .add_enabled(folder.is_some(), Button::new("Runs, OS file browser"))
+            .add_enabled(folder.is_some(), Button::new(label))
             .on_hover_text(
                 folder
                     .as_ref()
@@ -3174,8 +3228,10 @@ impl ToolWindow {
             return None;
         }
 
+        let quantum = self.kind == ToolWindowKind::QuantumChemistry;
+        let mut load = None;
         let previous = self.selected_result;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ComboBox::from_id_salt("tool_result_history")
                 .selected_text(format!(
                     "Result {} · {}",
@@ -3192,8 +3248,27 @@ impl ToolWindow {
                     }
                 });
 
-            if let Some(elapsed) = self.results[self.selected_result].2 {
+            let (tool, result, elapsed) = &self.results[self.selected_result];
+            if let Some(elapsed) = *elapsed {
                 ui.label(format!("Run time {}", duration_label(elapsed)));
+            }
+
+            if quantum && let Some(path) = wavefunction_file(*tool, result) {
+                let gbw = path.ends_with(orca::GBW);
+                let help = if gbw {
+                    "Export the GBW file with orca_2mkl and open the orbital viewer."
+                } else {
+                    "Open this run's Molden file in the orbital viewer."
+                };
+                let button = Button::new(RichText::new("Load wavefunction").color(COLOR_ACTION));
+                if ui
+                    .add_enabled(!gbw || !self.busy(), button)
+                    .on_hover_text(help)
+                    .on_disabled_hover_text("Wait for the current job to finish.")
+                    .clicked()
+                {
+                    load = Some(path.clone());
+                }
             }
         });
         if previous != self.selected_result {
@@ -3219,10 +3294,8 @@ impl ToolWindow {
 
         let bond_orders = match tool {
             Tool::Psi4 => quantum_chem::bond_orders::psi4_ui(result, ui),
-            Tool::Orca | Tool::Hartree => quantum_chem::bond_orders::mayer_ui(&result.details, ui),
-            Tool::Xtb | Tool::Gxtb | Tool::Axtb => {
-                quantum_chem::bond_orders::wiberg_ui(&result.details, ui)
-            }
+            Tool::Orca | Tool::Hartree => quantum_chem::bond_orders::mayer_ui(result, ui),
+            Tool::Xtb | Tool::Gxtb | Tool::Axtb => quantum_chem::bond_orders::wiberg_ui(result, ui),
             _ => None,
         };
         if let Some(request) = bond_orders {
@@ -3269,9 +3342,6 @@ impl ToolWindow {
             boltz_summary_ui(outputs, ui);
             outputs.predicted_contacts(result, ui);
         }
-
-        let quantum = self.kind == ToolWindowKind::QuantumChemistry;
-        let mut load = None;
 
         // Keep predicted structures at the top. Quantum chemistry lists each output once below.
         let mut structures = result
@@ -3345,6 +3415,7 @@ impl ToolWindow {
                         self.request = Some(QcRequest::ViewVibrations(path.clone()));
                     }
                     Some(OutputClick::Open) => load = Some(path.clone()),
+                    Some(OutputClick::Gbw) => load = wavefunction_file(*tool, result).cloned(),
                     None => {}
                 }
             };
@@ -3718,6 +3789,7 @@ enum OutputClick {
     Preview,
     Structure,
     Vibrations,
+    Gbw,
     Open,
 }
 
@@ -3733,6 +3805,8 @@ fn output_buttons(
         Some(("Load structure", OutputClick::Structure))
     } else if vibrations::standalone(path) {
         Some(("Vibrations", OutputClick::Vibrations))
+    } else if tool == Tool::Orca && is_run_file(result, path, orca::GBW) {
+        Some(("Load wavefunction", OutputClick::Gbw))
     } else if bio_files::molden::is_molden(path) {
         Some(("Load wavefunction / coefficients", OutputClick::Open))
     } else if matches!(
@@ -3841,12 +3915,30 @@ fn output_category(path: &Path) -> Option<DataCategory> {
     .find(|kind| kind.suffixes().iter().any(|suffix| name.ends_with(suffix)))
 }
 
-fn molden_file(result: &AdapterResult) -> Result<PathBuf, String> {
-    if let Some(path) = result
+fn molden_file(result: &AdapterResult) -> Option<&PathBuf> {
+    result
         .files
         .iter()
         .find(|p| bio_files::molden::is_molden(p))
-    {
+}
+
+fn is_run_file(result: &AdapterResult, path: &Path, name: &str) -> bool {
+    path.ends_with(name) && path.parent() == Some(result.directory.as_path())
+}
+
+fn wavefunction_file(tool: Tool, result: &AdapterResult) -> Option<&PathBuf> {
+    if tool == Tool::Orca {
+        let file = |name| result.files.iter().find(|p| is_run_file(result, p, name));
+        if let Some(path) = file(orca::MOLDEN).or_else(|| file(orca::GBW)) {
+            return Some(path);
+        }
+    }
+
+    molden_file(result)
+}
+
+fn require_molden(result: &AdapterResult) -> Result<PathBuf, String> {
+    if let Some(path) = molden_file(result) {
         return Ok(path.clone());
     }
 

@@ -3,16 +3,19 @@ use std::{
     fs::File,
     io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use bio_files::BondType;
-use egui::{CollapsingHeader, DragValue, RichText, Ui};
+use egui::{DragValue, Grid, RichText, ScrollArea, Ui};
 use mol_defs::molecules::{Bond, common::MoleculeCommon};
 use serde_json::Value;
 
-use super::QcRequest;
+use super::{QcRequest, results};
 use crate::{
-    external_tools::shared_adapter::AdapterResult, quantum_chem::runs::MolTarget, ui::COLOR_ACTION,
+    external_tools::shared_adapter::AdapterResult,
+    quantum_chem::runs::MolTarget,
+    ui::{COLOR_ACTION, COLOR_AMBER},
 };
 
 /// Open molecule or saved geometry that should receive the calculated bond orders.
@@ -28,7 +31,43 @@ pub(in crate::ui::popup) enum Source {
     Csv(PathBuf),
 }
 
+type Order = (usize, usize, f32);
+
+struct OrderTable {
+    directory: PathBuf,
+    rows: io::Result<Vec<Order>>,
+}
+
 impl Source {
+    fn table_rows(self) -> io::Result<Vec<Order>> {
+        let mut pairs = Vec::new();
+        match self {
+            Self::Pairs(values) => return Ok(serde_json::from_value(values)?),
+            Self::Matrix(values) => {
+                let rows: Vec<Vec<Option<f32>>> = serde_json::from_value(values)?;
+                for (a, row) in rows.iter().enumerate() {
+                    for (b, &order) in row.iter().enumerate().skip(a + 1) {
+                        if let Some(order) = order {
+                            pairs.push((a, b, order));
+                        }
+                    }
+                }
+            }
+            Self::Csv(path) => {
+                for (a, line) in BufReader::new(File::open(path)?).lines().enumerate() {
+                    for (b, value) in line?.split(',').enumerate().skip(a + 1) {
+                        let order = value.parse::<f32>().map_err(io::Error::other)?;
+                        if order.is_finite() {
+                            pairs.push((a, b, order));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(pairs)
+    }
+
     pub fn assign(self, mol: &mut MoleculeCommon, threshold: Option<f32>) -> io::Result<usize> {
         let atom_count = mol.atoms.len();
         let invalid = || {
@@ -42,7 +81,7 @@ impl Source {
 
         match self {
             Self::Pairs(values) => {
-                let pairs: Vec<(usize, usize, f32)> = serde_json::from_value(values)?;
+                let pairs: Vec<Order> = serde_json::from_value(values)?;
                 for (a, b, order) in pairs {
                     if a >= atom_count || b >= atom_count || a == b || !order.is_finite() {
                         return Err(invalid());
@@ -181,12 +220,12 @@ fn pair(a: usize, b: usize) -> (usize, usize) {
     (a.min(b), a.max(b))
 }
 
-pub(in crate::ui::popup) fn mayer_ui(details: &Value, ui: &mut Ui) -> Option<QcRequest> {
-    let values = details.get("mayer_bond_orders")?;
-    let geometry = details["final_geometry"].as_str().map(Path::new);
+pub(in crate::ui::popup) fn mayer_ui(result: &AdapterResult, ui: &mut Ui) -> Option<QcRequest> {
+    let values = result.details.get("mayer_bond_orders")?;
+    let geometry = result.details["final_geometry"].as_str().map(Path::new);
 
     actions_ui(
-        details,
+        result,
         geometry,
         "Mayer",
         || Source::Pairs(values.clone()),
@@ -194,15 +233,15 @@ pub(in crate::ui::popup) fn mayer_ui(details: &Value, ui: &mut Ui) -> Option<QcR
     )
 }
 
-pub(in crate::ui::popup) fn wiberg_ui(details: &Value, ui: &mut Ui) -> Option<QcRequest> {
-    let values = details.get("wiberg_bond_orders")?;
-    let geometry = details["final_geometry"]
+pub(in crate::ui::popup) fn wiberg_ui(result: &AdapterResult, ui: &mut Ui) -> Option<QcRequest> {
+    let values = result.details.get("wiberg_bond_orders")?;
+    let geometry = result.details["final_geometry"]
         .as_str()
-        .or(details["input_geometry"].as_str())
+        .or(result.details["input_geometry"].as_str())
         .map(Path::new);
 
     actions_ui(
-        details,
+        result,
         geometry,
         "Wiberg",
         || Source::Pairs(values.clone()),
@@ -246,13 +285,7 @@ pub(in crate::ui::popup) fn psi4_ui(result: &AdapterResult, ui: &mut Ui) -> Opti
             Some(path) => Source::Csv(path.clone()),
             None => Source::Matrix(values.cloned().unwrap_or_default()),
         };
-        let action = actions_ui(
-            &result.details,
-            geometry.map(PathBuf::as_path),
-            scheme,
-            source,
-            ui,
-        );
+        let action = actions_ui(result, geometry.map(PathBuf::as_path), scheme, source, ui);
         actions = action.or(actions);
     }
 
@@ -260,58 +293,81 @@ pub(in crate::ui::popup) fn psi4_ui(result: &AdapterResult, ui: &mut Ui) -> Opti
 }
 
 fn actions_ui(
-    details: &Value,
+    result: &AdapterResult,
     geometry: Option<&Path>,
     scheme: &'static str,
-    source: impl FnOnce() -> Source,
+    source: impl Fn() -> Source,
     ui: &mut Ui,
 ) -> Option<QcRequest> {
     let mut destination = None;
-    let target = &details["molecule"];
+    let target = &result.details["molecule"];
     let options_id = ui.make_persistent_id(("bond_order_options", scheme));
     let (mut add_remove, mut threshold) = ui.data(|data| {
         data.get_temp::<(bool, f64)>(options_id)
             .unwrap_or((false, 0.20))
     });
 
-    CollapsingHeader::new(format!("{scheme} bond orders"))
-        .default_open(true)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(ident) = target["ident"].as_str()
-                    && target["atom_ids"]
-                        .as_array()
-                        .is_some_and(|ids| !ids.is_empty())
-                    && ui
-                        .button(RichText::new(format!("Assign BOs to {ident}")).color(COLOR_ACTION))
-                        .on_hover_text("Apply the calculation's bond orders to this molecule.")
-                        .clicked()
-                    && let Some(target) = MolTarget::from_json(target)
-                {
-                    destination = Some(Destination::Molecule(target));
-                }
-                if let Some(path) = geometry
-                    && ui
-                        .button(RichText::new("Load geom with BOs").color(COLOR_ACTION))
-                        .on_hover_text("Load the calculated geometry and apply its bond orders.")
-                        .clicked()
-                {
-                    destination = Some(Destination::Geometry(path.to_owned()));
-                }
+    results::table_section(
+        ui,
+        &format!("{scheme} bond orders"),
+        |ui| {
+            if let Some(ident) = target["ident"].as_str()
+                && target["atom_ids"]
+                    .as_array()
+                    .is_some_and(|ids| !ids.is_empty())
+                && ui
+                    .button(RichText::new(format!("Assign BOs to {ident}")).color(COLOR_ACTION))
+                    .on_hover_text("Apply the calculation's bond orders to this molecule.")
+                    .clicked()
+                && let Some(target) = MolTarget::from_json(target)
+            {
+                destination = Some(Destination::Molecule(target));
+            }
+            if let Some(path) = geometry
+                && ui
+                    .button(RichText::new("Load geom with BOs").color(COLOR_ACTION))
+                    .on_hover_text("Load the calculated geometry and apply its bond orders.")
+                    .clicked()
+            {
+                destination = Some(Destination::Geometry(path.to_owned()));
+            }
 
-                ui.checkbox(&mut add_remove, "Add / remove bonds")
-                    .on_hover_text("Keep only atom pairs with a reported order above Thresh.");
-                ui.add_enabled_ui(add_remove, |ui| {
-                    ui.label("Thresh");
-                    ui.add(
-                        DragValue::new(&mut threshold)
-                            .speed(0.01)
-                            .fixed_decimals(2)
-                            .range(0.0..=f64::from(f32::MAX)),
-                    );
-                });
+            ui.checkbox(&mut add_remove, "Add / remove bonds")
+                .on_hover_text("Keep only atom pairs with a reported order above Thresh.");
+            ui.add_enabled_ui(add_remove, |ui| {
+                ui.label("Thresh");
+                ui.add(
+                    DragValue::new(&mut threshold)
+                        .speed(0.01)
+                        .fixed_decimals(2)
+                        .range(0.0..=f64::from(f32::MAX)),
+                );
             });
-        });
+        },
+        |ui| {
+            // Keep only the current run's table per scheme. Read CSV outside the UI data lock.
+            let id = ui.make_persistent_id(("bond_order_rows", scheme));
+            let table = ui
+                .data(|data| data.get_temp::<Arc<OrderTable>>(id))
+                .filter(|table| table.directory == result.directory)
+                .unwrap_or_else(|| {
+                    let table = Arc::new(OrderTable {
+                        directory: result.directory.clone(),
+                        rows: source().table_rows(),
+                    });
+                    ui.data_mut(|data| data.insert_temp(id, table.clone()));
+
+                    table
+                });
+
+            match &table.rows {
+                Ok(rows) => order_table(ui, &result.details, scheme, rows),
+                Err(error) => {
+                    ui.colored_label(COLOR_AMBER, format!("Could not read bond orders: {error}"));
+                }
+            }
+        },
+    );
     ui.data_mut(|data| data.insert_temp(options_id, (add_remove, threshold)));
 
     destination.map(|destination| QcRequest::ApplyBondOrders {
@@ -320,4 +376,37 @@ fn actions_ui(
         source: source(),
         threshold: add_remove.then(|| ((threshold * 100.).round() / 100.) as f32),
     })
+}
+
+fn order_table(ui: &mut Ui, details: &Value, scheme: &str, rows: &[Order]) {
+    if rows.is_empty() {
+        ui.weak("No bond orders reported.");
+        return;
+    }
+
+    let height = ui.spacing().interact_size.y;
+    ScrollArea::vertical()
+        .id_salt(("bond_orders", scheme))
+        .max_height(150.)
+        .show_rows(ui, height, rows.len() + 1, |ui, range| {
+            Grid::new(("bond_order_grid", scheme))
+                .striped(true)
+                .start_row(range.start)
+                .min_row_height(height)
+                .show(ui, |ui| {
+                    for i in range {
+                        if i == 0 {
+                            ui.strong("Atom 1");
+                            ui.strong("Atom 2");
+                            ui.strong("Bond order");
+                        } else {
+                            let (a, b, order) = rows[i - 1];
+                            ui.label(results::atom_label(details, a));
+                            ui.label(results::atom_label(details, b));
+                            ui.label(format!("{order:.4}"));
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
 }

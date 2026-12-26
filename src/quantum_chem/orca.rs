@@ -60,6 +60,8 @@ pub(crate) use goat::{
 
 /// The base name of every run's files: ORCA names its outputs after the input.
 const BASE: &str = "input";
+pub(crate) const GBW: &str = "input.gbw";
+pub(crate) const MOLDEN: &str = "input.molden.input";
 const MOLDEN_REQUEST: &str = "# Molchanica export Molden orbitals";
 const DENSITY_CUBE: &str = "electron-density.cube";
 const ESP_CUBE: &str = "input.scfp.esp.cube";
@@ -2282,37 +2284,17 @@ pub(super) fn run_in(
         details
     };
 
-    let molden = directory.join(format!("{BASE}.molden.input"));
-    let nonempty = |path: &Path| fs::metadata(path).is_ok_and(|m| m.len() > 0);
-    // Skipped when xtb already wrote it.
     if job.input.lines().any(|line| line.trim() == MOLDEN_REQUEST)
-        && !nonempty(&molden)
-        && directory.join(format!("{BASE}.gbw")).is_file()
+        && directory.join(GBW).is_file()
+        && let Err(error) = export_molden(&directory, control)
     {
-        control.set_note("Exporting orbital coefficients");
-        let mut command = Command::new(helper_program(&executable, "orca_2mkl"));
-        command.args([BASE, "-molden"]).current_dir(&directory);
-        let export = run_tool_logged(
-            &mut command,
-            Tool::Orca,
-            "Molden export",
-            Some(control),
-            Some(&directory.join("orbital-export.log")),
-        );
         if control.is_abort_requested() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Run cancelled"));
         }
-        // A failed export can leave an empty file, which would look loadable.
-        if !nonempty(&molden) {
-            let _ = fs::remove_file(&molden);
-        }
-        if let Err(error) = export {
-            details["orbital_warning"] = json!(format!("Orbital export: {error}"));
-        } else if !molden.is_file() {
-            details["orbital_warning"] =
-                json!("ORCA produced no Molden file. See orbital-export.log.");
-        }
+
+        details["orbital_warning"] = json!(format!("Orbital export: {error}"));
     }
+
     if let Some(points) = job.esp_grid_points {
         control.set_note("Exporting the electrostatic potential cube");
         if let Err(error) = export_esp_cube(&executable, &directory, &text, points, control) {
@@ -2440,6 +2422,62 @@ pub(super) fn run_in(
     })
 }
 
+fn nonempty(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+/// An on-demand export isn't in the original result.json.
+pub(crate) fn include_molden(result: &mut AdapterResult) {
+    let path = result.directory.join(MOLDEN);
+    if let Err(index) = result.files.binary_search(&path)
+        && nonempty(&path)
+    {
+        result.files.insert(index, path);
+        if let Some(details) = result.details.as_object_mut() {
+            details.remove("orbital_warning");
+        }
+    }
+}
+
+/// Reuse an earlier export or the Molden file written by xTB.
+pub(crate) fn export_molden(directory: &Path, control: &RunControl) -> io::Result<PathBuf> {
+    let molden = directory.join(MOLDEN);
+    if nonempty(&molden) {
+        return Ok(molden);
+    }
+
+    let executable = find_executable(Tool::Orca)?;
+    let helper = helper_program(&executable, "orca_2mkl");
+    if !helper.is_file() {
+        return Err(io::Error::other(
+            "Could not find orca_2mkl next to the ORCA executable.",
+        ));
+    }
+
+    control.set_note("Exporting orbital coefficients");
+    let mut command = Command::new(helper);
+    command.args([BASE, "-molden"]).current_dir(directory);
+    let export = run_tool_logged(
+        &mut command,
+        Tool::Orca,
+        "Molden export",
+        Some(control),
+        Some(&directory.join("orbital-export.log")),
+    );
+
+    // A failed or cancelled export can leave a partial file.
+    if export.is_err() || !nonempty(&molden) {
+        let _ = fs::remove_file(&molden);
+        export?;
+
+        return Err(io::Error::other(
+            "ORCA produced no Molden file. See orbital-export.log.",
+        ));
+    }
+
+    Ok(molden)
+}
+
 fn export_esp_cube(
     orca: &Path,
     directory: &Path,
@@ -2466,7 +2504,7 @@ fn export_esp_cube(
     fs::write(&plot_input, output::esp_cube_plot_script(BASE, points))?;
     let plot_log = directory.join("esp-plot.log");
     let mut command = Command::new(plot);
-    command.args(["input.gbw", "-i"]).current_dir(directory);
+    command.args([GBW, "-i"]).current_dir(directory);
     run_tool_with_io(
         &mut command,
         Tool::Orca,

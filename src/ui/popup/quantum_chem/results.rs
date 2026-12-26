@@ -1,7 +1,11 @@
 //! Shared quantum chemistry results.
 
-use egui::{CollapsingHeader, Color32, Grid, RichText, Ui};
+use egui::{
+    CollapsingHeader, Color32, Grid, Label, RichText, Sense, Ui,
+    collapsing_header::{CollapsingState, paint_default_icon},
+};
 use hartree::core::units::HARTREE_TO_EV;
+use na_seq::Element;
 use serde_json::Value;
 
 use super::{QcApply, QcRequest};
@@ -17,14 +21,15 @@ pub(in crate::ui::popup) fn summary_ui(
     lists: &mut PageLists,
     ui: &mut Ui,
 ) -> Option<QcRequest> {
+    let target = MolTarget::from_json(&details["molecule"]);
     let title = match tool {
         Tool::Psi4 => {
             super::psi4_summary_ui(details, lists, ui);
-            return None;
+            return charges_ui(details, target.as_ref(), lists, ui);
         }
         Tool::PyScf => {
             super::pyscf_summary_ui(details, lists, ui);
-            return None;
+            return charges_ui(details, target.as_ref(), lists, ui);
         }
         Tool::Orca => "ORCA calculation",
         Tool::Xtb => "xTB calculation",
@@ -37,8 +42,6 @@ pub(in crate::ui::popup) fn summary_ui(
         Tool::Cuest => "cuEST calculation",
         _ => return None,
     };
-
-    let target = MolTarget::from_json(&details["molecule"]);
 
     ui.strong(title);
     let warnings = details["warnings"].as_array().into_iter().flatten();
@@ -134,77 +137,8 @@ pub(in crate::ui::popup) fn summary_ui(
         }
     });
 
-    if let Some(charges) = details["charges"].as_object() {
-        let schemes: Vec<(&String, Vec<f64>)> = charges
-            .iter()
-            .map(|(scheme, data)| {
-                let values = data["values"]
-                    .as_array()
-                    .map(|values| values.iter().filter_map(Value::as_f64).collect())
-                    .unwrap_or_default();
-
-                (scheme, values)
-            })
-            .collect();
-        let elements: Vec<&str> = charges
-            .values()
-            .next()
-            .and_then(|data| data["elements"].as_array())
-            .map(|elements| elements.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-
-        CollapsingHeader::new("Partial charges")
-            .default_open(true)
-            .show(ui, |ui| {
-                if let Some(target) = &target {
-                    ui.horizontal_wrapped(|ui| {
-                        for (scheme, values) in &schemes {
-                            if values.len() != target.atom_count {
-                                continue;
-                            }
-
-                            if ui
-                                .button(
-                                    RichText::new(format!("Assign {scheme}")).color(COLOR_ACTION),
-                                )
-                                .on_hover_text(format!(
-                                    "Replace {}'s partial charges with these.",
-                                    target.ident
-                                ))
-                                .clicked()
-                            {
-                                request = Some(QcRequest::Apply(QcApply::Charges {
-                                    target: target.clone(),
-                                    scheme: (*scheme).clone(),
-                                    values: values.clone(),
-                                }));
-                            }
-                        }
-                    });
-                }
-
-                lists.show(ui, "qc_charges", 150.0, |ui| {
-                    Grid::new("qc_charges_grid").striped(true).show(ui, |ui| {
-                        ui.strong("Atom");
-                        for (scheme, _) in &schemes {
-                            ui.strong(*scheme);
-                        }
-                        ui.end_row();
-
-                        for (i, element) in elements.iter().enumerate() {
-                            ui.label(format!("{} {element}", i + 1));
-                            for (_, values) in &schemes {
-                                ui.label(
-                                    values
-                                        .get(i)
-                                        .map_or_else(|| "—".to_owned(), |q| format!("{q:+.4}")),
-                                );
-                            }
-                            ui.end_row();
-                        }
-                    });
-                });
-            });
+    if let Some(action) = charges_ui(details, target.as_ref(), lists, ui) {
+        request = Some(action);
     }
 
     if let Some(fukui) = details["fukui"].as_object() {
@@ -288,6 +222,145 @@ pub(in crate::ui::popup) fn summary_ui(
     }
 
     ui.separator();
+
+    request
+}
+
+pub(super) fn table_section(
+    ui: &mut Ui,
+    title: &str,
+    actions: impl FnOnce(&mut Ui),
+    table: impl FnOnce(&mut Ui),
+) {
+    let id = ui.make_persistent_id(("qc_table", title));
+    let mut section = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    let header = ui.horizontal_wrapped(|ui| {
+        section.show_toggle_button(ui, paint_default_icon);
+        if ui.add(Label::new(title).sense(Sense::click())).clicked() {
+            section.toggle(ui);
+        }
+
+        actions(ui);
+    });
+
+    section.show_body_indented(&header.response, ui, table);
+}
+
+pub(super) fn atom_label(details: &Value, i: usize) -> String {
+    let element = details["charges"]
+        .as_object()
+        .and_then(|charges| {
+            charges
+                .values()
+                .find_map(|data| data["elements"][i].as_str())
+        })
+        .map(str::to_owned)
+        .or_else(|| {
+            let number = details["molecule"]["atom_ids"][i][1].as_u64()?;
+
+            Element::from_atomic_number(number.try_into().ok()?)
+                .ok()
+                .map(Element::to_letter)
+        });
+
+    match element {
+        Some(symbol) => format!("{} {symbol}", i + 1),
+        None => (i + 1).to_string(),
+    }
+}
+
+fn charges_ui(
+    details: &Value,
+    target: Option<&MolTarget>,
+    lists: &mut PageLists,
+    ui: &mut Ui,
+) -> Option<QcRequest> {
+    // Psi4 can return a column vector.
+    fn charge(value: &Value) -> Option<f64> {
+        match value.as_array().map(Vec::as_slice) {
+            Some([q]) => q.as_f64(),
+            _ => value.as_f64(),
+        }
+    }
+
+    let mut schemes = Vec::new();
+    if let Some(charges) = details["charges"].as_object() {
+        for (name, data) in charges {
+            if let Some(values) = data["values"].as_array() {
+                schemes.push((name.as_str(), values));
+            }
+        }
+    } else if let Some(arrays) = details["array_variables"].as_object() {
+        for (key, name) in [
+            ("LOWDIN CHARGES", "Löwdin"),
+            ("MULLIKEN CHARGES", "Mulliken"),
+            ("MBIS CHARGES", "MBIS"),
+        ] {
+            if let Some(values) = arrays.get(key).and_then(Value::as_array) {
+                let values = match values.as_slice() {
+                    [row] => row.as_array().unwrap_or(values),
+                    _ => values,
+                };
+                schemes.push((name, values));
+            }
+        }
+    }
+
+    let count = schemes.iter().map(|(_, values)| values.len()).max()?;
+    let mut request = None;
+    table_section(
+        ui,
+        "Partial charges",
+        |ui| {
+            let Some(target) = target else { return };
+
+            for &(scheme, values) in &schemes {
+                if values.len() != target.atom_count || !values.iter().all(|v| charge(v).is_some())
+                {
+                    continue;
+                }
+
+                if ui
+                    .button(RichText::new(format!("Assign {scheme}")).color(COLOR_ACTION))
+                    .on_hover_text(format!(
+                        "Replace {}'s partial charges with these.",
+                        target.ident
+                    ))
+                    .clicked()
+                {
+                    request = Some(QcRequest::Apply(QcApply::Charges {
+                        target: target.clone(),
+                        scheme: scheme.to_owned(),
+                        values: values.iter().filter_map(charge).collect(),
+                    }));
+                }
+            }
+        },
+        |ui| {
+            lists.show(ui, "qc_charges", 150.0, |ui| {
+                Grid::new("qc_charges_grid").striped(true).show(ui, |ui| {
+                    ui.strong("Atom");
+                    for &(scheme, _) in &schemes {
+                        ui.strong(scheme);
+                    }
+                    ui.end_row();
+
+                    for i in 0..count {
+                        ui.label(atom_label(details, i));
+                        for (_, values) in &schemes {
+                            ui.label(
+                                values
+                                    .get(i)
+                                    .and_then(charge)
+                                    .map_or_else(|| "—".to_owned(), |q| format!("{q:+.4}")),
+                            );
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+        },
+    );
 
     request
 }

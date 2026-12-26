@@ -64,7 +64,6 @@ Allows one-click installation of external tools. Click the **Tools button** in t
 - cuEST
 - PySCF
 
-
 ### Others:
 
 - RDKit
@@ -104,6 +103,9 @@ See [Bio Files](https://github.com/David-OConnor/bio_files) for details; we use 
 - **Electron density**: 2fo-fc mmCIF, Map, and MTZ
 - **Force field parameters**: dat, lib, frcmod, prmtop (Amber), and top (GROMACS)
 - **MD**: GRO, MDP, DCD, TRR, XTC
+
+
+![Orbital visualization (Molden/GBW): HOMO/LUMO](screenshots/orbital_homo.png)
 
 
 ## A note on internet connectivity
