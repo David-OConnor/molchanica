@@ -2,6 +2,7 @@
 
 mod catalytic;
 mod complex;
+mod hetero;
 pub(in crate::ui::popup) mod progress;
 mod regions;
 mod results;
@@ -193,6 +194,7 @@ pub(in crate::ui::popup) struct Window {
     products: Vec<usize>,
     comparison: Option<Comparison>,
     placement: complex::Placement,
+    hetero_search: String,
     sterics: crate::ui::popup::sterics::Panel,
     catalytic: catalytic::Controls,
     initialized: bool,
@@ -222,6 +224,7 @@ impl Window {
         self.settings = Settings {
             cores: self.settings.cores,
             water: self.settings.water,
+            included_hetero: std::mem::take(&mut self.settings.included_hetero),
             ..Default::default()
         };
         self.method_form = None;
@@ -259,6 +262,9 @@ impl Window {
 
     pub fn use_scene(&mut self) {
         self.run_name.clear();
+        self.catalytic.search.clear();
+        self.hetero_search.clear();
+        self.settings.included_hetero.clear();
         self.placement = complex::Placement::default();
         self.sterics = Default::default();
         self.visible = true;
@@ -369,7 +375,7 @@ impl Window {
 
     fn prepare(&self, state: &State) -> Result<Review, String> {
         let mols = self.mols(state)?;
-        let settings = Settings {
+        let mut settings = Settings {
             changes: self
                 .changes
                 .iter()
@@ -378,8 +384,10 @@ impl Window {
             ..self.settings.clone()
         };
         let mut g = capture_geometry(state, mols)?;
-        if !settings.water {
-            self.placement.omit_references(&mut g.inputs)?;
+        if settings.water {
+            settings.included_hetero.clear();
+        } else {
+            hetero::apply(&mut settings, &mut g.inputs)?;
         }
 
         let model = Model::build(&g.inputs, &settings).map_err(|e| e.to_string())?;
@@ -388,7 +396,7 @@ impl Window {
         } else {
             Some(qmmm::prepare_molecules(
                 state,
-                g.inputs.iter().map(|src| src.as_ref()),
+                g.inputs.iter().map(|src| (src.as_ref(), &src.indices)),
             )?)
         };
 
@@ -1100,7 +1108,7 @@ impl Window {
         ui.heading("Review prepared coordinates");
         ui.label(&p.name);
         if !s.water {
-            self.placement.review_omissions(ui);
+            hetero::review(s, ui);
             self.sterics.summary(ui);
         }
         ui.label(format!(

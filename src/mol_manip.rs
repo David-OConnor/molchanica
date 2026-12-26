@@ -289,6 +289,8 @@ impl Axis {
     }
 }
 
+/// Allows movement to be in any axis, or restricted to an axis, or plane. Axis
+/// is generally for rotation, and plane for movement.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum Constraint {
     #[default]
@@ -297,6 +299,8 @@ pub(crate) enum Constraint {
     Plane(Axis),
 }
 
+/// Visual indicators of a given plane or axis, rendered around the manipulation center.
+/// If selecting one, movement may be constrained to an axis or plane. Similar to Blender's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Handle {
     MoveAxis(Axis),
@@ -1167,6 +1171,7 @@ pub fn handle_mol_manip_in_plane(
             ) else {
                 return;
             };
+
             let mut movement = end - start;
             if let Constraint::Axis(axis) = constraint {
                 let a = axis.vector();
@@ -1191,8 +1196,10 @@ pub fn handle_mol_manip_in_plane(
             } else {
                 -delta.0 * SENS_MOL_ROT_MOUSE as f64 * scene.camera.screen_x_sign() as f64
             } * factor;
+
             let session = state.volatile.mol_manip.session.as_mut().unwrap();
             session.raw_angle += angle;
+
             let right = Vec3F64::from(scene.camera.orientation.rotate_vec(RIGHT_VEC));
             let up = Vec3F64::from(scene.camera.orientation.rotate_vec(UP_VEC));
             let x = QuaternionF64::from_axis_angle(
@@ -1287,9 +1294,13 @@ pub(crate) fn finish_drag(state: &mut State, redraw: &mut RedrawFlags) {
             state.volatile.history.push(op);
         }
     }
-    state.volatile.mol_manip.pivot = None;
-    state.volatile.mol_manip.dragged = None;
-    state.volatile.mol_manip.ring_tangent = None;
+
+    let manip = &mut state.volatile.mol_manip;
+    manip.pivot = None;
+    manip.dragged = None;
+    manip.ring_tangent = None;
+    manip.constraint = Constraint::Free;
+
     finish_peptide_mesh_manipulation(state, redraw);
 }
 

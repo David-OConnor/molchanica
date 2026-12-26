@@ -8,14 +8,13 @@ use lin_alg::f64::Vec3;
 use mol_defs::molecules::{MolType, common::MoleculeCommon};
 use na_seq::Element;
 
-use super::{Window, complex::protein_atom};
+use super::{Window, complex::protein_atom, hetero};
 use crate::{
     mol_manip,
     mol_placement::{
         self,
         pocket::{self, Environment, usable},
     },
-    quantum_chem::orca::qmmm,
     state::State,
     ui::{
         COLOR_ACTION,
@@ -33,11 +32,7 @@ impl Window {
         }
 
         let mut field = Environment::default();
-        let visible = qmmm::visible_indices(&p.common, Some(p)).filter(|&i| {
-            !p.common.atoms[i]
-                .residue
-                .is_some_and(|r| self.placement.omits(r))
-        });
+        let visible = hetero::indices(p, &self.settings);
         let mut protein = false;
         field.add(
             (MolType::Peptide, self.protein),
@@ -71,9 +66,9 @@ impl Window {
             for c in &p.chains {
                 c.visible.hash(&mut hash);
             }
-            for t in &self.placement.omitted {
-                t.residue.hash(&mut hash);
-            }
+
+            self.settings.included_hetero.hash(&mut hash);
+
             for m in std::iter::once(&p.common).chain(
                 self.ligands
                     .iter()
@@ -203,17 +198,28 @@ impl Window {
         let mut marked = Vec::new();
         let mut templates = Vec::new();
         let mut visible = vec![false; p.common.atoms.len()];
-        for i in qmmm::visible_indices(&p.common, Some(p)) {
+        for i in hetero::indices(p, &self.settings) {
             let atom = &p.common.atoms[i];
             let Some(r) = atom.residue else { continue };
-            visible[i] = !self.placement.omits(r);
-            if visible[i]
-                && protein_atom(p, atom)
+
+            visible[i] = true;
+            if protein_atom(p, atom)
                 && p.residues[r].active_site
                 && atom.element != Element::Hydrogen
             {
                 marked.push(p.common.atom_posits[i]);
             }
+        }
+
+        if let Some(r) = selected
+            && p.residues
+                .get(r)
+                .is_some_and(|res| res.atoms.iter().any(|&i| visible[i]))
+        {
+            return Err(
+                "The bound reference is still in QM/MM. Omit it first if the ligand replaces it."
+                    .into(),
+            );
         }
 
         let focus = if nearby {
@@ -224,9 +230,6 @@ impl Window {
         for r in p.ligand_residues() {
             let res = &p.residues[r];
             if res.atoms.iter().any(|&i| visible[i]) {
-                if selected == Some(r) {
-                    return Err("The bound reference is still in QM/MM. Omit it first if the ligand replaces it.".into());
-                }
                 continue;
             }
 
