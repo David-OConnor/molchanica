@@ -6,6 +6,10 @@
 /target
 Cargo.lock
 
+# Python
+__pycache__/
+*.pyc
+
 # CUDA
 *.exe
 *.exp
@@ -34,6 +38,7 @@ Cargo.lock
 *.prmtop
 *.fasta
 *.molden
+*.cube
 
 # Parquet mol DBs
 *.pqt
@@ -46,15 +51,21 @@ Cargo.lock
 # Our prefs format.
 *.dae
 
-# E.g. molecules pulled from queries, but not explicitly saved to disk
-/managed_molecules
-/gpu_cache
+# Runtime data can land in any working directory.
+managed_molecules/
+gpu_cache/
+molecule_diagrams/
+orbital_grids/
+mdposit/
+figure_styles.json
+process_executables/
+/datasets/
+rustiq/
 
-# A build run from the checkout keeps its data here; see `external_tools::data_root`.
-/process_executables
-/datasets
-/molecule_diagrams/
-/rustiq
+# Local training and tool staging
+/.ml_models/
+/.opls-dev/
+/.tool-parity-stage/
 
 ## New below; old above
 *.cfa
@@ -63,10 +74,24 @@ Cargo.lock
 # Release packages
 *.zip
 
-# Orca and GROMACS intermediary files
-/orca_temp
-/gromacs_out
-/md_out/
+# ORCA and GROMACS outputs
+orca_temp/
+gromacs_out/
+gromacs_layer_out/
+md_out/
+*.gbw
+*.vpot
+*.densities
+*.densitiesinfo
+*.engrad
+*.pc_resp
+*.property.txt
+/octanol_charge_creation.bibtex
+/octanol_charge_creation.opt
+*.edr
+*.tpr
+*.cpt
+*.xvg
 *.mdp
 *.top
 *.gro
