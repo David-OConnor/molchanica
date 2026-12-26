@@ -80,10 +80,9 @@ Allows one-click installation of external tools. Click the **Tools button** in t
 - Pymol-like selection syntax
 - Molecular dynamics, using Amber, OPLS, GFN-FF, or [SURFF](https://www.faccts.de/docs/orca/7.0/manual/contents/modelchemistries/surff.html#sec-modelchemistries-surff) force fields
 - Run [GROMACS](https://www.gromacs.org/) MD, and view trajectories using the same GUI as our native MD
-- Run [ORCA](https://www.faccts.de/orca/), [Psi4](https://psicode.org/), [cuEST](https://developer.nvidia.com/cuda/cuda-x-libraries/cuest) and [xTB](https://xtb-docs.readthedocs.io/en/latest/) quantum chemistry procedures on molecules
+- Run [ORCA](https://www.faccts.de/orca/), [Psi4](https://psicode.org/), [cuEST](https://developer.nvidia.com/cuda/cuda-x-libraries/cuest) and [xTB](https://xtb-docs.readthedocs.io/en/latest/) quantum chemistry procedures on molecules, and visualize their output
 - Run structure prediction with [OpenFold3](https://github.com/aqlaboratory/openfold-3), [OpenDDE](https://github.com/aurekaresearch/OpenDDE), [Boltz-2](https://github.com/jwohlwend/boltz), and [Chai-1](https://github.com/chaidiscovery/chai-lab)
 - Run sequence prediction with [ProteinMPNN](https://github.com/dauparas/ProteinMPNN) and [LigandMPNN](https://github.com/dauparas/LigandMPNN)
-- Scan every point mutation at every position for stability (ΔΔG), in a single pass, natively — no Python needed at run time
 - Assess protein-ligand binding (affinity, pose validation, binding spot identification etc)
 - Antibody workflows: CDR selection, paratope contacts, and developability triage
 - Read a local [PDBbind](https://www.pdbbind-plus.org.cn/) release: look up a complex's measured binding affinity and open its protein, pocket, and ligand files
@@ -123,19 +122,18 @@ Most functionality works without internet connectivity. If you have internet, it
 ![UI image showing mol properties and a protien](/screenshots/molchanica_ui_apr_2026.png)
 
 ## Parallel computing
-Use of GPU vs CPU as the computation device depends on which functionality is used. External tools like GROMACS, xTB, RFdiffusion3, ProteinMPNN, and OpenDDE each have their own requirements regarding which GPU vendors (Nvidia, AMD, Apple) are supported. Some programs like Psi4 run primarily on CPU.
+Use of GPU vs CPU as the computation device depends on which functionality is used. External tools like GROMACS, xTB, RFdiffusion3, ProteinMPNN, and OpenDDE each have their own requirements regarding which GPU vendors (Nvidia, AMD, Apple) are supported. Some programs like Psi4 run primarily on CPU. The Python-based ML programs bundle their own CUDA packages; this takes up lots of disk space, but is mostly out of our hands. We use the term *native* to refer to functionality built in to Molchanica, in contrast with external programs Moclhanica calls.
 
 ### Native GPU-accelerated computations.
-Molchanica's CUDA kernels target Nvidia RTX 30 series or newer GPUs with a standard runtime driver. Both downloads accelerate short-range *Dynamics* forces, density map filtering, and wavefunction sampling with just the driver. The following functionality uses GPU:
+Molchanica's baseline native GPU functionality only requires an Nvidia runtime driver. The following native functionality uses GPU:
 
-- MD with the native *Dynamics* backend
-- Quantum chemistry using native cuEST
+- MD with the *Dynamics* backend
+- Quantum chemistry using cuEST (*Pauli effect* library)
 - Sampling molden wavefunctions
-- Crystallography mapping
+- Crystallography and Cryo-EM map filtering
 
-
-## When the Nvidia driver is and isn't enough
-This table describes conditions when using the bundled cuFFT in our downloads packages, and the full CUDA package allow computaitons to run on GPU:
+### When the Nvidia driver is and isn't enough
+This table describes conditions when using the bundled cuFFT in our downloads packages, or full CUDA package are required for native computations to run on GPU:
 
 | Computation                          | Nvidia driver alone | Bundled cuFFT download | Full CUDA package |
 |--------------------------------------| --- | --- | --- |
@@ -143,7 +141,7 @@ This table describes conditions when using the bundled cuFFT in our downloads pa
 | (Native MD) Reciprocal-space SPME    | CPU | GPU | GPU |
 | Density map filtering near atoms     | GPU | GPU | GPU |
 | Molden wavefunction sampling         | GPU | GPU | GPU |
-| Native and ORCA quantum chem         | CPU | CPU | GPU |
+| Native cuEST quantum chem            | CPU | CPU | GPU |
 
 ## CPU 
 For CPU computations, we split execution across CPU cores using thread pools, and use SIMD instructions. It uses all cores available, and either 512-bit, or 256-bit SIMD instructions, depending on CPU capability. External tools written in C++ tend to use an *MP* library (e.g. *OpenMP*) to perform this thread pooling.
