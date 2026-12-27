@@ -1191,6 +1191,7 @@ pub struct PopupState {
     pub show_settings: bool,
     pub get_geostd_items: Vec<GeostdItem>,
     pub rama_plot: bool,
+    pub confirm_close_all: bool,
     pub recent_files: bool,
     /// Current page in the recent-files popup.
     pub recent_files_page: usize,

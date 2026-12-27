@@ -116,8 +116,8 @@ pauli_effect = { path = "../pauli_effect" }
 [target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# GPU Hartree–Fock and DFT via cuEST.
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+# cuEST jobs run natively on Linux and via the Pauli Effect CLI in WSL on Windows.
 pauli_effect = { version = "0.1.0", optional = true }
 
 

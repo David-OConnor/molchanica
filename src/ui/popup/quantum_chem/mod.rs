@@ -252,8 +252,16 @@ pub(super) fn window(
         } else {
             remote_token_ui(ui, &mut state.to_save.athanor_api_token);
         }
-    } else if state.ui.external_tools.has_pending_job(tool) || !external_tools::is_installed(tool) {
-        install_btn(state, tool, ui);
+    } else {
+        #[cfg(windows)]
+        ui.add_enabled_ui(!busy, |ui| wsl_ui(state, tool, ui));
+
+        if !state.ui.tool_windows.quantum_chem().uses_wsl()
+            && (state.ui.external_tools.has_pending_job(tool)
+                || !external_tools::is_installed(tool))
+        {
+            install_btn(state, tool, ui);
+        }
     }
 
     ui.separator();
@@ -290,6 +298,65 @@ pub(super) fn window(
 
     if let Some(request) = state.ui.tool_windows.quantum_chem().take_request() {
         handle_request(state, request, redraw, scene, updates, ui);
+    }
+}
+
+#[cfg(windows)]
+fn wsl_ui(state: &mut State, tool: Tool, ui: &mut Ui) {
+    use crate::quantum_chem::orca::Execution;
+
+    let settings = &mut state.to_save.quantum_wsl;
+    let saved = settings.clone();
+    match tool {
+        Tool::Orca => {
+            ui.horizontal(|ui| {
+                ui.label("Run ORCA in");
+                ui.selectable_value(&mut settings.orca, false, "Windows");
+                ui.selectable_value(&mut settings.orca, true, "WSL 2")
+                    .on_hover_text(
+                        "Use the Linux installation. Enable GPU RI-JK under SCF and numerics.",
+                    );
+            });
+        }
+        #[cfg(cuest)]
+        Tool::Cuest => (),
+        _ => return,
+    }
+
+    if tool != Tool::Orca || settings.orca {
+        ui.collapsing("WSL settings", |ui| {
+            let (path, hint) = if tool == Tool::Orca {
+                (&mut settings.orca_path, "Auto · ~/orca/orca, /opt/orca/orca or PATH")
+            } else {
+                (&mut settings.pauli_path, "Auto · pauli_effect on PATH")
+            };
+            Grid::new("qc_wsl").num_columns(2).show(ui, |ui| {
+                for (label, value, hint) in [
+                    ("Distribution", &mut settings.distro, "Default WSL distribution"),
+                    ("Linux executable", path, hint),
+                    ("Linux library paths", &mut settings.libraries, "Optional · /opt/cuest/lib:/opt/cuda/lib64"),
+                ] {
+                    ui.label(label);
+                    ui.add(TextEdit::singleline(value).hint_text(hint).desired_width(320.));
+                    ui.end_row();
+                }
+            });
+            ui.weak("Use absolute Linux paths. Both backends share the distribution and library paths.");
+            if tool == Tool::Orca {
+                ui.weak("Use the ORCA 7 CUDA build for GPU jobs. Parallel runs need Open MPI in WSL.");
+            } else {
+                ui.weak("Install the Pauli Effect CLI, CUDA 13 and cuEST 0.3 in WSL. D4 and gCP require libdftd4.so and libs-dftd3.so.");
+            }
+        });
+    }
+
+    state.to_save.save_flag |= *settings != saved;
+    if tool == Tool::Orca {
+        state.ui.tool_windows.quantum_chem().orca.params.execution = if settings.orca {
+            Execution::Wsl(settings.clone())
+        } else {
+            Execution::Native
+        };
     }
 }
 
@@ -523,8 +590,8 @@ fn capture_geometry(state: &State, mols: Vec<MolRef<'_>>) -> Result<Geometry, &'
 /// A quick g-xTB run with the built-in axtb.
 #[derive(Clone, Copy)]
 pub(in crate::ui) enum QuickRun {
-    /// Single point, then open the electron density.
-    Density,
+    /// Single point, then open the wavefunction, density, HOMO and LUMO.
+    Orbitals,
     /// Optimize, then apply the final geometry to the molecule.
     GeomOpt,
     EditorGeomOpt,
@@ -591,9 +658,9 @@ pub(in crate::ui) fn start_quick(state: &mut State, ui: &Ui, run: QuickRun) {
         .unwrap_or_else(|| crate::quantum_chem::default_threads().min(8));
 
     let (activity, action, task) = match run {
-        QuickRun::Density => (
-            format!("Electron density for {}", geometry.name),
-            JobAction::QuickDensity,
+        QuickRun::Orbitals => (
+            format!("Orbitals and electron density for {}", geometry.name),
+            JobAction::QuickOrbitals,
             AxtbTask::SinglePoint,
         ),
         QuickRun::GeomOpt | QuickRun::EditorGeomOpt => (
@@ -842,6 +909,7 @@ fn handle_request(
                         .map(|text| {
                             let files = files_beside(&text, path.parent());
                             let mut job = OrcaJob::from_text(text, "upload", files);
+                            job.execution = form.params.execution.clone();
                             job.form = Some(upload_form(path));
 
                             job
@@ -979,6 +1047,8 @@ fn handle_request(
         }
         #[cfg(cuest)]
         QcRequest::CuestRun => {
+            #[cfg(windows)]
+            let settings = state.to_save.quantum_wsl.clone();
             let computations = &state.volatile.ongoing_computations;
             let window = state.ui.tool_windows.quantum_chem();
             let form = &window.cuest;
@@ -1003,7 +1073,15 @@ fn handle_request(
                 name,
                 JobAction::Run,
                 move |control| {
-                    crate::quantum_chem::cuest::run(params, &title, target, inputs, control)
+                    crate::quantum_chem::cuest::run(
+                        params,
+                        &title,
+                        target,
+                        inputs,
+                        control,
+                        #[cfg(windows)]
+                        &settings,
+                    )
                 },
             );
         }

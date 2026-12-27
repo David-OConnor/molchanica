@@ -101,7 +101,11 @@ impl Form {
                     .or(from);
                 });
 
-                let blocker = p.system().err().map(|e| e.to_string());
+                let blocker = p
+                    .job()
+                    .and_then(|job| job.system())
+                    .err()
+                    .map(|e| e.to_string());
                 if let Some(error) = &blocker {
                     ui.colored_label(COLOR_AMBER, error.as_str());
                 }
@@ -362,6 +366,8 @@ pub(in crate::ui::popup) fn output_name(path: &Path) -> Option<&'static str> {
     match path.file_name()?.to_str()? {
         MOLDEN => Some("Molecular orbitals and electron density (Molden)"),
         OUTPUT => Some("cuEST SCF log"),
+        "pauli_job.json" => Some("Pauli Effect input"),
+        "pauli.log" => Some("Pauli Effect progress"),
         GRADIENT => Some("Cartesian energy gradient (Eh/bohr)"),
         OPTIMIZED => Some("Optimized geometry (XYZ)"),
         LAST => Some("Last geometry, unconverged (XYZ)"),

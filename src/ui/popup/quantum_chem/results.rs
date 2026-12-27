@@ -45,10 +45,14 @@ pub(in crate::ui::popup) fn summary_ui(
 
     ui.strong(title);
     let warnings = details["warnings"].as_array().into_iter().flatten();
-    for warning in [&details["orbital_warning"], &details["plot_warning"]]
-        .into_iter()
-        .chain(warnings)
-        .filter_map(Value::as_str)
+    for warning in [
+        &details["orbital_warning"],
+        &details["plot_warning"],
+        &details["gpu_warning"],
+    ]
+    .into_iter()
+    .chain(warnings)
+    .filter_map(Value::as_str)
     {
         ui.colored_label(COLOR_AMBER, warning);
     }
@@ -74,8 +78,18 @@ pub(in crate::ui::popup) fn summary_ui(
         if let Some(solvation) = summary["solvation"].as_str() {
             ui.label(solvation);
         }
+        if details["execution"] == "wsl" {
+            ui.label("WSL 2");
+        }
         if let Some(aux) = summary["gpu_auxjk"].as_str() {
-            ui.label(format!("GPU RI-JK requested · {aux}"));
+            let label = if details["gpu_setup"] == true {
+                "GPU RI-JK"
+            } else {
+                "GPU RI-JK requested"
+            };
+            ui.label(format!("{label} · {aux}"));
+        } else if details["gpu_setup"] == true {
+            ui.label("GPU RI-JK");
         }
         if let Some(target) = &target {
             ui.label(format!("on {}", target.ident));

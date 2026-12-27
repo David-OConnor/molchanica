@@ -27,6 +27,7 @@ use crate::{
     mol_editor,
     mol_manip::{self, ManipMode, ManipTarget, active_target, set_manip},
     pocket_render::PocketRender,
+    project,
     properties::logp::LogPJob,
     state::{MetadataTarget, OperatingMode, State},
     threads::start_safety_data_lookup,
@@ -561,6 +562,31 @@ fn mol_specific_aux_btns(
     });
 }
 
+fn confirm_close_all(open: &mut bool, ui: &mut Ui) -> bool {
+    if !*open {
+        return false;
+    }
+
+    let dialog = egui::Modal::new(egui::Id::unique("confirm_close_all")).show(ui.ctx(), |ui| {
+        ui.heading("Close everything in the workspace?");
+        ui.label("Unsaved changes will be lost.");
+        ui.add_space(ROW_SPACING);
+
+        ui.horizontal(|ui| {
+            if ui.button("Cancel").clicked() {
+                ui.close();
+            }
+
+            ui.button(RichText::new("Close all").color(COLOR_REMOVE))
+                .clicked()
+        })
+        .inner
+    });
+    *open = !dialog.should_close() && !dialog.inner;
+
+    dialog.inner
+}
+
 pub(in crate::ui) fn sidebar(
     state: &mut State,
     scene: &mut Scene,
@@ -663,6 +689,19 @@ pub(in crate::ui) fn sidebar(
                         state.ui.experiment_export.open = true;
                         ui.close();
                     }
+
+                    ui.separator();
+
+                    let blocker = project::close_blocker(state);
+                    if ui
+                        .add_enabled(blocker.is_none(), egui::Button::new("Close all"))
+                        .on_hover_text("Close all files and the current project.")
+                        .on_disabled_hover_text(blocker.unwrap_or_default())
+                        .clicked()
+                    {
+                        state.ui.popup.confirm_close_all = true;
+                        ui.close();
+                    }
                 });
 
                 if ui
@@ -673,6 +712,12 @@ pub(in crate::ui) fn sidebar(
                     state.ui.popup.recent_files = !state.ui.popup.recent_files;
                 }
             });
+
+            if confirm_close_all(&mut state.ui.popup.confirm_close_all, ui)
+                && let Err(e) = project::close(state, scene, redraw, updates)
+            {
+                handle_err(&mut state.ui, format!("Error closing workspace: {e}"));
+            }
 
             compute_caps_label(ui);
 

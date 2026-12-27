@@ -344,18 +344,18 @@ pub(in crate::ui) fn poll_quantum_chem(
     state.ui.tool_windows.optimizing_ligand = None;
 
     match quick {
-        QuickFinish::Orbitals(path) => {
+        QuickFinish::ExportedOrbitals(path) => {
             let name = state.ui.tool_windows.quantum_chem().run_name(&path);
             if let Err(error) = open_wavefunction(state, &path, name) {
                 handle_err(&mut state.ui, error.to_string());
             }
         }
-        QuickFinish::Density(result) => match result.and_then(|path| {
+        QuickFinish::Orbitals(result) => match result.and_then(|path| {
             let name = state.ui.tool_windows.quantum_chem().run_name(&path);
             wavefunction::open(state, &path, name, false)
                 .map_err(|e| format!("Couldn't load {}: {e}", path.display()))
         }) {
-            Ok(i) => wavefunction::start_density(state, i, ctx),
+            Ok(i) => wavefunction::start_quick_orbitals(state, i, ctx),
             Err(error) => handle_err(&mut state.ui, error),
         },
         QuickFinish::Geometry(Ok(apply)) => quantum_chem::apply_result(state, apply, redraw),
@@ -1300,7 +1300,7 @@ enum JobResult {
 pub(super) enum JobAction {
     Run,
     ExportOrbitals,
-    QuickDensity,
+    QuickOrbitals,
     /// Optimize, then apply the final geometry to the molecule.
     QuickOpt {
         editor: bool,
@@ -1311,9 +1311,9 @@ pub(super) enum JobAction {
 
 /// What a quick run leaves to do once it finishes.
 pub(super) enum QuickFinish {
-    Orbitals(PathBuf),
-    /// The Molden file to open.
-    Density(Result<PathBuf, String>),
+    ExportedOrbitals(PathBuf),
+    /// The Molden file to sample for density, HOMO and LUMO.
+    Orbitals(Result<PathBuf, String>),
     /// The final geometry to apply.
     Geometry(Result<QcApply, String>),
     EditorGeometry(Result<(PathBuf, String), String>),
@@ -1322,7 +1322,7 @@ pub(super) enum QuickFinish {
 impl JobAction {
     fn label(self) -> &'static str {
         match self {
-            Self::Run | Self::QuickDensity | Self::QuickOpt { .. } => "Running",
+            Self::Run | Self::QuickOrbitals | Self::QuickOpt { .. } => "Running",
             Self::ExportOrbitals => "Loading wavefunction",
             Self::Install => "Installing",
             Self::ProjectInput => "Converting input",
@@ -1717,8 +1717,9 @@ impl ToolWindow {
         let control = RunControl::default();
         control.set_directory(&directory);
         self.control = Some(control.clone());
+        let execution = self.orca.params.execution.clone();
         self.start_job(ui, JobAction::ExportOrbitals, guard, move || {
-            let export = orca::export_molden(&directory, &control);
+            let export = orca::export_molden(&execution, &directory, &control);
 
             JobResult::Orbitals(
                 index,
@@ -1786,9 +1787,11 @@ impl ToolWindow {
         };
 
         let quick = match (&result, self.started) {
-            (JobResult::Orbitals(_, Ok(path)), _) => Some(QuickFinish::Orbitals(path.clone())),
-            (JobResult::Run(run), Some((_, JobAction::QuickDensity))) => Some(
-                QuickFinish::Density(run.as_ref().map_err(Clone::clone).and_then(require_molden)),
+            (JobResult::Orbitals(_, Ok(path)), _) => {
+                Some(QuickFinish::ExportedOrbitals(path.clone()))
+            }
+            (JobResult::Run(run), Some((_, JobAction::QuickOrbitals))) => Some(
+                QuickFinish::Orbitals(run.as_ref().map_err(Clone::clone).and_then(require_molden)),
             ),
             (JobResult::Run(run), Some((_, JobAction::QuickOpt { editor }))) => {
                 let run = run.as_ref().map_err(Clone::clone);
@@ -2648,6 +2651,15 @@ impl ToolWindow {
         }
     }
 
+    pub(super) fn uses_wsl(&self) -> bool {
+        match self.tool {
+            Tool::Orca => self.orca.params.execution != orca::Execution::Native,
+            #[cfg(all(windows, cuest))]
+            Tool::Cuest => true,
+            _ => false,
+        }
+    }
+
     /// Run button for the native QC forms. `not_ready` is the form's validation error.
     fn qc_footer(
         &mut self,
@@ -2668,7 +2680,7 @@ impl ToolWindow {
                 Some(format!(
                     "{tool} isn't available remotely. Set Compute to Local."
                 ))
-            } else if !remote && !external_tools::is_installed(tool) {
+            } else if !remote && !self.uses_wsl() && !external_tools::is_installed(tool) {
                 Some(if tool.can_locate_executable() {
                     format!("{tool} could not be found. Use Locate executable in Tools.")
                 } else {
@@ -2695,7 +2707,13 @@ impl ToolWindow {
                 ui.label(RichText::new(REMOTE_NOTE).small());
             } else {
                 let note = match tool {
-                    #[cfg(cuest)]
+                    Tool::Orca if self.uses_wsl() => "Runs locally in WSL 2.",
+                    Tool::Orca if self.orca.params.gpu_aux().is_some() => {
+                        "Runs locally with GPU RI-JK."
+                    }
+                    #[cfg(all(windows, cuest))]
+                    Tool::Cuest => "Runs on NVIDIA GPU 0 in WSL 2.",
+                    #[cfg(all(not(windows), cuest))]
                     Tool::Cuest => "Runs locally on NVIDIA GPU 0.",
                     _ => "Runs locally on the CPU.",
                 };

@@ -223,6 +223,9 @@ const AXTB: LibraryInfo = LibraryInfo {
 
 #[cfg(cuest)]
 const CUEST: LibraryInfo = LibraryInfo {
+    #[cfg(windows)]
+    name: "Pauli Effect (cuEST · WSL)",
+    #[cfg(not(windows))]
     name: "cuEST (native)",
     summary: "Closed-shell HF and DFT energies, gradients and optimizations on an NVIDIA GPU. Optional implicit solvent. Experimental.",
     links: &[

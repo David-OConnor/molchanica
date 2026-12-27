@@ -45,7 +45,7 @@ use crate::{
     },
 };
 
-/// "Quick geom opt" and "Quick elec ρ": g-xTB runs with the built-in axtb. Returns which was clicked.
+/// Quick g-xTB runs with the built-in axtb.
 fn quick_qc_btns(ui: &mut Ui) -> Option<QuickRun> {
     let opt = button!(
         ui,
@@ -55,21 +55,19 @@ fn quick_qc_btns(ui: &mut Ui) -> Option<QuickRun> {
     )
     .clicked();
 
-    let density = button!(
+    let orbitals = button!(
         ui,
-        "Quick elec ρ",
+        "Quick orbitals",
         COLOR_ACTION,
-        "Calculate and open the total electron density at the current geometry, \
-        from a g-xTB single point with the built-in axtb. Valence basis \
-        (q-vSZP), so core electrons aren't included.\n\n\
-        Neutral charge."
+        "Open the wavefunction, electron density, HOMO and LUMO from a g-xTB single point \
+        at the current geometry using axtb. The q-vSZP basis excludes core electrons."
     )
     .clicked();
 
     if opt {
         Some(QuickRun::GeomOpt)
-    } else if density {
-        Some(QuickRun::Density)
+    } else if orbitals {
+        Some(QuickRun::Orbitals)
     } else {
         None
     }

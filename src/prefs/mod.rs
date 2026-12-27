@@ -382,6 +382,8 @@ pub struct ToSave {
     /// first time the window opens without one.
     pub quantum_threads: HashMap<crate::external_tools::Tool, u32>,
     pub external_executables: HashMap<crate::external_tools::Tool, PathBuf>,
+    #[cfg(windows)]
+    pub quantum_wsl: crate::external_tools::wsl::Settings,
     /// For remote runs. Empty runs them anonymously.
     pub athanor_api_token: String,
 }
@@ -419,6 +421,8 @@ impl Default for ToSave {
             quantum_backend: None,
             quantum_threads: HashMap::new(),
             external_executables: HashMap::new(),
+            #[cfg(windows)]
+            quantum_wsl: Default::default(),
             athanor_api_token: String::new(),
         }
     }

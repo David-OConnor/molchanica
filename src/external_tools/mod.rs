@@ -76,6 +76,8 @@ pub mod paths;
 pub mod process;
 pub mod registry;
 pub mod status;
+#[cfg(windows)]
+pub(crate) mod wsl;
 
 pub mod remote;
 pub mod shared_adapter;

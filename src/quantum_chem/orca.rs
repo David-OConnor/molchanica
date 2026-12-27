@@ -714,11 +714,28 @@ pub enum OrcaGpu {
     Full,
 }
 
+/// Selected on this computer, never loaded from a calculation file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Execution {
+    #[default]
+    Native,
+    #[cfg(windows)]
+    Wsl(crate::external_tools::wsl::Settings),
+}
+
+impl Execution {
+    pub fn linux(&self) -> bool {
+        cfg!(target_os = "linux") || *self != Self::Native
+    }
+}
+
 /// Everything "Set parameters here" sets. Each dropdown that may lack an option has a text
 /// override; when not empty, it replaces the dropdown's value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OrcaParams {
+    #[serde(skip)]
+    pub execution: Execution,
     pub task: OrcaTask,
     pub qmmm_calculation: OrcaTask,
     /// Use Opt instead of L-Opt for a QM/MM minimum.
@@ -816,6 +833,7 @@ pub struct OrcaParams {
 impl Default for OrcaParams {
     fn default() -> Self {
         Self {
+            execution: Execution::Native,
             task: OrcaTask::default(),
             qmmm_calculation: OrcaTask::Optimize,
             qmmm_opt: false,
@@ -1015,7 +1033,7 @@ impl OrcaParams {
     }
 
     pub fn gpu_unavailable(&self) -> Option<&'static str> {
-        if !cfg!(target_os = "linux") || self.task == OrcaTask::CosmoRs {
+        if !self.execution.linux() || self.task == OrcaTask::CosmoRs {
             return Some("ORCA GPU acceleration requires a Linux SCF calculation.");
         }
 
@@ -1030,16 +1048,21 @@ impl OrcaParams {
             );
         }
 
-        let composite = ["PBEh-3c", "HF-3c", "B3LYP-3c", "r2SCAN-3c", "B97-3c"]
+        if matches!(self.method_group(), Some("GGA" | "Meta-GGA"))
+            || ["r2SCAN-3c", "B97-3c"]
+                .iter()
+                .any(|m| method.eq_ignore_ascii_case(m))
+        {
+            return Some(
+                "ORCA 7 uses RI-J for this method. For GPU RI-JK, choose HF or a hybrid such as PBE0.",
+            );
+        }
+
+        let composite = ["PBEh-3c", "HF-3c", "B3LYP-3c"]
             .iter()
             .any(|m| method.eq_ignore_ascii_case(m));
-        if !composite
-            && !matches!(
-                self.method_group(),
-                Some("Hartree–Fock" | "GGA" | "Meta-GGA" | "Hybrid")
-            )
-        {
-            return Some("Select a listed HF or non-range-separated DFT method for GPU RI-JK.");
+        if !composite && !matches!(self.method_group(), Some("Hartree–Fock" | "Hybrid")) {
+            return Some("Select HF or a listed non-range-separated hybrid for GPU RI-JK.");
         }
 
         None
@@ -1970,6 +1993,7 @@ pub struct JobFile {
 
 /// One ORCA run, ready to start.
 pub struct OrcaJob {
+    pub execution: Execution,
     pub input: String,
     /// "parameters", "text", or "upload".
     pub mode: &'static str,
@@ -2013,6 +2037,7 @@ impl OrcaJob {
         }
 
         Self {
+            execution: params.execution.clone(),
             input: params.make_input(title),
             mode: "parameters",
             inputs: Vec::new(),
@@ -2058,6 +2083,7 @@ impl OrcaJob {
             .filter(|points| (8..=160).contains(points));
 
         Self {
+            execution: Execution::Native,
             input,
             mode,
             files,
@@ -2114,15 +2140,17 @@ pub(crate) fn check_mpi(orca: &Path, input: &str) -> io::Result<()> {
     }
 }
 
-/// Select xTB for this ORCA process, including pasted and uploaded inputs.
-fn set_xtb_executable(command: &mut Command, input: &str) -> io::Result<()> {
-    let method = input
+fn xtb_method(input: &str) -> Option<&str> {
+    input
         .lines()
         .filter_map(|line| line.split('#').next()?.trim_start().strip_prefix('!'))
         .flat_map(str::split_whitespace)
-        .find(|word| is_external_xtb(word));
+        .find(|word| is_external_xtb(word))
+}
 
-    let Some(method) = method else {
+/// Select xTB for this ORCA process, including pasted and uploaded inputs.
+fn set_xtb_executable(command: &mut Command, input: &str) -> io::Result<()> {
+    let Some(method) = xtb_method(input) else {
         return Ok(());
     };
 
@@ -2189,9 +2217,6 @@ pub(super) fn run_in(
     control: &RunControl,
     directory: std::path::PathBuf,
 ) -> io::Result<AdapterResult> {
-    let executable = find_executable(Tool::Orca)?;
-    check_mpi(&executable, &job.input)?;
-
     control.set_directory(&directory);
 
     let input = directory.join(format!("{BASE}.inp"));
@@ -2230,24 +2255,39 @@ pub(super) fn run_in(
         })?;
     }
 
-    let mut command = Command::new(&executable);
-    set_xtb_executable(&mut command, &job.input)?;
-
-    command
-        .arg(input.file_name().unwrap())
-        .current_dir(&directory);
-
     let goat_kind = goat::input_kind(&job.input);
     let progress = progress::Orca::new(goat_kind.map(|kind| (directory.as_path(), kind.keyword())));
     let log = out_path.clone();
     let watcher = ProgressWatcher::start(control, progress, move || Some(log.clone()));
-    let execution = run_tool_logged(
-        &mut command,
-        Tool::Orca,
-        "a quantum chemistry calculation",
-        Some(control),
-        Some(&out_path),
-    );
+    let execution = match &job.execution {
+        Execution::Native => {
+            let executable = find_executable(Tool::Orca)?;
+            check_mpi(&executable, &job.input)?;
+            let mut command = Command::new(&executable);
+            set_xtb_executable(&mut command, &job.input)?;
+            command
+                .arg(input.file_name().unwrap())
+                .current_dir(&directory);
+
+            run_tool_logged(
+                &mut command,
+                Tool::Orca,
+                "a quantum chemistry calculation",
+                Some(control),
+                Some(&out_path),
+            )
+        }
+        #[cfg(windows)]
+        Execution::Wsl(settings) => {
+            let task = crate::external_tools::wsl::Job::Orca {
+                parallel: requested_procs(&job.input) > 1,
+                gxtb: xtb_method(&job.input).is_some_and(|m| m.eq_ignore_ascii_case("g-xTB")),
+                files: job.files.iter().map(|f| f.name.as_str()).collect(),
+            };
+
+            settings.run(task, &directory, control, &out_path)
+        }
+    };
     drop(watcher);
     if control.is_abort_requested() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "Run cancelled"));
@@ -2286,7 +2326,7 @@ pub(super) fn run_in(
 
     if job.input.lines().any(|line| line.trim() == MOLDEN_REQUEST)
         && directory.join(GBW).is_file()
-        && let Err(error) = export_molden(&directory, control)
+        && let Err(error) = export_molden(&job.execution, &directory, control)
     {
         if control.is_abort_requested() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Run cancelled"));
@@ -2297,7 +2337,7 @@ pub(super) fn run_in(
 
     if let Some(points) = job.esp_grid_points {
         control.set_note("Exporting the electrostatic potential cube");
-        if let Err(error) = export_esp_cube(&executable, &directory, &text, points, control) {
+        if let Err(error) = export_esp_cube(&job.execution, &directory, &text, points, control) {
             if control.is_abort_requested() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Run cancelled"));
             }
@@ -2386,6 +2426,15 @@ pub(super) fn run_in(
     files.sort();
 
     details["tool_slug"] = json!("orca");
+    if job.execution != Execution::Native {
+        details["execution"] = json!("wsl");
+    }
+    if text.contains("USEGPU has been disabled") {
+        details["gpu_warning"] =
+            json!("ORCA disabled GPU acceleration. Check input.out for the reason.");
+    } else if text.contains("SETTING UP GPU DATA") {
+        details["gpu_setup"] = json!(true);
+    }
     details["input_mode"] = json!(job.mode);
     details["summary"] = job.summary;
     details["run_log_dir"] = json!(directory);
@@ -2440,30 +2489,46 @@ pub(crate) fn include_molden(result: &mut AdapterResult) {
 }
 
 /// Reuse an earlier export or the Molden file written by xTB.
-pub(crate) fn export_molden(directory: &Path, control: &RunControl) -> io::Result<PathBuf> {
+pub(crate) fn export_molden(
+    execution: &Execution,
+    directory: &Path,
+    control: &RunControl,
+) -> io::Result<PathBuf> {
     let molden = directory.join(MOLDEN);
     if nonempty(&molden) {
         return Ok(molden);
     }
 
-    let executable = find_executable(Tool::Orca)?;
-    let helper = helper_program(&executable, "orca_2mkl");
-    if !helper.is_file() {
-        return Err(io::Error::other(
-            "Could not find orca_2mkl next to the ORCA executable.",
-        ));
-    }
-
     control.set_note("Exporting orbital coefficients");
-    let mut command = Command::new(helper);
-    command.args([BASE, "-molden"]).current_dir(directory);
-    let export = run_tool_logged(
-        &mut command,
-        Tool::Orca,
-        "Molden export",
-        Some(control),
-        Some(&directory.join("orbital-export.log")),
-    );
+    let log = directory.join("orbital-export.log");
+    let export = match execution {
+        Execution::Native => {
+            let helper = helper_program(&find_executable(Tool::Orca)?, "orca_2mkl");
+            if !helper.is_file() {
+                return Err(io::Error::other(
+                    "Could not find orca_2mkl next to the ORCA executable.",
+                ));
+            }
+
+            let mut command = Command::new(helper);
+            command.args([BASE, "-molden"]).current_dir(directory);
+
+            run_tool_logged(
+                &mut command,
+                Tool::Orca,
+                "Molden export",
+                Some(control),
+                Some(&log),
+            )
+        }
+        #[cfg(windows)]
+        Execution::Wsl(settings) => settings.run(
+            crate::external_tools::wsl::Job::Molden,
+            directory,
+            control,
+            &log,
+        ),
+    };
 
     // A failed or cancelled export can leave a partial file.
     if export.is_err() || !nonempty(&molden) {
@@ -2479,7 +2544,7 @@ pub(crate) fn export_molden(directory: &Path, control: &RunControl) -> io::Resul
 }
 
 fn export_esp_cube(
-    orca: &Path,
+    execution: &Execution,
     directory: &Path,
     text: &str,
     points: u32,
@@ -2490,29 +2555,48 @@ fn export_esp_cube(
         return Err(io::Error::other("Requires ORCA 6.1 or newer."));
     }
 
-    let plot = helper_program(&orca, "orca_plot");
-    if !plot.is_file() {
-        return Err(io::Error::other(
-            "Could not find orca_plot next to the ORCA executable.",
-        ));
-    }
     if !directory.join(format!("{BASE}.densities")).is_file() {
         return Err(io::Error::other("ORCA did not save a density file."));
     }
 
     let plot_input = directory.join("esp-plot.txt");
-    fs::write(&plot_input, output::esp_cube_plot_script(BASE, points))?;
+    let script = if version.is_some_and(|v| v.0 >= 7) {
+        // ORCA 7 renumbered format, generate and exit.
+        format!("1\n43\n{BASE}.scfp\n6\n7\n4\n{points} {points} {points}\n12\n13\n")
+    } else {
+        output::esp_cube_plot_script(BASE, points)
+    };
+    fs::write(&plot_input, script)?;
     let plot_log = directory.join("esp-plot.log");
-    let mut command = Command::new(plot);
-    command.args([GBW, "-i"]).current_dir(directory);
-    run_tool_with_io(
-        &mut command,
-        Tool::Orca,
-        "electrostatic potential plotting",
-        Some(control),
-        Stdio::from(fs::File::open(plot_input)?),
-        Some(&plot_log),
-    )
+    match execution {
+        Execution::Native => {
+            let plot = helper_program(&find_executable(Tool::Orca)?, "orca_plot");
+            if !plot.is_file() {
+                return Err(io::Error::other(
+                    "Could not find orca_plot next to the ORCA executable.",
+                ));
+            }
+
+            let mut command = Command::new(plot);
+            command.args([GBW, "-i"]).current_dir(directory);
+
+            run_tool_with_io(
+                &mut command,
+                Tool::Orca,
+                "electrostatic potential plotting",
+                Some(control),
+                Stdio::from(fs::File::open(plot_input)?),
+                Some(&plot_log),
+            )
+        }
+        #[cfg(windows)]
+        Execution::Wsl(settings) => settings.run(
+            crate::external_tools::wsl::Job::Plot,
+            directory,
+            control,
+            &plot_log,
+        ),
+    }
     .map_err(|error| io::Error::other(format!("{error}\nSee esp-plot.log.")))?;
     if !directory.join(ESP_CUBE).is_file() {
         return Err(io::Error::other(

@@ -103,6 +103,8 @@ enum PacketType {
     RemoteCompute = 15,
     QuantumThreads = 16,
     ExternalExecutables = 17,
+    #[cfg(windows)]
+    QuantumWsl = 18,
 }
 
 impl PacketType {
@@ -126,6 +128,8 @@ impl PacketType {
             15 => Self::RemoteCompute,
             16 => Self::QuantumThreads,
             17 => Self::ExternalExecutables,
+            #[cfg(windows)]
+            18 => Self::QuantumWsl,
             _ => return None,
         })
     }
@@ -1688,6 +1692,13 @@ impl ToSave {
             packets.push((PacketType::QuantumThreads, out));
         }
 
+        #[cfg(windows)]
+        packets.push((
+            PacketType::QuantumWsl,
+            bincode::encode_to_vec(&self.quantum_wsl, bincode::config::standard())
+                .map_err(io::Error::other)?,
+        ));
+
         if !self.external_executables.is_empty() {
             let paths = (
                 self.external_executables.get(&Tool::Orca),
@@ -1747,6 +1758,15 @@ impl ToSave {
             };
 
             match packet_type {
+                #[cfg(windows)]
+                PacketType::QuantumWsl => {
+                    if let Ok((settings, _)) = bincode::decode_from_slice(
+                        payload,
+                        bincode::config::standard().with_limit::<65536>(),
+                    ) {
+                        to_save.quantum_wsl = settings;
+                    }
+                }
                 PacketType::ExternalExecutables => {
                     if let Ok(((orca, gromacs), _)) =
                         bincode::decode_from_slice::<(Option<PathBuf>, Option<PathBuf>), _>(

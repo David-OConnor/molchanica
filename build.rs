@@ -10,7 +10,12 @@ fn main() {
     backend_versions();
 
     println!("cargo:rustc-check-cfg=cfg(cuest)");
-    if cfg!(feature = "cuda") && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+    if cfg!(feature = "cuda")
+        && matches!(
+            env::var("CARGO_CFG_TARGET_OS").as_deref(),
+            Ok("linux" | "windows")
+        )
+    {
         println!("cargo:rustc-cfg=cuest");
     }
 

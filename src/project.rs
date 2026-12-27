@@ -2330,20 +2330,27 @@ pub(crate) fn apply(
     updates.lighting = true;
 }
 
-/// Closes the open project, and everything open in the workspace.
+pub(crate) fn close_blocker(state: &State) -> Option<&'static str> {
+    if !state.volatile.ongoing_computations.list().is_empty() {
+        return Some("Wait for active computations to finish before closing everything.");
+    }
+
+    if state.volatile.operating_mode != OperatingMode::Primary {
+        return Some("Finish molecule editing before closing everything.");
+    }
+
+    None
+}
+
+/// Closes everything in the workspace, including the project if open.
 pub fn close(
     state: &mut State,
     scene: &mut Scene,
     redraw: &mut RedrawFlags,
     updates: &mut EngineUpdates,
 ) -> io::Result<()> {
-    if !state.volatile.ongoing_computations.list().is_empty() {
-        return Err(invalid(
-            "Wait for active computations before closing a project",
-        ));
-    }
-    if state.volatile.operating_mode != OperatingMode::Primary {
-        return Err(invalid("Finish molecule editing before closing a project"));
+    if let Some(reason) = close_blocker(state) {
+        return Err(invalid(reason));
     }
 
     state.volatile.dialogs.conformer_import = None;

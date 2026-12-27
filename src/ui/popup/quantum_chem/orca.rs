@@ -162,6 +162,7 @@ impl OrcaForm {
     /// Default parameters, keeping the CPU cores and the other input modes' inputs.
     pub fn reset(&mut self) {
         let nprocs = self.params.nprocs;
+        let execution = self.params.execution.clone();
 
         *self = Self {
             mode: self.mode,
@@ -173,6 +174,7 @@ impl OrcaForm {
             ..Default::default()
         };
         self.params.nprocs = nprocs;
+        self.params.execution = execution;
     }
 
     /// The form as a saved run had it, keeping the CPU cores. Enter input gets the run's input,
@@ -360,6 +362,7 @@ impl OrcaForm {
 
     pub(super) fn text_job(&self) -> OrcaJob {
         let mut job = OrcaJob::from_text(self.text.clone(), "text", self.job_files());
+        job.execution = self.params.execution.clone();
         let mut files: Vec<_> = self.files.iter().collect();
 
         match input_geometry::orca(&self.text) {
@@ -1261,8 +1264,7 @@ fn scf_section_ui(params: &mut OrcaParams, ui: &mut Ui) {
                 DftGrid,
                 "DFT integration grid."
             );
-            #[cfg(target_os = "linux")]
-            {
+            if params.execution.linux() {
                 use crate::quantum_chem::orca::OrcaGpu;
 
                 if let Some(reason) = params.gpu_unavailable() {

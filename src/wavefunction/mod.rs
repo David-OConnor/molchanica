@@ -311,6 +311,8 @@ struct Job {
     result: mpsc::Receiver<io::Result<Sample>>,
 }
 
+type QuickVolumes = Vec<Result<(String, Cube), String>>;
+
 /// Replaces characters file names can't hold.
 fn file_label(text: &str) -> String {
     let label: String = text
@@ -345,7 +347,7 @@ pub(crate) struct Item {
     pub live: bool,
     pub displayed: Option<Request>,
     pending: Option<Job>,
-    density: Option<Job>,
+    quick: Option<mpsc::Receiver<QuickVolumes>>,
     pub error: Option<String>,
 }
 
@@ -383,7 +385,7 @@ impl Item {
             live: false,
             displayed: None,
             pending: None,
-            density: None,
+            quick: None,
             error: None,
         })
     }
@@ -470,12 +472,16 @@ impl Item {
         self.error = None;
     }
 
-    fn sample(&self, request: Request, sampler: Sampler, ctx: &Context, preview: bool) -> Job {
+    fn sample_preview(&self, sampler: Sampler, ctx: &Context) -> Job {
+        let request = self.view;
         let w = Arc::clone(&self.data);
         let ctx = ctx.clone();
         let (tx, result) = mpsc::channel();
         let frame = self.series.target;
-        let path = (preview && self.series.changing()).then(|| self.series.files[frame].clone());
+        let path = self
+            .series
+            .changing()
+            .then(|| self.series.files[frame].clone());
         let track = self.series.track;
 
         thread::spawn(move || {
@@ -602,17 +608,51 @@ pub(crate) fn save(path: &Path, source: &str) -> io::Result<()> {
     fs::write(path, source)
 }
 
-/// Quick density runs are independent of the orbital viewer.
-pub(crate) fn start_density(state: &mut State, i: usize, ctx: &Context) {
-    let item = &state.wavefunctions[i];
-    let request = Request {
+/// Sample the three independent volumes from one g-xTB run.
+pub(crate) fn start_quick_orbitals(state: &mut State, i: usize, ctx: &Context) {
+    let sampler = Sampler::new(state);
+    let item = &mut state.wavefunctions[i];
+    let density = Request {
         region: Region::around(&item.data, 0.2),
         field: Field::Density,
-        orbital: 0,
         flip: false,
+        ..item.view
     };
+    let mut requests = vec![(item.label(density), density)];
 
-    state.wavefunctions[i].density = Some(item.sample(request, Sampler::new(state), ctx, false));
+    let spin = item.spin();
+    for (label, orbital) in [("HOMO", spin.homo), ("LUMO", spin.lumo)] {
+        let Some(orbital) = orbital else {
+            crate::util::handle_err(&mut state.ui, format!("No {label} in {}", item.title()));
+            continue;
+        };
+
+        let request = Request {
+            field: Field::Orbital,
+            orbital,
+            ..density
+        };
+        requests.push((format!("{label} · {}", item.label(request)), request));
+    }
+
+    let w = Arc::clone(&item.data);
+    let ctx = ctx.clone();
+    let (tx, rx) = mpsc::channel();
+    item.quick = Some(rx);
+
+    thread::spawn(move || {
+        let volumes = requests
+            .into_iter()
+            .map(|(name, request)| {
+                let grid = sample(&w, request.region, request.field, request.orbital, &sampler)
+                    .map_err(|error| format!("{name}: {error}"))?;
+
+                Ok((name, grid))
+            })
+            .collect();
+        let _ = tx.send(volumes);
+        ctx.request_repaint();
+    });
 }
 
 pub(crate) fn grid_path(prefs_dir: &Path, name: &str) -> PathBuf {
@@ -652,6 +692,21 @@ fn receive(job: &mut Option<Job>) -> Option<(Request, usize, io::Result<Sample>)
     Some((job.request, job.frame, result))
 }
 
+fn receive_quick(job: &mut Option<mpsc::Receiver<QuickVolumes>>) -> QuickVolumes {
+    let Some(rx) = job else {
+        return Vec::new();
+    };
+
+    let volumes = match rx.try_recv() {
+        Ok(volumes) => volumes,
+        Err(mpsc::TryRecvError::Disconnected) => vec![Err("Sampling worker stopped".into())],
+        Err(mpsc::TryRecvError::Empty) => return Vec::new(),
+    };
+    *job = None;
+
+    volumes
+}
+
 /// Run at most one preview job per wavefunction. Skip superseded selections.
 pub(crate) fn update(
     state: &mut State,
@@ -662,10 +717,10 @@ pub(crate) fn update(
     let mut ready = Vec::new();
     let mut start = Vec::new();
     for (i, item) in state.wavefunctions.iter_mut().enumerate() {
-        if let Some((request, _, result)) = receive(&mut item.density) {
+        for result in receive_quick(&mut item.quick) {
             match result {
-                Ok(sample) => ready.push((None, item.label(request), sample.cube)),
-                Err(error) => crate::util::handle_err(&mut state.ui, error.to_string()),
+                Ok((name, grid)) => ready.push((None, name, grid)),
+                Err(error) => crate::util::handle_err(&mut state.ui, error),
             }
         }
 
@@ -735,6 +790,6 @@ pub(crate) fn update(
 
         let sampler = Sampler::new(state);
         let item = &mut state.wavefunctions[i];
-        item.pending = Some(item.sample(item.view, sampler, ctx, true));
+        item.pending = Some(item.sample_preview(sampler, ctx));
     }
 }

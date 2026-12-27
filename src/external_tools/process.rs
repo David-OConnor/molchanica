@@ -223,6 +223,26 @@ pub(crate) fn run_tool_with_io(
     stdin: Stdio,
     stdout_log: Option<&Path>,
 ) -> io::Result<()> {
+    run_with_cancel(
+        command,
+        tool,
+        workflow,
+        control,
+        stdin,
+        stdout_log,
+        terminate_child,
+    )
+}
+
+pub(super) fn run_with_cancel(
+    command: &mut Command,
+    tool: Tool,
+    workflow: &str,
+    control: Option<&RunControl>,
+    stdin: Stdio,
+    stdout_log: Option<&Path>,
+    terminate: impl FnOnce(&mut Child) -> io::Result<()>,
+) -> io::Result<()> {
     let name = tool.spec().name();
     if let Some(control) = control {
         control.check_cancelled(tool)?;
@@ -240,6 +260,10 @@ pub(crate) fn run_tool_with_io(
         .stderr(Stdio::piped());
     let _banner = RunBanner::new(workflow, name, command, stdout_log);
 
+    let mut captured = Captured {
+        log: stdout_log.map(fs::File::create).transpose()?,
+        ..Default::default()
+    };
     let mut child = command.spawn().map_err(|error| {
         io::Error::new(error.kind(), format!("unable to start {name}: {error}"))
     })?;
@@ -258,10 +282,6 @@ pub(crate) fn run_tool_with_io(
         spawn_output_reader(stdout, Stream::Stdout, output_tx.clone()),
         spawn_output_reader(stderr, Stream::Stderr, output_tx),
     ];
-    let mut captured = Captured {
-        log: stdout_log.map(fs::File::create).transpose()?,
-        ..Default::default()
-    };
 
     let status = loop {
         while let Ok(chunk) = output_rx.try_recv() {
@@ -269,7 +289,7 @@ pub(crate) fn run_tool_with_io(
         }
 
         if control.is_some_and(RunControl::is_abort_requested) {
-            terminate_child(&mut child)?;
+            terminate(&mut child)?;
             let _ = child.wait();
             join_output_readers(readers, name)?;
             output_rx
@@ -402,7 +422,7 @@ fn join_output_readers(
     Ok(())
 }
 
-fn terminate_child(child: &mut Child) -> io::Result<()> {
+pub(super) fn terminate_child(child: &mut Child) -> io::Result<()> {
     // The coordinator starts Python and model workers beneath it. They inherit
     // the isolated process group created by run_tool, including both output pipes.
     #[cfg(unix)]
