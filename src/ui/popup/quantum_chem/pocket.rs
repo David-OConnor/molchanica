@@ -1048,7 +1048,7 @@ impl Window {
         ui.separator();
         self.orca_controls(ui);
         self.electronic_state(state, site.as_ref(), ui);
-        self.position_controls(state, scene, updates, redraw, ui);
+        self.position_controls(state, redraw, ui);
 
         if ui
             .add_enabled(

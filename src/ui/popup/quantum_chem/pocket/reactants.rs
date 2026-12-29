@@ -8,13 +8,11 @@ use std::{
 };
 
 use egui::{Button, DragValue, RichText, Ui};
-use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::MolType;
 
 use super::{Comparison, Window, section_header, site_name};
 use crate::{
-    cam,
     edit_history::Operation,
     external_tools::RunControl,
     mol_manip::{self, ManipMode, ManipTarget, Pose},
@@ -217,8 +215,6 @@ impl Window {
     pub(super) fn position_controls(
         &mut self,
         state: &mut State,
-        scene: &mut Scene,
-        updates: &mut EngineUpdates,
         redraw: &mut RedrawFlags,
         ui: &mut Ui,
     ) {
@@ -394,7 +390,7 @@ impl Window {
         }
 
         if let Some(xyz) = apply {
-            match self.apply_reactants(state, scene, updates, redraw, &system, &xyz) {
+            match self.apply_reactants(state, redraw, &system, &xyz) {
                 Ok(()) => {
                     self.positioning.key = Some(self.positioning_key(state));
                     self.message.clear();
@@ -410,8 +406,6 @@ impl Window {
     fn apply_reactants(
         &self,
         state: &mut State,
-        scene: &mut Scene,
-        updates: &mut EngineUpdates,
         redraw: &mut RedrawFlags,
         system: &System,
         xyz: &[Vec3],
@@ -432,11 +426,9 @@ impl Window {
         for (_, after) in &poses {
             mol_manip::restore_pose(state, after, redraw);
         }
+
         state.volatile.history.push(Operation::Reactants(poses));
         state.to_save.save_flag = true;
-        let points: Vec<_> = xyz.iter().copied().map(Into::into).collect();
-        state.volatile.orbit_center = None;
-        cam::frame_points(state, scene, updates, &points, 1.);
 
         Ok(())
     }

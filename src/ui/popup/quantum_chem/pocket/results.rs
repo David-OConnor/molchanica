@@ -185,7 +185,10 @@ impl Window {
                 )
                 .clicked();
             if r.next < 5 && r.problem.is_none() {
-                if ui.button("Continue to end").clicked() {
+                if ui
+                    .button(RichText::new("Continue to end").color(COLOR_ACTION))
+                    .clicked()
+                {
                     request = Some(Request::Continue {
                         root: r.root.clone(),
                         until: Until::End,
@@ -194,7 +197,10 @@ impl Window {
                     });
                 }
 
-                if ui.button("Run next job").clicked() {
+                if ui
+                    .button(RichText::new("Run next job").color(COLOR_ACTION))
+                    .clicked()
+                {
                     request = Some(Request::Continue {
                         root: r.root.clone(),
                         until: Until::Next,
