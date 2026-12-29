@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bio_tools::run::{self, CommandSpec, ExitPolicy};
+
 use super::{
     manage::managed_disk_usage,
     paths::find_executable,
@@ -212,7 +214,11 @@ pub(crate) fn probe_version(tool: Tool, executable: &Path) -> io::Result<String>
         PROBE_TIMEOUT_NATIVE
     };
 
-    let output = probe(executable, spec.version_args, timeout)?;
+    let output = if tool.can_locate_executable() {
+        probe_native(executable, spec.version_args, timeout)?
+    } else {
+        probe(executable, spec.version_args, timeout)?
+    };
 
     if !output
         .to_lowercase()
@@ -226,7 +232,31 @@ pub(crate) fn probe_version(tool: Tool, executable: &Path) -> io::Result<String>
         )));
     }
 
+    // Both builds report "xtb version", but ordinary xTB can silently ignore --gxtb.
+    if tool == Tool::Gxtb && !probe_native(executable, &["--help"], timeout)?.contains("--gxtb") {
+        return Err(io::Error::other(format!(
+            "{} does not advertise --gxtb. Select the xtb executable from the g-xTB release.",
+            executable.display()
+        )));
+    }
+
     Ok(version_line(&output, spec.version_marker).to_owned())
+}
+
+// Drain both pipes while the program runs. ORCA's banner can fill a Windows pipe.
+fn probe_native(executable: &Path, args: &[&str], timeout: Duration) -> io::Result<String> {
+    let spec = CommandSpec::new(executable)
+        .args(args.iter().copied())
+        .exit_policy(ExitPolicy::AllowFailure)
+        .timeout(timeout);
+    let output = run::run(&spec).map_err(|error| {
+        io::Error::new(
+            error.io_error_kind().unwrap_or(io::ErrorKind::Other),
+            format!("{} — {error}", executable.display()),
+        )
+    })?;
+
+    Ok(output.stdout_lossy() + &output.stderr_lossy())
 }
 
 /// Probe every tool concurrently, streaming each result as soon as it is available.

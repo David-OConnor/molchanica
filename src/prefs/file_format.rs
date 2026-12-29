@@ -1544,6 +1544,15 @@ impl UiPrefs {
 
 // --- Top-level save / load. ---
 
+// Append only. Older packets end after GROMACS.
+const EXECUTABLE_SLOTS: [Tool; 5] = [
+    Tool::Orca,
+    Tool::Gromacs,
+    Tool::Xtb,
+    Tool::Gxtb,
+    Tool::Gemmi,
+];
+
 impl ToSave {
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let mut packets: Vec<(PacketType, Vec<u8>)> = Vec::new();
@@ -1700,10 +1709,7 @@ impl ToSave {
         ));
 
         if !self.external_executables.is_empty() {
-            let paths = (
-                self.external_executables.get(&Tool::Orca),
-                self.external_executables.get(&Tool::Gromacs),
-            );
+            let paths = EXECUTABLE_SLOTS.map(|tool| self.external_executables.get(&tool));
             packets.push((
                 PacketType::ExternalExecutables,
                 bincode::encode_to_vec(paths, bincode::config::standard())
@@ -1768,18 +1774,19 @@ impl ToSave {
                     }
                 }
                 PacketType::ExternalExecutables => {
-                    if let Ok(((orca, gromacs), _)) =
-                        bincode::decode_from_slice::<(Option<PathBuf>, Option<PathBuf>), _>(
-                            payload,
+                    let mut rest = payload;
+                    for tool in EXECUTABLE_SLOTS {
+                        let Ok((path, used)) = bincode::decode_from_slice::<Option<PathBuf>, _>(
+                            rest,
                             bincode::config::standard().with_limit::<65536>(),
-                        )
-                    {
-                        to_save.external_executables.extend(
-                            [Tool::Orca, Tool::Gromacs]
-                                .into_iter()
-                                .zip([orca, gromacs])
-                                .filter_map(|(tool, path)| Some((tool, path?))),
-                        );
+                        ) else {
+                            break;
+                        };
+
+                        if let Some(path) = path {
+                            to_save.external_executables.insert(tool, path);
+                        }
+                        rest = &rest[used..];
                     }
                 }
                 PacketType::QuantumThreads => {

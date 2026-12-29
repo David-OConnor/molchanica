@@ -753,11 +753,8 @@ fn results(
                 .clicked()
             {
                 editor.export_kind = Some(kind);
-                editor.export_dialog = FileDialog::new()
-                    .add_save_extension(format, ext)
-                    .default_save_extension(format)
-                    .default_file_name(result.export_name());
-                editor.export_dialog.save_file();
+                editor.export_dialog = FileDialog::new().add_save_extension(format, ext);
+                editor.export_dialog.save_file(result.export_name());
             }
 
             let undo = result.applied;

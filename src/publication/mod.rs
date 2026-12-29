@@ -620,11 +620,8 @@ pub fn show(state: &mut State, scene: &Scene, ctx: &Context) {
                     let ready = p.figure.as_ref().is_some_and(|f| f.settings == p.library.settings);
                     if ui.add_enabled(ready, egui::Button::new("Save PNG…")).clicked() {
                         p.pending_save = p.figure.clone();
-                        p.dialog = FileDialog::new()
-                            .default_file_name("figure.png")
-                            .add_save_extension("PNG", "png")
-                            .default_save_extension("PNG");
-                        p.dialog.save_file();
+                        p.dialog = FileDialog::new().add_save_extension("PNG", "png");
+                        p.dialog.save_file("figure.png");
                     }
                 });
             });

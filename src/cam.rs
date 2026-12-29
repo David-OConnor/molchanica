@@ -761,6 +761,18 @@ pub fn zoom_selection(
         return Err("Selection contains no atoms".into());
     }
 
+    frame_points(state, scene, updates, &points, buffer);
+
+    Ok(())
+}
+
+pub(crate) fn frame_points(
+    state: &mut State,
+    scene: &mut Scene,
+    updates: &mut EngineUpdates,
+    points: &[Vec3],
+    buffer: f32,
+) {
     let center = mean_position(points.iter().copied());
     let radius = points
         .iter()
@@ -777,8 +789,6 @@ pub fn zoom_selection(
     set_flashlight(scene);
     updates.lighting = true;
     state.ui.cam_snapshot = None;
-
-    Ok(())
 }
 
 /// Heavy-atom positions of visible molecules, other than `exclude`. Omits water, which is

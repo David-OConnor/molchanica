@@ -217,12 +217,28 @@ struct Common {
 
 /// Notes ride in the saved metadata, so the layout, and older projects, are unchanged.
 const NOTES_KEY: &str = "molchanica_notes";
+const ATOM_STATES_KEY: &str = "molchanica_atom_valences_and_charges";
 
 impl Common {
     fn capture(m: &MoleculeCommon) -> Self {
         let mut metadata = m.metadata.clone();
         if !m.notes.is_empty() {
             metadata.insert(NOTES_KEY.to_owned(), m.notes.clone());
+        }
+
+        if m.atoms
+            .iter()
+            .any(|a| a.explicit_valence.is_some() || a.formal_charge.is_some())
+        {
+            let states: Vec<_> = m
+                .atoms
+                .iter()
+                .map(|a| (a.explicit_valence, a.formal_charge))
+                .collect();
+            metadata.insert(
+                ATOM_STATES_KEY.to_owned(),
+                serde_json::to_string(&states).unwrap(),
+            );
         }
 
         Self {
@@ -318,6 +334,7 @@ impl Common {
                     posit: a.position,
                     element: Element::from_letter(&a.element)?,
                     explicit_valence: None,
+                    formal_charge: None,
                     role,
                     type_in_res: name,
                     type_in_res_general: a.general_name,
@@ -380,6 +397,19 @@ impl Common {
         let mut common = MoleculeCommon::new(self.ident, atoms, bonds, self.metadata, self.path);
         common.name = self.name;
         common.notes = common.metadata.remove(NOTES_KEY).unwrap_or_default();
+        if let Some(data) = common.metadata.remove(ATOM_STATES_KEY) {
+            let states: Vec<(Option<u8>, Option<i8>)> = serde_json::from_str(&data)
+                .map_err(|_| invalid("Invalid atom valences or charges"))?;
+            if states.len() != common.atoms.len() {
+                return Err(invalid("Inconsistent atom state count"));
+            }
+
+            for (atom, (valence, charge)) in common.atoms.iter_mut().zip(states) {
+                atom.explicit_valence = valence;
+                atom.formal_charge = charge;
+            }
+        }
+
         common.filename = self.filename;
         common.atom_posits = self.positions;
         common.visibility = vis_from_byte(self.visible);

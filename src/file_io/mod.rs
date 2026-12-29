@@ -24,7 +24,6 @@ use bio_files::{
 };
 use chrono::Utc;
 use dynamics::params::amber::ProtFfChargeMapSet;
-use egui_file_dialog::{FileDialogConfig, Filter};
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::{
@@ -115,10 +114,14 @@ fn complete_small_molecule_hydrogens(mol: &mut MoleculeCommon) {
     if !has_hydrogens || missing_carbon_h {
         println!("Small molecule {} missing hydrogens; adding.", mol.ident);
         mol.populate_hydrogens();
-    } else if mol.atoms.iter().any(|a| a.explicit_valence.is_some()) {
+    } else if mol
+        .atoms
+        .iter()
+        .any(|a| a.explicit_valence.is_some() || a.formal_charge.is_some())
+    {
         mol.update_next_sn();
         for i in 0..mol.atoms.len() {
-            if mol.atoms[i].explicit_valence.is_some() {
+            if mol.atoms[i].explicit_valence.is_some() || mol.atoms[i].formal_charge.is_some() {
                 mol.populate_hydrogens_on_atom(i);
             }
         }
@@ -1190,7 +1193,8 @@ impl State {
                     view.map.save(path)
                 } else {
                     let _conversion = lock_density_conversion();
-                    view.map.save_sf_or_mtz(path, Some(&gemmi_dir()?))
+                    view.map
+                        .save_sf_or_mtz(path, Some(&find_executable(Tool::Gemmi)?))
                 };
             }
             "dcd" | "xtc" | "trr" => {
@@ -1743,7 +1747,7 @@ fn read_density_file(path: &Path) -> io::Result<DensityMap> {
     if extension == "mtz" || extension == "cif" {
         let _conversion = lock_density_conversion();
 
-        return DensityMap::load_sf_or_mtz(path, Some(&gemmi_dir()?));
+        return DensityMap::load_sf_or_mtz(path, Some(&find_executable(Tool::Gemmi)?));
     }
 
     DensityMap::load(path)
@@ -1758,19 +1762,6 @@ pub(crate) fn lock_density_conversion() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The directory holding the `gemmi` executable, which opens structure-factor mmCIF and MTZ files.
-/// Installed from the Tools panel, like other external tools.
-pub fn gemmi_dir() -> io::Result<PathBuf> {
-    let exe = find_executable(Tool::Gemmi)?;
-
-    exe.parent().map(Path::to_path_buf).ok_or_else(|| {
-        io::Error::new(
-            ErrorKind::NotFound,
-            format!("{} has no parent directory", exe.display()),
-        )
-    })
-}
-
 /// Save a molecule to disk, prompting for a location.
 ///
 /// A free function rather than a method on `MoleculeCommon`: the type is defined in `mol_defs`, and
@@ -1780,17 +1771,13 @@ pub fn save_mol(
     mol_type: MolType,
     dialog: &mut FileDialog,
 ) -> io::Result<()> {
-    let fname_default = {
-        let name = if mol.ident.is_empty() {
-            "molecule".to_string()
-        } else {
-            mol.ident.clone()
-        };
-        format!("{name}.{}", mol_type.default_file_ext())
+    let name = if mol.ident.is_empty() {
+        "molecule"
+    } else {
+        &mol.ident
     };
 
-    dialog.config_mut().default_file_name = fname_default;
-    dialog.save_file();
+    dialog.save_file(&format!("{name}.{}", mol_type.default_file_ext()));
 
     Ok(())
 }
@@ -1847,15 +1834,7 @@ pub fn save_mol_set_as_gro(
 
 /// Save Snapshots (a MD trajectory) to disk.
 pub fn save_trajectory(dialog: &mut FileDialog) -> io::Result<()> {
-    let fname_default = {
-        let ext_default = "dcd";
-
-        let name = "molchanica_traj".to_string();
-        format!("{name}.{ext_default}")
-    };
-
-    dialog.config_mut().default_file_name = fname_default;
-    dialog.save_file();
+    dialog.save_file("molchanica_traj.dcd");
 
     Ok(())
 }
@@ -1901,84 +1880,46 @@ pub struct FileDialogs {
 
 impl Default for FileDialogs {
     fn default() -> Self {
-        let parquet_descrip = "Parquet mol DB".to_owned();
-
-        let mut exts_all = vec![
-            "mcproj", "cif", "pdb", "mol", "mol2", "mol2c", "sdf", "xyz", "pdbqt", "gro", "map",
-            "mtz", "frcmod", "dat", "prmtop", "pmp", "parquet", "trr", "xtc", "dcd", "mdp",
-        ];
-        exts_all.extend(sequence::seq_exts_open());
-        exts_all.extend(["cube", "cub"]);
-
+        let parquet_descrip = "Parquet mol DB";
+        let sequence = sequence::seq_exts_open();
         let molden = ["molden", "molden.input"];
         let run = [
             "json", "zip", "toml", "inp", "out", "hess", "carthess", "allxyz", "dat", "xyz",
         ];
-        let mut supported = exts_all.clone();
+        let mut supported = vec![
+            "mcproj", "cif", "pdb", "mol", "mol2", "mol2c", "sdf", "xyz", "pdbqt", "gro", "map",
+            "mtz", "frcmod", "dat", "prmtop", "pmp", "parquet", "trr", "xtc", "dcd", "mdp", "cube",
+            "cub",
+        ];
+        supported.extend_from_slice(&sequence);
         supported.extend(molden);
         supported.extend(run);
         supported.sort_unstable();
         supported.dedup();
 
-        let mut load = FileDialog::new()
-            .add_file_filter_extensions("Molchanica project", vec!["mcproj"])
+        let load = FileDialog::new()
+            .add_file_filter("All supported files", &supported)
+            .add_file_filter("Molchanica project", &["mcproj"])
             .add_file_filter(
-                "All supported files",
-                &supported,
-                Filter::new(move |path: &Path| {
-                    bio_files::molden::is_molden(path)
-                        || crate::quantum_chem::runs::is_run_file(path)
-                        || crate::quantum_chem::vibrations::standalone(path)
-                        || crate::quantum_chem::pes::is_pes_file(path)
-                        || path
-                            .extension()
-                            .and_then(|ext| ext.to_str())
-                            .is_some_and(|ext| exts_all.contains(&ext))
-                }),
-            )
-            .add_file_filter_extensions(
                 "Molecule (small)",
-                vec!["mol", "mol2", "mol2c", "sdf", "xyz", "pdbqt", "prmtop"],
+                &["mol", "mol2", "mol2c", "sdf", "xyz", "pdbqt", "prmtop"],
             )
-            .add_file_filter_extensions("GROMACS molecule input", vec!["gro"])
-            .add_file_filter_extensions("Protein (CIF)", vec!["cif"])
-            .add_file_filter_extensions("Density", vec!["map", "mtz", "cif"])
-            .add_file_filter_extensions("Gaussian Cube", vec!["cube", "cub"])
-            .add_file_filter(
-                "Molden orbitals",
-                &molden,
-                Filter::new(bio_files::molden::is_molden),
-            )
-            .add_file_filter_extensions("Mol dynamics", vec!["frcmod", "dat", "lib", "prmtop"])
-            //
-            .add_file_filter_extensions("TRR (trajectory)", vec!["trr"])
-            .add_file_filter_extensions("XTC (trajectory)", vec!["xtc"])
-            .add_file_filter_extensions("DCD (trajectory)", vec!["dcd"])
-            //
-            .add_file_filter_extensions("PMP (Pharmacophore)", vec!["pmp"])
-            .add_file_filter_extensions(&parquet_descrip, vec!["parquet"])
-            .add_file_filter_extensions("MDP (MD params)", vec!["mdp"])
-            .add_file_filter_extensions(
-                "Sequence (FASTA, GenBank, SnapGene, AB1)",
-                sequence::seq_exts_open(),
-            )
-            .add_file_filter(
-                "Quantum chemistry run or ORCA input/output",
-                &run,
-                Filter::new(|path| {
-                    crate::quantum_chem::runs::is_run_file(path)
-                        || crate::quantum_chem::vibrations::standalone(path)
-                        || crate::quantum_chem::pes::is_pes_file(path)
-                }),
-            )
-            .default_file_filter("All supported files");
+            .add_file_filter("GROMACS molecule input", &["gro"])
+            .add_file_filter("Protein (CIF)", &["cif"])
+            .add_file_filter("Density", &["map", "mtz", "cif"])
+            .add_file_filter("Gaussian Cube", &["cube", "cub"])
+            .add_file_filter("Molden orbitals", &molden)
+            .add_file_filter("Mol dynamics", &["frcmod", "dat", "lib", "prmtop"])
+            .add_file_filter("TRR (trajectory)", &["trr"])
+            .add_file_filter("XTC (trajectory)", &["xtc"])
+            .add_file_filter("DCD (trajectory)", &["dcd"])
+            .add_file_filter("PMP (Pharmacophore)", &["pmp"])
+            .add_file_filter(parquet_descrip, &["parquet"])
+            .add_file_filter("MDP (MD params)", &["mdp"])
+            .add_file_filter("Sequence (FASTA, GenBank, SnapGene, AB1)", &sequence)
+            .add_file_filter("Quantum chemistry run or ORCA input/output", &run);
 
-        // Double-clicking a quantum chemistry run's folder opens it in the egui picker.
-        load.set_open_directory_filter(Filter::new(|dir: &Path| {
-            !crate::quantum_chem::runs::is_run_folder(dir)
-        }));
-
-        let cfg_save = FileDialogConfig::default()
+        let save = FileDialog::new()
             .add_save_extension("Protein (CIF)", "cif")
             .add_save_extension("Mol2", "mol2")
             .add_save_extension("SDF", "sdf")
@@ -1988,54 +1929,17 @@ impl Default for FileDialogs {
             .add_save_extension("Map", "map")
             .add_save_extension("MTZ", "mtz")
             .add_save_extension("Prmtop", "prmtop")
-            //
             .add_save_extension("TRR", "trr")
             .add_save_extension("XTC", "xtc")
             .add_save_extension("DCD", "dcd")
             .add_save_extension("MDP (MD params)", "mdp")
-            //
-            .add_save_extension("Pharmacophore", "pmp"); // Our own phormacophore format
+            .add_save_extension("Pharmacophore", "pmp");
 
-        let save = FileDialog::with_config(cfg_save);
-
-        let cfg_screening = FileDialogConfig {
-            title: Some("Select screening folder".to_string()),
-            ..Default::default()
-        };
-
-        let screening = FileDialog::with_config(cfg_screening.clone());
-        let parquet_mols_dir = FileDialog::with_config(cfg_screening);
-
-        let mol_file_descrip = "Molecule (SDF, Mol2)".to_owned();
-
-        let parquet_mol_file = FileDialog::new()
-            .title("Select a molecule file")
-            .add_file_filter_extensions(&mol_file_descrip, vec!["sdf", "mol2", "mol"])
-            .default_file_filter(&mol_file_descrip);
-
-        let parquet_db_load = FileDialog::new()
-            .add_file_filter_extensions(&parquet_descrip, vec!["parquet"])
-            .default_file_filter(&parquet_descrip);
-
-        let parquet_db_save = FileDialog::new()
-            .add_save_extension(&parquet_descrip, "parquet")
-            .default_save_extension(&parquet_descrip)
-            .default_file_name("molecules.parquet");
-
-        let cfg_save_md = FileDialogConfig {
-            title: Some("Select a folder to save MD files".to_string()),
-            ..Default::default()
-        };
-        let save_md = FileDialog::with_config(cfg_save_md);
-
-        let cfg_save_gro = FileDialogConfig::default().add_save_extension("GRO", "gro");
-        let save_gro = FileDialog::with_config(cfg_save_gro).default_save_extension("GRO");
-
-        let cfg_save_seq = FileDialogConfig::default()
-            .add_save_extension("FASTA", "fasta")
-            .add_save_extension("GenBank", "gb")
-            .add_save_extension("SnapGene (DNA)", "dna");
-        let save_seq = FileDialog::with_config(cfg_save_seq).default_save_extension("FASTA");
+        let mut open_md_run = FileDialog::new().title("Open MD run");
+        open_md_run.initial_directory = std::env::current_dir()
+            .ok()
+            .map(|dir| dir.join(crate::md::runs::OUTPUT_DIR))
+            .filter(|dir| dir.is_dir());
 
         Self {
             load,
@@ -2043,49 +1947,40 @@ impl Default for FileDialogs {
             conformer_import: None,
             conformer_save: FileDialog::new()
                 .title("Save conformer set")
-                .add_save_extension("Mol2 conformer set", "mol2c")
-                .default_save_extension("Mol2 conformer set"),
+                .add_save_extension("Mol2 conformer set", "mol2c"),
             conformer_save_source: None,
-            project_load: FileDialog::new()
-                .add_file_filter_extensions("Molchanica project", vec!["mcproj"]),
-            project_save: FileDialog::new()
-                .add_save_extension("Molchanica project", "mcproj")
-                .default_save_extension("Molchanica project")
-                .default_file_name("project.mcproj"),
-            screening,
-            parquet_db_save,
-            parquet_db_load,
-            parquet_mols_dir,
-            parquet_mol_file,
-            save_md,
-            open_md_run: FileDialog::with_config(FileDialogConfig {
-                title: Some("Open MD run".into()),
-                initial_directory: std::env::current_dir()
-                    .ok()
-                    .map(|dir| dir.join(crate::md::runs::OUTPUT_DIR))
-                    .filter(|dir| dir.is_dir())
-                    .unwrap_or_else(|| FileDialogConfig::default().initial_directory),
-                ..Default::default()
-            }),
+            project_load: FileDialog::new().add_file_filter("Molchanica project", &["mcproj"]),
+            project_save: FileDialog::new().add_save_extension("Molchanica project", "mcproj"),
+            screening: FileDialog::new().title("Select screening folder"),
+            parquet_db_save: FileDialog::new().add_save_extension(parquet_descrip, "parquet"),
+            parquet_db_load: FileDialog::new().add_file_filter(parquet_descrip, &["parquet"]),
+            parquet_mols_dir: FileDialog::new().title("Select screening folder"),
+            parquet_mol_file: FileDialog::new()
+                .title("Select a molecule file")
+                .add_file_filter("Molecule (SDF, Mol2)", &["sdf", "mol2", "mol"]),
+            save_md: FileDialog::new().title("Select a folder to save MD files"),
+            open_md_run,
             open_gromacs: FileDialog::new()
-                .add_file_filter_extensions(
+                .add_file_filter(
                     "GROMACS inputs",
-                    vec!["mdp", "gro", "top", "itp", "ndx", "cpt", "trr", "tng"],
+                    &["mdp", "gro", "top", "itp", "ndx", "cpt", "trr", "tng"],
                 )
-                .add_file_filter_extensions("MDP", vec!["mdp"])
-                .add_file_filter_extensions("GRO", vec!["gro"])
-                .add_file_filter_extensions("TOP", vec!["top"])
-                .add_file_filter_extensions("NDX", vec!["ndx"])
-                .add_file_filter_extensions("CPT / TRR / TNG", vec!["cpt", "trr", "tng"]),
+                .add_file_filter("MDP", &["mdp"])
+                .add_file_filter("GRO", &["gro"])
+                .add_file_filter("TOP", &["top"])
+                .add_file_filter("NDX", &["ndx"])
+                .add_file_filter("CPT / TRR / TNG", &["cpt", "trr", "tng"]),
             gromacs_file: None,
-            save_gro,
+            save_gro: FileDialog::new().add_save_extension("GRO", "gro"),
             save_gro_mol_set_i: None,
-            save_seq,
+            save_seq: FileDialog::new()
+                .add_save_extension("FASTA", "fasta")
+                .add_save_extension("GenBank", "gb")
+                .add_save_extension("SnapGene (DNA)", "dna"),
             save_seq_i: None,
             save_wavefunction: FileDialog::new()
                 .title("Save Molden wavefunction")
-                .add_save_extension("Molden", "molden")
-                .default_save_extension("Molden"),
+                .add_save_extension("Molden", "molden"),
             save_wavefunction_source: None,
             ff_params: FileDialog::new(),
             ff_params_op: None,

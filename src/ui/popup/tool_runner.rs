@@ -19,7 +19,6 @@ use egui::{
     Button, CollapsingHeader, Color32, ComboBox, DragValue, RichText, ScrollArea, TextEdit, Ui,
     UiBuilder,
 };
-use egui_file_dialog::{Filter, OpeningMode};
 use graphics::{AdapterInfo, DeviceType, EngineUpdates, Scene};
 use mol_defs::molecules::peptide::MoleculePeptide;
 use na_seq::{AminoAcid, SeqType, Sequence, SequenceData};
@@ -1437,16 +1436,8 @@ impl ToolWindow {
             preview: None,
             dialog: FileDialog::new(),
             file_action: None,
-            run_dialog: {
-                let mut dialog = FileDialog::new();
-                dialog
-                    .set_open_directory_filter(Filter::new(|dir: &Path| !runs::is_run_folder(dir)));
-
-                dialog
-            },
-            sequence_dialog: FileDialog::new()
-                .add_file_filter_extensions("Sequence files", seq_exts_open())
-                .default_file_filter("Sequence files"),
+            run_dialog: FileDialog::new(),
+            sequence_dialog: FileDialog::new().add_file_filter("Sequence files", &seq_exts_open()),
             sequence_file_target: None,
             pending_sequence: None,
             results_heading: None,
@@ -2682,7 +2673,7 @@ impl ToolWindow {
                 ))
             } else if !remote && !self.uses_wsl() && !external_tools::is_installed(tool) {
                 Some(if tool.can_locate_executable() {
-                    format!("{tool} could not be found. Use Locate executable in Tools.")
+                    format!("{tool} could not be found. Use Locate executable above.")
                 } else {
                     format!("{tool} isn't installed, or isn't on the PATH.")
                 })
@@ -3084,9 +3075,8 @@ impl ToolWindow {
     /// Choose saved runs to open, starting in `tool`'s runs folder.
     fn open_run_dialog(&mut self, tool: Tool, source: RunSource) {
         if let Some(folder) = runs::folder(tool) {
-            let config = self.run_dialog.config_mut();
-            config.opening_mode = OpeningMode::AlwaysInitialDir;
-            config.initial_directory = folder;
+            self.run_dialog.always_initial_dir = true;
+            self.run_dialog.initial_directory = Some(folder);
         }
 
         match source {
@@ -3557,13 +3547,9 @@ impl ToolWindow {
 
         if let Some(path) = export {
             self.dialog.clear_filters();
-            self.dialog.config_mut().default_file_name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            self.dialog.save_file(&name);
             self.file_action = Some(FileAction::Export(path));
-            self.dialog.save_file();
         }
 
         load

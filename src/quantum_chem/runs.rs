@@ -312,11 +312,6 @@ pub fn locate(path: &Path) -> io::Result<RunLocation> {
     Ok(RunLocation { directory, tool })
 }
 
-/// Whether `dir` is a run folder, or an unpacked `raw-results.zip`.
-pub fn is_run_folder(dir: &Path) -> bool {
-    is_run_dir(dir) || is_unpacked(dir)
-}
-
 /// Whether File → Open treats `path` as part of a saved run, by its name. Folders are checked
 /// with [`locate`] instead.
 pub fn is_run_file(path: &Path) -> bool {

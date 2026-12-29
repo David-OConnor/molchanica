@@ -39,7 +39,7 @@ pub(crate) struct Report {
 }
 
 // Use the Binding panel's heavy-atom threshold. Leave room for short polar H contacts.
-fn clearance(a: Element, b: Element) -> f64 {
+pub(super) fn clearance(a: Element, b: Element) -> f64 {
     use Element::{Hydrogen, Nitrogen, Oxygen, Sulfur};
 
     let allowance = match (a, b) {
@@ -50,7 +50,7 @@ fn clearance(a: Element, b: Element) -> f64 {
     radius(a) + radius(b) - allowance
 }
 
-fn radius(el: Element) -> f64 {
+pub(super) fn radius(el: Element) -> f64 {
     let r = f64::from(el.vdw_radius());
 
     if r > 0. { r } else { 1.7 }

@@ -44,7 +44,7 @@ use super::{
 use crate::{
     external_tools::{
         RunControl, Tool, find_executable,
-        paths::find_on_path,
+        paths::{configured_path, find_on_path},
         process::run_tool_with_io,
         run_tool_logged,
         shared_adapter::{AdapterResult, collect_files},
@@ -2140,31 +2140,46 @@ pub(crate) fn check_mpi(orca: &Path, input: &str) -> io::Result<()> {
     }
 }
 
-fn xtb_method(input: &str) -> Option<&str> {
+pub(crate) fn xtb_method(input: &str) -> Option<(&str, Tool)> {
     input
         .lines()
         .filter_map(|line| line.split('#').next()?.trim_start().strip_prefix('!'))
         .flat_map(str::split_whitespace)
-        .find(|word| is_external_xtb(word))
+        .find_map(|word| Some((word, xtb_program(word)?)))
+}
+
+pub(crate) fn xtb_program(method: &str) -> Option<Tool> {
+    if !is_external_xtb(method) {
+        return None;
+    }
+
+    Some(if method.eq_ignore_ascii_case("g-xTB") {
+        Tool::Gxtb
+    } else {
+        Tool::Xtb
+    })
 }
 
 /// Select xTB for this ORCA process, including pasted and uploaded inputs.
 fn set_xtb_executable(command: &mut Command, input: &str) -> io::Result<()> {
-    let Some(method) = xtb_method(input) else {
+    let Some((method, tool)) = xtb_method(input) else {
         return Ok(());
     };
 
-    // Standard xtb can ignore --gxtb and return a successful GFN2 result.
-    if method.eq_ignore_ascii_case("g-xTB") {
-        command.env("XTBEXE", find_executable(Tool::Gxtb)?);
-    } else if let Ok(xtb) = find_executable(Tool::Xtb) {
-        command.env("XTBEXE", xtb);
-        if method.eq_ignore_ascii_case("XTB0") || method.eq_ignore_ascii_case("GFN0-xTB") {
-            super::xtb_qc::gfn0_data_path(command);
+    match find_executable(tool) {
+        Ok(xtb) => {
+            command.env("XTBEXE", xtb);
+            if method.eq_ignore_ascii_case("XTB0") || method.eq_ignore_ascii_case("GFN0-xTB") {
+                super::xtb_qc::gfn0_data_path(command);
+            }
         }
-    } else if std::env::var_os("XTBEXE").is_some_and(|path| !Path::new(&path).is_file()) {
-        // Let ORCA look for otool_xtb or xtb beside its own executable.
-        command.env_remove("XTBEXE");
+        Err(error) if tool == Tool::Gxtb || configured_path(tool).is_some() => return Err(error),
+        Err(_) => {
+            // ORCA can use its own otool_xtb for ordinary xTB.
+            if std::env::var_os("XTBEXE").is_some_and(|path| !Path::new(&path).is_file()) {
+                command.env_remove("XTBEXE");
+            }
+        }
     }
 
     Ok(())
@@ -2281,7 +2296,7 @@ pub(super) fn run_in(
         Execution::Wsl(settings) => {
             let task = crate::external_tools::wsl::Job::Orca {
                 parallel: requested_procs(&job.input) > 1,
-                gxtb: xtb_method(&job.input).is_some_and(|m| m.eq_ignore_ascii_case("g-xTB")),
+                gxtb: matches!(xtb_method(&job.input), Some((_, Tool::Gxtb))),
                 files: job.files.iter().map(|f| f.name.as_str()).collect(),
             };
 

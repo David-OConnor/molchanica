@@ -13,7 +13,7 @@ use mol_defs::molecules::MolType;
 use crate::{
     button,
     drawing::EntityClass,
-    external_tools::{self, Tool},
+    external_tools::Tool,
     md,
     md::{MdBackend, launch_md, start_md_energy_computation},
     prefs::ToSave,
@@ -21,7 +21,7 @@ use crate::{
     ui::{
         COL_SPACING, COLOR_ACTION, COLOR_ACTIVE, COLOR_AMBER, COLOR_HIGHLIGHT, COLOR_INACTIVE,
         ROW_SPACING, flag_btn, misc, num_field, panels::md_viewer,
-        popup::external_tools::install_btn, sidebar::mol_picker::mol_type_color, util::open_dir,
+        popup::external_tools::backend_ui, sidebar::mol_picker::mol_type_color, util::open_dir,
     },
     util::{RedrawFlags, handle_err},
 };
@@ -212,12 +212,6 @@ pub fn md_setup(
                     });
             });
 
-            if state.to_save.md.backend == MdBackend::Gromacs
-                && !external_tools::is_installed(Tool::Gromacs)
-            {
-                install_btn(state, Tool::Gromacs, ui);
-            }
-
             if let Some(run) = &state.volatile.md_local.run {
                 if ui
                     .button(RichText::new("Abort").color(Color32::LIGHT_RED))
@@ -264,6 +258,17 @@ pub fn md_setup(
                 ui.label("GROMACS running");
             }
         });
+
+        let tool = match state.to_save.md.backend {
+            MdBackend::Gromacs => Some(Tool::Gromacs),
+            MdBackend::Orca => Some(Tool::Orca),
+            MdBackend::xTb => Some(Tool::Xtb),
+            MdBackend::Gxtb => Some(Tool::Gxtb),
+            MdBackend::Dynamics => state.force_fields.external_tool(),
+        };
+        if let Some(tool) = tool {
+            backend_ui(state, tool, ui);
+        }
 
         ui.add_space(ROW_SPACING / 2.);
         if using_gromacs_files(state) || using_native_mdp(state) {

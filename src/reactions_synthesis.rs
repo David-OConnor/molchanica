@@ -7,7 +7,6 @@ use std::{
 };
 
 use bio_apis::rhea;
-use egui_file_dialog::DialogState;
 use synthesis::broad_target::{
     LibraryInventory, LibraryRoute, ReactionFilters, ReactionLibrary, create_protocol_for_route,
 };
@@ -220,11 +219,8 @@ impl Default for ProtocolExport {
     fn default() -> Self {
         Self {
             dialog: FileDialog::new()
-                .add_file_filter_extensions("Markdown", vec!["md"])
                 .add_save_extension("Markdown", "md")
-                .id(egui::Id::unique("synthesis_protocol_save"))
-                .title("Save synthesis protocol")
-                .default_save_extension("Markdown"),
+                .title("Save synthesis protocol"),
             pending: None,
             message: None,
             error: None,
@@ -246,12 +242,11 @@ impl ProtocolExport {
                 }
             })
             .collect();
-        self.dialog.config_mut().default_file_name =
-            format!("protocol-{}.md", stem.trim_matches(['.', ' ']));
+        let name = format!("protocol-{}.md", stem.trim_matches(['.', ' ']));
         self.pending = Some((route.clone(), inventory.clone()));
         self.message = None;
         self.error = None;
-        self.dialog.save_file();
+        self.dialog.save_file(&name);
     }
 
     /// Updated with the other file dialogs even when the reactions popup is closed.
@@ -270,10 +265,7 @@ impl ProtocolExport {
                     }
                 }
             }
-        } else if matches!(
-            self.dialog.state(),
-            DialogState::Cancelled | DialogState::Closed
-        ) {
+        } else if !self.dialog.is_open() {
             self.pending = None;
         }
     }

@@ -155,11 +155,9 @@ pub fn save_seq_dialog(state: &mut State, i: usize) {
         })
         .collect();
 
-    let dialog = &mut state.volatile.dialogs.save_seq;
-    dialog.config_mut().default_file_name = format!("{name}.fasta");
-    dialog.save_file();
-
-    state.volatile.dialogs.save_seq_i = Some(i);
+    let dialogs = &mut state.volatile.dialogs;
+    dialogs.save_seq.save_file(&format!("{name}.fasta"));
+    dialogs.save_seq_i = Some(i);
 }
 
 /// The identifier we record in the open history for a file's sequences.

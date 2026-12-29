@@ -23,12 +23,10 @@ use dynamics::{
     },
 };
 use egui::{Color32, Label, RichText, ScrollArea, TextEdit, Ui};
-use egui_file_dialog::FileDialogConfig;
 use na_seq::AminoAcidGeneral;
 
 use crate::{
     button,
-    external_tools::{Tool, find_executable},
     file_io::{
         FileDialog,
         ff_params::{self as ff_io, ParamsFileOp, ParamsTarget},
@@ -356,7 +354,6 @@ pub struct FfParamsUi {
     pub last_dir: Option<std::path::PathBuf>,
     /// The result of the last load, save, or restore: (message, is error).
     pub status: Option<(String, bool)>,
-    pub gfnff_executable: Option<String>,
     pub gfnff_library: Option<String>,
     pub gfnff_molecule: usize,
     pub gfnff_report: Option<dynamics::params::potential::PotentialEvaluation>,
@@ -1104,42 +1101,30 @@ fn not_loaded(ui: &mut Ui) {
 /// Prompt for a file to load parameters from, or save them to. We handle the picked file in
 /// `on_file_picked`.
 fn open_file_dialog(state: &mut State, op: ParamsFileOp) {
-    let mut cfg = FileDialogConfig::default();
-    if let Some(dir) = &state.ui.ff_params.last_dir {
-        cfg.initial_directory = dir.clone();
-    }
+    let mut dialog = FileDialog::new();
+    dialog.initial_directory = state.ui.ff_params.last_dir.clone();
 
-    let dialog = match op {
+    match op {
         ParamsFileOp::Load(target) => {
             let exts: Vec<_> = target.load_formats().iter().map(|(_, e)| *e).collect();
             let filter = format!("{} parameters", target.descrip());
 
-            let mut dialog = FileDialog::with_config(cfg)
-                .add_file_filter_extensions(&filter, exts)
-                .title(&format!("Load {filter}"))
-                .default_file_filter(&filter);
-
+            dialog = dialog
+                .add_file_filter(&filter, &exts)
+                .title(&format!("Load {filter}"));
             dialog.pick_file();
-
-            dialog
         }
         ParamsFileOp::Save(target) => {
             let formats = target.formats();
-            for (descrip, ext) in formats {
-                cfg = cfg.add_save_extension(descrip, ext);
+            for &(descrip, ext) in formats {
+                dialog = dialog.add_save_extension(descrip, ext);
             }
 
-            let (descrip, ext) = formats[0];
-            let mut dialog = FileDialog::with_config(cfg)
-                .title(&format!("Save {} parameters", target.descrip()))
-                .default_save_extension(descrip)
-                .default_file_name(&format!("{}.{ext}", target.file_stem()));
-
-            dialog.save_file();
-
-            dialog
+            let (_, ext) = formats[0];
+            dialog = dialog.title(&format!("Save {} parameters", target.descrip()));
+            dialog.save_file(&format!("{}.{ext}", target.file_stem()));
         }
-    };
+    }
 
     state.volatile.dialogs.ff_params = dialog;
     state.volatile.dialogs.ff_params_op = Some(op);
@@ -1478,6 +1463,9 @@ pub(in crate::ui) fn ff_param_editor(state: &mut State, ui: &mut Ui) {
     });
 
     let family = state.force_fields.family;
+    if let Some(tool) = state.force_fields.external_tool() {
+        super::external_tools::backend_ui(state, tool, ui);
+    }
 
     if family.is_xtb() {
         gfnff_parameters(state, ui);
@@ -1628,35 +1616,21 @@ pub(in crate::ui) fn ff_param_editor(state: &mut State, ui: &mut Ui) {
     }
 }
 
-/// The xTB engine, and where to find libxtb and the executable. g-xTB's build has no libxtb.
-fn xtb_paths(
+fn xtb_library(
     set: &mut dynamics::params::gfnff::GfnffSet,
-    executable: &mut Option<String>,
     library: &mut Option<String>,
     ui: &mut Ui,
 ) {
-    use dynamics::params::gfnff::XtbMethod;
+    use dynamics::params::gfnff::GfnffEngine;
 
-    let gxtb = set.method == XtbMethod::Gxtb;
-    let tool = if gxtb { Tool::Gxtb } else { Tool::Xtb };
-    let path = executable.get_or_insert_with(|| {
-        set.executable
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    });
     let library = library.get_or_insert_with(|| {
         set.library
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default()
     });
-    ui.horizontal(|ui| {
-        use dynamics::params::gfnff::GfnffEngine;
 
-        if gxtb {
-            return;
-        }
+    ui.horizontal(|ui| {
         ui.label("Dynamics forces:");
         egui::ComboBox::from_id_salt("gfnff_engine")
             .selected_text(match set.engine {
@@ -1671,39 +1645,17 @@ fn xtb_paths(
                 ui.selectable_value(&mut set.engine, GfnffEngine::Executable, "Executable");
             });
     });
-    if !gxtb {
-        ui.horizontal(|ui| {
-            ui.label("libxtb file or directory:");
-            if ui.text_edit_singleline(library).lost_focus() {
-                set.library =
-                    (!library.trim().is_empty()).then(|| std::path::PathBuf::from(library.trim()));
-            }
-        });
-        ui.small("Auto prefers libxtb, then the executable. Blank library path uses XTB_LIBRARY or automatic discovery.");
-    }
+
     ui.horizontal(|ui| {
-        ui.label(if gxtb {
-            "g-xTB executable:"
-        } else {
-            "xTB executable:"
-        });
-        if ui.text_edit_singleline(path).lost_focus() {
-            let updated = (!path.trim().is_empty())
-                .then(|| std::path::PathBuf::from(path.trim()))
-                .or_else(|| find_executable(tool).ok());
-            if updated != set.executable {
-                set.executable = updated;
-            }
+        ui.label("libxtb file or directory:");
+        if ui.text_edit_singleline(library).lost_focus() {
+            set.library =
+                (!library.trim().is_empty()).then(|| std::path::PathBuf::from(library.trim()));
         }
     });
-    ui.small(if gxtb {
-        "Leave blank for the installed g-xTB or GXTB_EXECUTABLE."
-    } else {
-        "Inspection uses the executable for charges and energy terms. Leave blank for the installed xTB or XTB_EXECUTABLE/PATH."
-    });
+    ui.small("Auto prefers libxtb, then the executable. Blank library path uses XTB_LIBRARY or automatic discovery.");
 }
 
-/// GFN-FF, GFN2-xTB and g-xTB.
 fn surff_parameters(state: &mut State, ui: &mut Ui) {
     ui.label("SURFF · ORCA 7's universal force field, built per molecule by ORCA.");
     ui.label(
@@ -1770,14 +1722,11 @@ fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
     else {
         return;
     };
-    if !native {
-        xtb_paths(
-            set,
-            &mut state.ui.ff_params.gfnff_executable,
-            &mut state.ui.ff_params.gfnff_library,
-            ui,
-        );
+
+    if !native && method != XtbMethod::Gxtb {
+        xtb_library(set, &mut state.ui.ff_params.gfnff_library, ui);
     }
+
     let mut override_charge = set.total_charge.is_some();
     if ui
         .checkbox(&mut override_charge, "Override total simulation charge (e)")
@@ -1800,7 +1749,6 @@ fn gfnff_parameters(state: &mut State, ui: &mut Ui) {
     };
     if ui.button(reload).clicked() {
         state.force_fields.invalidate();
-        state.ui.ff_params.gfnff_executable = None;
         state.ui.ff_params.gfnff_library = None;
         state.ui.ff_params.gfnff_report = None;
         state.ui.ff_params.gfnff_job = None;

@@ -51,7 +51,11 @@ fn commands(state: &State) -> Vec<action_search::Command<Run>> {
             state.volatile.dialogs.project_load.pick_file();
         }),
         ("Save project", |state, _, _, _| {
-            state.volatile.dialogs.project_save.save_file();
+            state
+                .volatile
+                .dialogs
+                .project_save
+                .save_file("project.mcproj");
         }),
         ("Project Table", |state, _, _, _| {
             state.ui.project_table.open = true;
@@ -74,6 +78,9 @@ fn commands(state: &State) -> Vec<action_search::Command<Run>> {
         ("Protein design tools", |state, _, _, _| {
             state.ui.popup.protein_tools = true;
         }),
+        ("Protein tunnels, gorges and bottlenecks (CAVER profiles)", |state, _, _, _| {
+            state.ui.tunnels.open = true;
+        }),
         ("Selections and representation layers", |state, _, _, _| {
             state.ui.popup.selections = true;
         }),
@@ -89,7 +96,7 @@ fn commands(state: &State) -> Vec<action_search::Command<Run>> {
         ("Alignment screening", |state, _, _, _| {
             state.ui.popup.alignment_screening = true;
         }),
-        ("Third-party tools", |state, _, _, _| {
+        ("External tools", |state, _, _, _| {
             state.ui.popup.external_tools = true;
         }),
         ("Command files / macros", |state, _, _, _| {

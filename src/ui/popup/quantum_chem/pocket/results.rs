@@ -5,7 +5,6 @@ use std::{path::PathBuf, time::Duration};
 
 use bio_files::{BondType, Xyz, create_bonds};
 use egui::{Color32, Grid, RichText, Stroke, Ui};
-use egui_file_dialog::DialogState;
 use egui_plot::{Line, Plot, PlotPoints};
 use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::{Bond, small::MoleculeSmall};
@@ -455,7 +454,7 @@ impl Window {
                     Err(e) => format!("Could not save project. {e}"),
                 };
                 self.results.export = None;
-            } else if *dialog.state() == DialogState::Cancelled {
+            } else if !dialog.is_open() {
                 self.results.export = None;
             }
         }

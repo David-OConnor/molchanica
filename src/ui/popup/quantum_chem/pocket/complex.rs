@@ -121,7 +121,7 @@ impl Window {
         let label = selected
             .map(|i| ligand_name(state, i))
             .unwrap_or_else(|| "Choose ligand…".into());
-        ui.label(if slot == 0 {
+        ui.label(if slot == 0 && self.ligands.len() <= 1 {
             "Ligand:".into()
         } else {
             format!("Ligand {}:", slot + 1)
@@ -326,7 +326,7 @@ impl Window {
         }
 
         if self.settings.water {
-            ui.label("Implicit water. Multiple reactants start as one preassociated complex.");
+            ui.label("Implicit water. The run starts from the reactants’ positions in the scene.");
             return;
         }
 

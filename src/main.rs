@@ -15,6 +15,8 @@
 //! [S3 Geostd link](https://daedalus-mols.s3.us-east-1.amazonaws.com/amber_geostd)
 
 mod annotations;
+mod caver;
+mod chemistry;
 mod compute_caps;
 mod docking;
 mod drawing;
@@ -173,9 +175,9 @@ fn main() {
     // per-user data directory instead of beside the executable.
     external_tools::migrate_legacy_data();
 
-    // Managed GROMACS installs aren't on PATH.
+    // Use the same GROMACS executable for file conversions and MD.
     bio_files::gromacs::set_gmx_resolver(|| {
-        external_tools::find_executable(external_tools::Tool::Gromacs).ok()
+        external_tools::paths::executable_for_library(external_tools::Tool::Gromacs)
     });
 
     compute_caps::detect_in_background();

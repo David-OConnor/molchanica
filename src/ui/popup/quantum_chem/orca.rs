@@ -123,6 +123,16 @@ pub(in crate::ui::popup) struct OrcaForm {
 }
 
 impl OrcaForm {
+    pub(super) fn xtb_program(&self) -> Option<crate::external_tools::Tool> {
+        use crate::quantum_chem::orca::{xtb_method, xtb_program};
+
+        match self.mode {
+            InputMode::Parameters => xtb_program(self.params.method()),
+            InputMode::Text => xtb_method(&self.text).map(|(_, tool)| tool),
+            InputMode::Upload => None,
+        }
+    }
+
     /// Why Run is unavailable, if it is.
     pub fn not_ready(&self) -> Option<&'static str> {
         match self.mode {

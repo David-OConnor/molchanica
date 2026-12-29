@@ -9,14 +9,30 @@ use std::{
     sync::{LazyLock, Mutex, OnceLock, PoisonError},
 };
 #[cfg(target_os = "linux")]
-use std::{collections::HashSet, os::unix::fs::PermissionsExt, sync::Arc, thread};
+use std::{collections::HashSet, sync::Arc, thread};
 
 use super::registry::{Tool, ToolKind, ToolSpec};
 
 static SYSTEM_RDKIT: OnceLock<Option<PathBuf>> = OnceLock::new();
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExecutableSource {
+    Saved,
+    Environment(&'static str),
+    Managed,
+    Path,
+    #[cfg(target_os = "linux")]
+    SystemDirectory,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Executable {
+    pub path: PathBuf,
+    pub source: ExecutableSource,
+}
+
 #[cfg(target_os = "linux")]
-type OrcaLookup = OnceLock<Result<PathBuf, (io::ErrorKind, String)>>;
+type OrcaLookup = OnceLock<Result<Executable, (io::ErrorKind, String)>>;
 
 #[derive(Default)]
 struct ExecutablePreferences {
@@ -79,19 +95,21 @@ pub(crate) fn orca_lookup_pending() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_orca(saved: Option<&Path>) -> Result<PathBuf, (io::ErrorKind, String)> {
-    find_executable_inner(Tool::Orca, saved).map_err(|error| (error.kind(), error.to_string()))
+fn resolve_orca(saved: Option<&Path>) -> Result<Executable, (io::ErrorKind, String)> {
+    resolve_native(Tool::Orca, saved).map_err(|error| (error.kind(), error.to_string()))
 }
 
 #[cfg(target_os = "linux")]
-fn orca_lookup_result(result: &Result<PathBuf, (io::ErrorKind, String)>) -> io::Result<PathBuf> {
+fn orca_lookup_result(
+    result: &Result<Executable, (io::ErrorKind, String)>,
+) -> io::Result<Executable> {
     match result {
-        Ok(path) if path.is_file() => Ok(path.clone()),
-        Ok(path) => Err(io::Error::new(
+        Ok(found) if is_executable(&found.path) => Ok(found.clone()),
+        Ok(found) => Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(
-                "{} has moved or been removed. Re-check ORCA in Tools.",
-                path.display()
+                "{} is no longer executable. Re-check ORCA in External tools.",
+                found.path.display()
             ),
         )),
         Err((kind, message)) => Err(io::Error::new(*kind, message.clone())),
@@ -99,7 +117,7 @@ fn orca_lookup_result(result: &Result<PathBuf, (io::ErrorKind, String)>) -> io::
 }
 
 /// Resolve without waiting for Linux ORCA's version probe.
-pub(crate) fn find_executable_if_ready(tool: Tool) -> io::Result<PathBuf> {
+pub(crate) fn native_executable_if_ready(tool: Tool) -> io::Result<Executable> {
     #[cfg(target_os = "linux")]
     if tool == Tool::Orca {
         let (lookup, _) = orca_lookup();
@@ -113,6 +131,14 @@ pub(crate) fn find_executable_if_ready(tool: Tool) -> io::Result<PathBuf> {
             },
             orca_lookup_result,
         );
+    }
+
+    native_executable(tool)
+}
+
+pub(crate) fn find_executable_if_ready(tool: Tool) -> io::Result<PathBuf> {
+    if tool.can_locate_executable() {
+        return native_executable_if_ready(tool).map(|found| found.path);
     }
 
     find_executable(tool)
@@ -355,38 +381,16 @@ pub fn home_directory() -> Option<PathBuf> {
 /// Check environment overrides, saved paths, managed tools, then system installations.
 /// Linux ORCA may need a version probe; UI code uses [`find_executable_if_ready`].
 pub fn find_executable(tool: Tool) -> io::Result<PathBuf> {
-    if !tool.can_locate_executable() {
-        return find_executable_inner(tool, None);
+    if tool.can_locate_executable() {
+        return native_executable(tool).map(|found| found.path);
     }
 
-    #[cfg(target_os = "linux")]
-    if tool == Tool::Orca {
-        let (lookup, saved) = orca_lookup();
-
-        return orca_lookup_result(lookup.get_or_init(|| resolve_orca(saved.as_deref())));
-    }
-
-    let saved = EXECUTABLE_PREFERENCES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .saved
-        .get(&tool)
-        .cloned();
-
-    find_executable_inner(tool, saved.as_deref())
-}
-
-fn find_executable_inner(tool: Tool, saved: Option<&Path>) -> io::Result<PathBuf> {
     let spec = tool.spec();
 
     if let Some(name) = spec.exe_override_env
         && let Some(configured) = env::var_os(name)
     {
         return configured_executable(tool, Path::new(&configured), name);
-    }
-
-    if let Some(path) = saved {
-        return configured_executable(tool, path, "The path saved in Tools");
     }
 
     let found = match spec.kind {
@@ -408,8 +412,7 @@ fn find_executable_inner(tool: Tool, saved: Option<&Path>) -> io::Result<PathBuf
                 .map(|recipe| installer.executable_path(recipe))
                 .filter(|path| path.is_file())
         }
-        ToolKind::Executable => find_native_executable(spec),
-        ToolKind::Library => None,
+        ToolKind::Executable | ToolKind::Library => None,
     };
 
     let found = found.or_else(|| {
@@ -424,12 +427,116 @@ fn find_executable_inner(tool: Tool, saved: Option<&Path>) -> io::Result<PathBuf
         }
     });
 
-    found.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("{} was not found. {}", spec.name(), spec.install_command()),
-        )
-    })
+    found.ok_or_else(|| not_found(spec))
+}
+
+fn not_found(spec: &ToolSpec) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("{} was not found. {}", spec.name(), spec.install_command()),
+    )
+}
+
+fn native_executable(tool: Tool) -> io::Result<Executable> {
+    debug_assert!(tool.can_locate_executable());
+
+    #[cfg(target_os = "linux")]
+    if tool == Tool::Orca {
+        let (lookup, saved) = orca_lookup();
+
+        return orca_lookup_result(lookup.get_or_init(|| resolve_orca(saved.as_deref())));
+    }
+
+    let saved = saved_executable(tool);
+
+    resolve_native(tool, saved.as_deref())
+}
+
+fn saved_executable(tool: Tool) -> Option<PathBuf> {
+    EXECUTABLE_PREFERENCES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .saved
+        .get(&tool)
+        .cloned()
+}
+
+/// Keep an explicit path even if it disappeared. These callers interpret None as "try PATH".
+pub(crate) fn executable_for_library(tool: Tool) -> Option<PathBuf> {
+    find_executable(tool).ok().or_else(|| configured_path(tool))
+}
+
+pub(crate) fn configured_path(tool: Tool) -> Option<PathBuf> {
+    tool.spec()
+        .exe_override_env
+        .and_then(env::var_os)
+        .map(PathBuf::from)
+        .or_else(|| saved_executable(tool))
+}
+
+fn resolve_native(tool: Tool, saved: Option<&Path>) -> io::Result<Executable> {
+    let spec = tool.spec();
+    if let Some(name) = spec.exe_override_env
+        && let Some(configured) = env::var_os(name)
+    {
+        return Ok(Executable {
+            path: configured_executable(tool, Path::new(&configured), name)?,
+            source: ExecutableSource::Environment(name),
+        });
+    }
+
+    if let Some(path) = saved {
+        return Ok(Executable {
+            path: configured_executable(tool, path, "The saved path")?,
+            source: ExecutableSource::Saved,
+        });
+    }
+
+    let managed = if tool == Tool::Gemmi {
+        spec.venv_root()
+            .and_then(|root| executable_in(&venv_bin(&root), spec.executable))
+    } else {
+        spec.bundle_root().and_then(|root| {
+            executable_in(&root, spec.executable)
+                .or_else(|| executable_in(&root.join("bin"), spec.executable))
+        })
+    };
+    if let Some(path) = managed {
+        return Ok(Executable {
+            path: std::path::absolute(path)?,
+            source: ExecutableSource::Managed,
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    if tool == Tool::Orca {
+        return find_linux_orca().ok_or_else(|| not_found(spec));
+    }
+
+    // Never mistake a regular xtb on PATH for g-xTB.
+    let on_path = if tool == Tool::Gxtb {
+        find_on_path("gxtb").or_else(|| find_on_path("g-xtb"))
+    } else {
+        find_on_path(spec.executable)
+    };
+    if let Some(path) = on_path {
+        return Ok(Executable {
+            path: std::path::absolute(path)?,
+            source: ExecutableSource::Path,
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    if tool == Tool::Gromacs
+        && let Some(path) = find_linux_gromacs()
+    {
+        return Ok(Executable {
+            path,
+            source: ExecutableSource::SystemDirectory,
+        });
+    }
+
+    Err(not_found(spec))
 }
 
 fn configured_executable(tool: Tool, path: &Path, source: &str) -> io::Result<PathBuf> {
@@ -457,6 +564,13 @@ fn configured_executable(tool: Tool, path: &Path, source: &str) -> io::Result<Pa
 }
 
 pub(crate) fn tool_executable_path(tool: Tool, path: &Path) -> io::Result<PathBuf> {
+    if !is_executable(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not an executable file.", path.display()),
+        ));
+    }
+
     if cfg!(target_os = "linux") && tool == Tool::Orca {
         return path.canonicalize();
     }
@@ -464,48 +578,23 @@ pub(crate) fn tool_executable_path(tool: Tool, path: &Path) -> io::Result<PathBu
     std::path::absolute(path)
 }
 
-fn find_native_executable(spec: &ToolSpec) -> Option<PathBuf> {
-    if let Some(root) = spec.bundle_root() {
-        for directory in [root.clone(), root.join("bin")] {
-            if let Some(found) = executable_in(&directory, spec.executable) {
-                return Some(found);
-            }
-        }
-    }
-    if spec.tool == Tool::Gxtb {
-        return None;
-    }
-
-    #[cfg(target_os = "linux")]
-    match spec.tool {
-        Tool::Orca => return find_linux_orca(),
-        Tool::Gromacs => return find_linux_gromacs(),
-        _ => (),
-    }
-
-    find_on_path(spec.executable)
-}
-
 #[cfg(target_os = "linux")]
 fn find_linux_gromacs() -> Option<PathBuf> {
-    let search_path = env::var_os("PATH");
     let system_paths = ["/usr/local/bin", "/usr/bin", "/usr/local/gromacs/bin"];
     let user_bin = home_directory().map(|home| home.join(".local/bin"));
 
-    search_path
-        .iter()
-        .flat_map(env::split_paths)
-        .chain(user_bin)
+    user_bin
+        .into_iter()
         .chain(system_paths.map(PathBuf::from))
         .map(|directory| directory.join("gmx"))
-        .find(|path| is_linux_executable(path))
+        .find(|path| is_executable(path))
         .and_then(|path| std::path::absolute(path).ok())
 }
 
 #[cfg(target_os = "linux")]
-fn find_linux_orca() -> Option<PathBuf> {
+fn find_linux_orca() -> Option<Executable> {
     let search_path = env::var_os("PATH");
-    let mut directories: Vec<_> = search_path.iter().flat_map(env::split_paths).collect();
+    let mut directories = Vec::new();
     let mut roots = Vec::new();
     if let Some(home) = home_directory() {
         directories.push(home.join(".local/bin"));
@@ -518,7 +607,7 @@ fn find_linux_orca() -> Option<PathBuf> {
     let mut seen = HashSet::new();
     let mut resolve = |directory: PathBuf| {
         let path = directory.join("orca");
-        if !is_linux_executable(&path) {
+        if !is_executable(&path) {
             return None;
         }
 
@@ -527,7 +616,18 @@ fn find_linux_orca() -> Option<PathBuf> {
             .then_some(path)
     };
 
-    directories.into_iter().find_map(&mut resolve).or_else(|| {
+    if let Some(path) = search_path
+        .iter()
+        .flat_map(env::split_paths)
+        .find_map(&mut resolve)
+    {
+        return Some(Executable {
+            path,
+            source: ExecutableSource::Path,
+        });
+    }
+
+    let path = directories.into_iter().find_map(&mut resolve).or_else(|| {
         roots.into_iter().find_map(|root| {
             if let Some(path) = resolve(root.join("orca")) {
                 return Some(path);
@@ -560,13 +660,24 @@ fn find_linux_orca() -> Option<PathBuf> {
 
             directories.into_iter().rev().find_map(&mut resolve)
         })
+    })?;
+
+    Some(Executable {
+        path,
+        source: ExecutableSource::SystemDirectory,
     })
 }
 
-#[cfg(target_os = "linux")]
-fn is_linux_executable(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        path.metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    path.is_file()
 }
 
 /// The directory a bundled tool's data files sit in, which several tools need passed to them
@@ -615,5 +726,5 @@ fn executable_in(directory: &Path, name: &str) -> Option<PathBuf> {
     names
         .into_iter()
         .map(|name| directory.join(name))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_executable(candidate))
 }

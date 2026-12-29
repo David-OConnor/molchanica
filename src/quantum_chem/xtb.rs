@@ -31,7 +31,7 @@ use mol_defs::molecules::common::MoleculeCommon;
 
 use crate::{
     cam::{VIEW_DIR_FRONT, reset_camera},
-    external_tools::find_executable,
+    external_tools::paths::executable_for_library,
     file_io::save_mol_set_as_gro,
     md::{
         self, MdBackend,
@@ -153,11 +153,6 @@ fn native_input(state: &State, atoms: Vec<bio_files::AtomGeneric>) -> io::Result
     let topology = gfnff
         .then(|| set.cached_topology(&elements, &positions).ok().flatten())
         .flatten();
-    // Native sets don't resolve the program.
-    let executable = set
-        .executable
-        .clone()
-        .or_else(|| find_executable(xtb_tool(set.method)).ok());
     let solvent = if backend == MdBackend::Gxtb {
         state.volatile.md_local.gxtb_solvent.clone()
     } else {
@@ -181,7 +176,7 @@ fn native_input(state: &State, atoms: Vec<bio_files::AtomGeneric>) -> io::Result
         charge,
         solvent,
         parameter_file: set.parameter_file.clone().filter(|_| gfnff),
-        executable,
+        executable: executable_for_library(xtb_tool(set.method)),
         timeout: None,
         topology,
         frame_step: 1,

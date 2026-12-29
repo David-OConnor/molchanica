@@ -22,6 +22,7 @@ mod settings;
 pub(crate) mod sterics;
 pub mod superposition;
 pub(crate) mod tool_runner;
+pub(crate) mod tunnels;
 
 use std::{
     collections::HashMap,
@@ -156,21 +157,25 @@ pub(in crate::ui) fn load_popups(
             .request_repaint_after(std::time::Duration::from_millis(100));
     }
     if state.ui.popup.reactions {
-        let peptide = state
-            .ui
-            .reactions
-            .peptide_ident
-            .as_ref()
-            .and_then(|ident| state.peptides.iter_mut().find(|p| &p.common.ident == ident));
-
         let open = show_popup(
-            popup("Enzymatic reactions")
+            popup("Reactions and molecular analysis")
                 .default_width(920.0)
                 .min_width(840.0)
                 .default_height(800.0)
                 .max_height(1_600.0),
             ui.ctx(),
             |ui| {
+                if crate::ui::chemistry::window(state, scene, redraw, updates, ui) {
+                    return;
+                }
+
+                let peptide = state
+                    .ui
+                    .reactions
+                    .peptide_ident
+                    .as_ref()
+                    .and_then(|ident| state.peptides.iter_mut().find(|p| &p.common.ident == ident));
+
                 reactions::reactions_window(
                     &mut state.ui.reactions,
                     &mut state.to_save,
@@ -356,7 +361,7 @@ pub(in crate::ui) fn load_popups(
 
     if state.ui.popup.external_tools {
         let open = show_popup(
-            popup("Third-party tools")
+            popup("External tools")
                 .default_width(620.0)
                 .max_height(1000.0),
             ui.ctx(),

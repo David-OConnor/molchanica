@@ -593,6 +593,17 @@ pub fn controls(state: &mut State, ui: &mut Ui) {
             workflow.open = true;
         }
     });
+
+    let tools: &[Tool] = match workflow.method {
+        Method::Axtb(_) => &[],
+        Method::Xtb(_) => &[Tool::Xtb],
+        Method::Gxtb => &[Tool::Gxtb],
+        Method::Orca(_) => &[Tool::Orca, Tool::Xtb],
+        Method::Native => &[Tool::Orca],
+    };
+    for &tool in tools {
+        crate::ui::popup::external_tools::backend_ui(state, tool, ui);
+    }
 }
 
 fn analyze(

@@ -3,7 +3,7 @@
 use std::{fs, io};
 
 pub use pauli_effect::job::{GRADIENT, LAST, MOLDEN, OPTIMIZED, OUTPUT, TRAJECTORY, Task};
-use pauli_effect::{Optimization, Settings, job::Job};
+use pauli_effect::{MathMode, Optimization, Settings, job::Job};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -37,12 +37,17 @@ impl Default for Params {
             geometry: String::new(),
             charge: 0,
             multiplicity: 1,
-            settings: Settings::default(),
+            settings: Settings {
+                math_mode: Self::DEFAULT_MATH_MODE,
+                ..Settings::default()
+            },
         }
     }
 }
 
 impl Params {
+    pub(crate) const DEFAULT_MATH_MODE: MathMode = MathMode::Auto;
+
     pub fn job(&self) -> io::Result<Job> {
         if let Some(error) = input_geometry::geometry_error(&self.geometry) {
             return Err(io::Error::other(error));

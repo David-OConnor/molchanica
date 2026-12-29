@@ -4,6 +4,7 @@ mod catalytic;
 mod complex;
 mod hetero;
 pub(in crate::ui::popup) mod progress;
+mod reactants;
 mod regions;
 mod results;
 mod sterics;
@@ -194,6 +195,7 @@ pub(in crate::ui::popup) struct Window {
     products: Vec<usize>,
     comparison: Option<Comparison>,
     placement: complex::Placement,
+    positioning: reactants::Controls,
     hetero_search: String,
     sterics: crate::ui::popup::sterics::Panel,
     catalytic: catalytic::Controls,
@@ -230,6 +232,7 @@ impl Window {
         self.method_form = None;
         self.manual_electronic = ManualFields::default();
         self.changes.clear();
+        self.positioning = Default::default();
         self.products.clear();
         self.comparison = None;
         self.seed = None;
@@ -709,7 +712,7 @@ impl Window {
 
                 let name = |site| site_name(state, &self.ligands, site, self.ligands.len() > 1);
                 let action = if change.forming { "Form" } else { "Break" };
-                bonds.push(format!("{} - {} ({action})", name(a), name(b)));
+                bonds.push(format!("{} – {} ({action})", name(a), name(b)));
             }
 
             let count = bonds.len();
@@ -751,38 +754,8 @@ impl Window {
                     ui.selectable_value(&mut c.forming, true, "Form");
                     for (j, site) in c.pair.iter_mut().enumerate() {
                         ui.push_id(j, |ui| {
-                            let text = site.map_or_else(
-                                || "Choose atom".into(),
-                                |site| site_name(state, &self.ligands, site, true),
-                            );
-                            ComboBox::from_id_salt("site")
-                                .width(94.)
-                                .selected_text(text)
-                                .show_ui(ui, |ui| {
-                                    for (k, &l) in self.ligands.iter().enumerate() {
-                                        let Some(mol) = state.ligands.get(l) else {
-                                            continue;
-                                        };
+                            atom_picker(ui, state, &self.ligands, site);
 
-                                        for atom in &mol.common.atoms {
-                                            let candidate = Site {
-                                                ligand: k,
-                                                serial: atom.serial_number,
-                                            };
-
-                                            ui.selectable_value(
-                                                site,
-                                                Some(candidate),
-                                                format!(
-                                                    "{} · {}{}",
-                                                    k + 1,
-                                                    atom.element.to_letter(),
-                                                    atom.serial_number
-                                                ),
-                                            );
-                                        }
-                                    }
-                                });
                             if picked.len() == 1
                                 && ui
                                     .small_button("Pick")
@@ -1075,13 +1048,15 @@ impl Window {
         ui.separator();
         self.orca_controls(ui);
         self.electronic_state(state, site.as_ref(), ui);
+        self.position_controls(state, scene, updates, redraw, ui);
 
         if ui
             .add_enabled(
-                !matches!(self.comparison, Some(Comparison::Choose(_))),
+                !matches!(self.comparison, Some(Comparison::Choose(_)))
+                    && !self.positioning.busy(),
                 egui::Button::new(RichText::new("Prepare and review").color(COLOR_ACTION)),
             )
-            .on_disabled_hover_text("Use or cancel the suggested changes in section 3 first.")
+            .on_disabled_hover_text("Finish positioning or resolving bond suggestions first.")
             .clicked()
         {
             self.message.clear();
@@ -1177,12 +1152,7 @@ impl Window {
                     .iter()
                     .find(|a| a.serial_number == site.serial)
                     .unwrap();
-                format!(
-                    "{} · {}{}",
-                    site.ligand + 1,
-                    atom.element.to_letter(),
-                    site.serial
-                )
+                atom_label(&ligand.name(None), site, atom.element.to_letter())
             });
             ui.label(format!(
                 "{} {left} – {right}    {d:.3} Å  ->  {:.3} Å    (ORCA rows {a}, {b})",
@@ -1279,15 +1249,102 @@ fn site_element(state: &State, ligands: &[usize], site: Site) -> Option<Element>
         .map(|a| a.element)
 }
 
+/// Keep the molecule number and atom visible even for long chemical names.
+fn atom_label(name: &str, site: Site, element: String) -> String {
+    let name = name
+        .split_once(", ")
+        .map_or(name, |(short, _)| short)
+        .trim();
+    let slot = site.ligand + 1;
+    let serial = site.serial;
+
+    if name.is_empty() {
+        return format!("{slot} · {element}{serial}");
+    }
+
+    if let Some((end, _)) = name.char_indices().nth(16) {
+        return format!("{slot} · {}… · {element}{serial}", &name[..end]);
+    }
+
+    format!("{slot} · {name} · {element}{serial}")
+}
+
 fn site_name(state: &State, ligands: &[usize], site: Site, show_ligand: bool) -> String {
     let el = site_element(state, ligands, site)
         .map(|el| el.to_letter())
         .unwrap_or_else(|| "?".into());
 
-    if show_ligand {
-        format!("{} · {el}{}", site.ligand + 1, site.serial)
-    } else {
-        format!("{el}{}", site.serial)
+    if !show_ligand {
+        return format!("{el}{}", site.serial);
+    }
+
+    let name = ligands
+        .get(site.ligand)
+        .and_then(|&i| state.ligands.get(i))
+        .map(|m| m.common.name(Some(&m.idents)))
+        .unwrap_or_default();
+
+    atom_label(&name, site, el)
+}
+
+fn atom_column(ui: &mut Ui, state: &State, i: usize, slot: usize, site: &mut Option<Site>) {
+    let Some(mol) = state.ligands.get(i) else {
+        return;
+    };
+
+    let name = mol.common.name(Some(&mol.idents));
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+    ui.strong(format!("{} · {name}", slot + 1));
+
+    for atom in &mol.common.atoms {
+        let candidate = Site {
+            ligand: slot,
+            serial: atom.serial_number,
+        };
+        let label = atom_label(&name, candidate, atom.element.to_letter());
+
+        ui.selectable_value(site, Some(candidate), label);
+    }
+}
+
+fn atom_picker(ui: &mut Ui, state: &State, ligands: &[usize], site: &mut Option<Site>) {
+    let text = site.map_or_else(
+        || "Choose atom".into(),
+        |s| site_name(state, ligands, s, true),
+    );
+
+    let picker = ComboBox::from_id_salt("site")
+        .width(138.)
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .selected_text(text)
+        .show_ui(ui, |ui| {
+            let columns = if ligands.len() > 1 && ui.ctx().content_rect().width() >= 480. {
+                2
+            } else {
+                1
+            };
+            ui.set_width(216. * columns as f32);
+
+            for (row, group) in ligands.chunks(columns).enumerate() {
+                if row > 0 {
+                    ui.separator();
+                }
+
+                ui.columns(columns, |cols| {
+                    for (col, &i) in group.iter().enumerate() {
+                        atom_column(&mut cols[col], state, i, row * columns + col, site);
+                    }
+                });
+            }
+        });
+
+    if let Some(s) = site
+        && let Some(&i) = ligands.get(s.ligand)
+        && let Some(mol) = state.ligands.get(i)
+    {
+        picker
+            .response
+            .on_hover_text(mol.common.name(Some(&mol.idents)).as_ref());
     }
 }
 
@@ -1471,6 +1528,10 @@ pub(super) fn show(
     }
 
     let mut window = std::mem::take(&mut qc.pocket);
+    if window.report.is_none() {
+        super::backend_ui(state, Tool::Orca, ui);
+    }
+
     let mut request = None;
     ui.horizontal_wrapped(|ui| {
         let recent = ComboBox::from_id_salt("pocket_history")

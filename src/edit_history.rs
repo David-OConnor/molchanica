@@ -72,6 +72,7 @@ impl SelectionState {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Operation {
+    Reactants(Vec<(Pose, Pose)>),
     Pose {
         before: Pose,
         after: Pose,
@@ -99,6 +100,10 @@ impl Operation {
             Self::Transform { before, after, .. } | Self::Pose { before, after, .. } => {
                 before.memory_bytes() + after.memory_bytes()
             }
+            Self::Reactants(poses) => poses
+                .iter()
+                .map(|(before, after)| before.memory_bytes() + after.memory_bytes())
+                .sum(),
             Self::Editor { before, after } => {
                 (before.mol.common.atoms.len() + after.mol.common.atoms.len()) * 512
             }
@@ -108,6 +113,7 @@ impl Operation {
 
     fn label(&self) -> &'static str {
         match self {
+            Self::Reactants(_) => "Position reactants",
             Self::Pose { label, .. } => label,
             Self::Editor { .. } => "Edit molecule",
             Self::Transform { before, .. } => match before.mode {
@@ -271,6 +277,7 @@ pub(crate) fn undo_redo(
         Operation::Transform { before, .. } | Operation::Pose { before, .. } => {
             before.operating_mode
         }
+        Operation::Reactants(_) => OperatingMode::Primary,
         Operation::Editor { .. } => OperatingMode::MolEditor,
         Operation::Selection { before, .. } => before.operating_mode,
     };
@@ -304,6 +311,22 @@ pub(crate) fn undo_redo(
             } else {
                 false
             }
+        }
+        Operation::Reactants(poses) => {
+            let valid = poses.iter().all(|(before, after)| {
+                let expected = if redo { before } else { after };
+
+                expected.matches(state)
+            });
+
+            if valid {
+                for (before, after) in poses {
+                    let target = if redo { after } else { before };
+                    mol_manip::restore_pose(state, target, redraw);
+                }
+            }
+
+            valid
         }
         Operation::Editor { before, after } => {
             let (expected, target) = if redo {

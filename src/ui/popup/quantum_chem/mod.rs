@@ -45,7 +45,7 @@ use serde_json::Value;
 use self::forms::InputMode;
 use super::{
     compute_selector,
-    external_tools::{install_btn, tool_links},
+    external_tools::{backend_ui, tool_links},
     flex_lists::PageLists,
     remote_token_ui,
     tool_runner::{JobAction, ToolWindow, ToolWindowKind, activity, remote_token, tool_window},
@@ -190,7 +190,7 @@ pub(super) fn window(
             compute_selector(
                 ui,
                 &mut state.to_save.quantum_compute_target,
-                "Run on this computer. Install the selected backend first.",
+                "Run on this computer using the selected backend.",
             );
         }
     });
@@ -256,11 +256,14 @@ pub(super) fn window(
         #[cfg(windows)]
         ui.add_enabled_ui(!busy, |ui| wsl_ui(state, tool, ui));
 
-        if !state.ui.tool_windows.quantum_chem().uses_wsl()
-            && (state.ui.external_tools.has_pending_job(tool)
-                || !external_tools::is_installed(tool))
-        {
-            install_btn(state, tool, ui);
+        if !state.ui.tool_windows.quantum_chem().uses_wsl() {
+            backend_ui(state, tool, ui);
+
+            if tool == Tool::Orca
+                && let Some(helper) = state.ui.tool_windows.quantum_chem().orca.xtb_program()
+            {
+                backend_ui(state, helper, ui);
+            }
         }
     }
 

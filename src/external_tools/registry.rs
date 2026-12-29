@@ -51,7 +51,8 @@ pub enum Tool {
 
 impl Tool {
     pub(crate) fn can_locate_executable(self) -> bool {
-        matches!(self, Self::Orca | Self::Gromacs)
+        // gemmi-program is a native CLI distributed in a uv environment.
+        self.spec().kind == ToolKind::Executable || self == Self::Gemmi
     }
 
     /// Every tool, in the order the status panel lists them: prediction and design first, then the
@@ -397,7 +398,13 @@ impl ToolSpec {
 
     /// The badge shown beside a tool unavailable on this platform.
     pub fn platform_label(&self) -> Option<String> {
-        (!self.is_supported()).then(|| format!("Not available on {OS_NAME}"))
+        (!self.is_supported()).then(|| {
+            if self.tool.can_locate_executable() {
+                format!("Manual installation on {OS_NAME}")
+            } else {
+                format!("Not available on {OS_NAME}")
+            }
+        })
     }
 
     /// Why this tool can't be installed or run here, if it can't.
@@ -746,7 +753,7 @@ pub static REGISTRY: &[ToolSpec] = &[
         bundle_subdir: None,
         required_assets: &[],
         molchanica_managed: false,
-        install_hint: "Download ORCA from FACCTs, then use Locate executable in Tools.",
+        install_hint: "Select the ORCA executable, or download ORCA from FACCTs first.",
         // Not a valid ORCA flag, but it prints its banner anyway, which is what we match on. The
         // banner check matters: `orca` on Linux is often the GNOME screen reader.
         version_args: &["--help"],
@@ -772,9 +779,7 @@ pub static REGISTRY: &[ToolSpec] = &[
         version_marker: "xtb version",
         slow_probe: false,
     },
-    // g-xTB, and its older GFNn-xTB, in the quantum chemistry window (see `xtb_qc`), and g-xTB MD
-    // (see `force_fields`). Never from
-    // `PATH`, where `xtb` is xTB's.
+    // The g-xTB bundle calls its executable xtb. On PATH that name belongs to xTB.
     ToolSpec {
         tool: Tool::Gxtb,
         catalog_slug: "gxtb",

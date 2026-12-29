@@ -13,7 +13,6 @@ use std::{
 
 use bio_files::orca::output::index::{Energy, Output, Step, StepKind};
 use egui::{Button, Grid, Id, RichText, ScrollArea, Ui};
-use egui_file_dialog::Filter;
 use egui_plot::{Line, Plot, PlotPoints, Points};
 
 use super::{popup, show_popup};
@@ -82,20 +81,10 @@ impl Browser {
 
     fn pick(&mut self) {
         let dialog = self.dialog.get_or_insert_with(|| {
-            let label = "ORCA and xTB outputs, Hessians, scans and trajectories";
-
-            FileDialog::new()
-                .id(Id::unique("pick_orca_output"))
-                .add_file_filter(
-                    label,
-                    &["out", "hess", "carthess", "json", "xyz", "dat", "allxyz"],
-                    Filter::new(|path: &Path| {
-                        standalone(path)
-                            || Source::direct(path).is_some()
-                            || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("out"))
-                    }),
-                )
-                .default_file_filter(label)
+            FileDialog::new().add_file_filter(
+                "ORCA and xTB outputs, Hessians, scans and trajectories",
+                &["out", "hess", "carthess", "json", "xyz", "dat", "allxyz"],
+            )
         });
         dialog.pick_file();
     }

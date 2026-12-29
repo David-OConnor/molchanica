@@ -4,7 +4,6 @@ use bio_apis::pubchem;
 use bio_files::md_params::ForceFieldParams;
 use dynamics::merge_params;
 use egui::{CollapsingHeader, Color32, Label, RichText, TextEdit, Ui};
-use egui_file_dialog::DialogState;
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::{
@@ -243,7 +242,7 @@ pub(super) fn save_current(state: &mut State, scene: &Scene) {
     let dialogs = &state.volatile.dialogs;
     let dialog_open = [&dialogs.save, &dialogs.save_seq, &dialogs.project_save]
         .iter()
-        .any(|dialog| *dialog.state() == DialogState::Open);
+        .any(|dialog| dialog.is_open());
     if dialog_open {
         return;
     }
@@ -423,8 +422,7 @@ fn manip_toolbar(
                     ui,
                     "Properties",
                     color,
-                    "Toggle the properties display of the active molecule. This includes detailed numerical data \
-                    about the molecule, and ADME properties."
+                    "Show a property summary, geometry and available ADME data. Open Full properties for atom details and structure searches."
                 ).clicked() {
                     state.ui.ui_vis.sidebar_mol_properties = !state.ui.ui_vis.sidebar_mol_properties;
                 }
@@ -541,7 +539,7 @@ fn mol_specific_aux_btns(
         let reactions_help = if mol_type == MolType::Peptide {
             "Display Rhea reactions annotated to this protein through its UniProt mapping."
         } else {
-            "Display Rhea (enzyme-catalogued) reactions involving this molecule; queries the Rhea API."
+            "Analyze this molecule, apply transformations, predict products, find routes or query Rhea."
         };
 
         if button!(ui, "Reactions", Color32::GRAY, reactions_help).clicked() {
@@ -676,7 +674,7 @@ pub(in crate::ui) fn sidebar(
                     ui.separator();
 
                     if ui.button("Save project as").clicked() {
-                        state.volatile.dialogs.project_save.save_file();
+                        state.volatile.dialogs.project_save.save_file("project.mcproj");
                         ui.close();
                     }
 
@@ -738,6 +736,7 @@ pub(in crate::ui) fn sidebar(
 
             if edit_mode {
                 mol_editor_sidebar::db_info(state, ui);
+                crate::ui::chemistry::sidebar(state, redraw, ui);
                 mol_editor_sidebar::pocket_list(state, scene, updates, ui);
             } else {
                 mol_picker::mol_picker(state, scene, ui, redraw, updates);
@@ -849,6 +848,7 @@ pub(in crate::ui) fn sidebar(
             }
 
             if state.ui.ui_vis.sidebar_mol_properties && !edit_mode {
+                crate::ui::chemistry::sidebar(state, redraw, ui);
                 let mut load_safety_data = false;
                 if let Some(MolGenericRef::Small(mol)) = state.active_mol() {
                     let loading = state
@@ -903,7 +903,11 @@ pub(in crate::ui) fn sidebar(
             }
 
             if show_reactions {
-                crate::reactions::open_for_active(state);
+                if matches!(state.volatile.active_mol, Some((MolType::Ligand, _))) {
+                    crate::ui::chemistry::open(state);
+                } else {
+                    crate::reactions::open_for_active(state);
+                }
             }
 
             if let Some(cid) = find_assoc_structs {

@@ -5,7 +5,6 @@
 use std::{
     collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -23,7 +22,7 @@ use dynamics::{
     Solvent,
     params::{
         FfParamSet,
-        amber::populate_peptide_ff_and_q,
+        amber::populate_peptide_with_bonds,
         gfnff::{GfnffEngine, GfnffSet, XtbMethod},
         potential::SystemPotentialBackend,
         surff::SurffSet,
@@ -37,10 +36,12 @@ use mol_defs::molecules::{
 };
 
 use crate::{
-    external_tools::{Tool, find_executable, is_installed},
+    external_tools::{
+        Tool,
+        paths::{executable_for_library, find_executable_if_ready},
+    },
     md::{MdBackend, non_amino_acid_sns},
     state::State,
-    ui::popup::external_tools::install_btn,
     util::handle_err,
 };
 
@@ -81,10 +82,6 @@ pub struct ForceFields {
     opls_results: HashMap<u64, Result<MolDynamics, String>>,
     gfnff_jobs: HashMap<u64, GfnffJob>,
     gfnff_results: HashMap<u64, Result<MolDynamics, String>>,
-    /// The xTB last found by [`Self::sync_xtb`], to tell it from a path the user typed.
-    resolved_xtb: Option<PathBuf>,
-    /// The same, for ORCA.
-    resolved_orca: Option<PathBuf>,
 }
 
 pub fn family_name(family: ForceFieldFamily) -> &'static str {
@@ -320,6 +317,8 @@ fn topology_hash(mol: &MoleculeCommon, residues: &[ResidueGeneric]) -> u64 {
     for atom in &mol.atoms {
         atom.serial_number.hash(&mut h);
         atom.element.atomic_number().hash(&mut h);
+        atom.formal_charge.hash(&mut h);
+        atom.explicit_valence.hash(&mut h);
         atom.type_in_res
             .as_ref()
             .map(ToString::to_string)
@@ -369,7 +368,9 @@ fn amber_annotations(
             .amber()
             .and_then(|a| a.peptide_ff_q_map.as_ref())
             .ok_or("Missing Amber residue templates")?;
-        populate_peptide_ff_and_q(&mut atoms, residues, templates).map_err(|e| e.to_string())?;
+        let bonds: Vec<_> = mol.bonds.iter().map(|b| b.to_generic()).collect();
+        populate_peptide_with_bonds(&mut atoms, &bonds, residues, templates)
+            .map_err(|e| e.to_string())?;
 
         return Ok(atoms
             .into_iter()
@@ -392,6 +393,13 @@ fn amber_annotations(
                 reassign_atom_types: recompute,
                 charge_policy: if recompute {
                     dynamics::params::ChargePolicy::Recompute
+                } else if mol.metadata.contains_key("atom.dprop.PartialCharge")
+                    && input
+                        .atoms
+                        .iter()
+                        .all(|a| a.partial_charge.is_some_and(f32::is_finite))
+                {
+                    dynamics::params::ChargePolicy::Supplied
                 } else {
                     dynamics::params::ChargePolicy::BackendDefault
                 },
@@ -421,48 +429,25 @@ impl ForceFields {
         self.gfnff_jobs.clear();
         self.gfnff_results.clear();
         self.dirty = true;
-        self.sync_xtb();
-        self.sync_orca();
-    }
 
-    /// Point SURFF at the shared ORCA executable unless a path was typed here.
-    fn sync_orca(&mut self) {
-        let Some(set) = self.params.as_mut().and_then(|p| p.surff_mut()) else {
-            return;
-        };
-        if set.executable.is_some() && set.executable != self.resolved_orca {
-            return;
+        if let Some(set) = self.params.as_mut().and_then(|p| p.surff_mut()) {
+            set.executable = find_executable_if_ready(Tool::Orca).ok();
         }
 
-        self.resolved_orca =
-            crate::external_tools::paths::find_executable_if_ready(Tool::Orca).ok();
-        set.executable = self.resolved_orca.clone();
-    }
-
-    pub(crate) fn refresh_orca(&mut self) {
-        if self.family == ForceFieldFamily::OrcaSurff {
-            let previous = self.resolved_orca.clone();
-            self.sync_orca();
-            if self.resolved_orca != previous {
-                self.invalidate();
-            }
-        }
-    }
-
-    /// Point the xTB families at the xTB (or g-xTB) from the Tools panel, or on PATH. A typed path
-    /// stays.
-    fn sync_xtb(&mut self) {
-        let Some(set) = self.params.as_mut().and_then(|p| p.gfnff_mut()) else {
-            return;
-        };
-        if set.engine == GfnffEngine::Native
-            || (set.executable.is_some() && set.executable != self.resolved_xtb)
+        if let Some(set) = self.params.as_mut().and_then(|p| p.gfnff_mut())
+            && set.engine != GfnffEngine::Native
         {
-            return;
+            set.executable = executable_for_library(xtb_tool(set.method));
         }
+    }
 
-        self.resolved_xtb = find_executable(xtb_tool(set.method)).ok();
-        set.executable = self.resolved_xtb.clone();
+    pub(crate) fn external_tool(&self) -> Option<Tool> {
+        match self.family {
+            ForceFieldFamily::Gfnn | ForceFieldFamily::Gfn2 => Some(Tool::Xtb),
+            ForceFieldFamily::Gxtb => Some(Tool::Gxtb),
+            ForceFieldFamily::OrcaSurff => Some(Tool::Orca),
+            _ => None,
+        }
     }
 
     fn poll_gfnff(&mut self) {
@@ -654,7 +639,21 @@ impl ForceFields {
 
         // Keep Amber annotations for Amber-only analysis copies.
         let mut amber_error = None;
-        let amber = if self.family == ForceFieldFamily::Amber
+        let cached = self.amber.get(&(key.0, topology));
+        let restore =
+            self.family == ForceFieldFamily::Amber && (recalculate_charges || restoring_amber);
+        let amber = if let Some(source) = cached.filter(|v| {
+            restore
+                && v.len() == mol.atoms.len()
+                && mol
+                    .atoms
+                    .iter()
+                    .zip(*v)
+                    .filter(|(a, _)| in_md(a))
+                    .all(|(_, (t, q))| t.is_some() && q.is_some_and(f32::is_finite))
+        }) {
+            source.clone()
+        } else if self.family == ForceFieldFamily::Amber
             && (imported_foreign_types
                 || peptide_requires_amber
                 || (recalculate_charges
@@ -672,10 +671,32 @@ impl ForceFields {
                 amber_error = Some(e);
                 vec![(None, None); mol.atoms.len()]
             })
-        } else if let Some(source) = self.amber.get(&(key.0, topology)) {
+        } else if let Some(source) = cached {
             source.clone()
-        } else if self.family == ForceFieldFamily::Amber {
+        } else if self.family == ForceFieldFamily::Amber
+            || (mol
+                .partial_charge_type
+                .is_none_or(|t| t == PartialChargeType::Amber)
+                && mol.atoms.iter().filter(|a| in_md(a)).all(|a| {
+                    a.force_field_type.as_deref().is_some_and(|name| {
+                        amber_data
+                            .parameters(kind)
+                            .is_some_and(|p| p.mass.contains_key(name))
+                    }) && a.partial_charge.is_some_and(f32::is_finite)
+                }))
+        {
             annotations(mol)
+        } else if !recalculate_charges
+            && kind == FfMolType::SmallOrganic
+            && mol.metadata.contains_key("atom.dprop.PartialCharge")
+            && mol
+                .atoms
+                .iter()
+                .all(|a| a.partial_charge.is_some_and(f32::is_finite))
+        {
+            // Preserve imported ligand charges before the selected family replaces them.
+            amber_annotations(mol, kind, &residues, amber_data, specific, false)
+                .unwrap_or_else(|_| vec![(None, None); mol.atoms.len()])
         } else {
             vec![(None, None); mol.atoms.len()]
         };
@@ -757,9 +778,7 @@ impl ForceFields {
                         .and_then(|p| p.surff())
                         .is_some_and(|set| set.executable.is_none())
                 {
-                    Some(Err(
-                        "Locate the ORCA executable in Tools to use SURFF.".into()
-                    ))
+                    Some(Err("Select the ORCA executable to use SURFF.".into()))
                 } else {
                     let params = self.params.as_ref().unwrap();
                     let cancel = Arc::new(AtomicBool::new(false));
@@ -1039,16 +1058,26 @@ impl State {
     /// Keep a molecule's current charges, e.g. from quantum chemistry, instead of replacing them
     /// with the force field's on the next refresh.
     pub fn keep_charges(&mut self, kind: MolType, i: usize) {
-        let Some(hash) = self
-            .ff_mols()
-            .find(|&(k, j, _)| k == kind && j == i)
-            .map(|(_, _, mol)| annotation_hash(mol))
+        let Some((hash, amber)) =
+            self.ff_mols()
+                .find(|&(k, j, _)| k == kind && j == i)
+                .map(|(_, _, mol)| {
+                    let amber = (self.force_fields.family == ForceFieldFamily::Amber)
+                        .then(|| annotations(mol));
+
+                    (annotation_hash(mol), amber)
+                })
         else {
             return;
         };
 
         if let Some(assignment) = self.force_fields.assignments.get_mut(&(kind as u8, i)) {
             assignment.annotations = hash;
+            if let Some(source) = amber {
+                self.force_fields
+                    .amber
+                    .insert((kind as u8, assignment.topology), source);
+            }
         }
     }
 
@@ -1121,9 +1150,6 @@ impl State {
         }
 
         self.force_fields.params = params;
-        self.force_fields.sync_xtb();
-        self.force_fields.sync_orca();
-        self.ui.ff_params.gfnff_executable = None;
         self.ui.ff_params.gfnff_library = None;
         let previous_family = self.force_fields.family;
         self.force_fields.family = family;
@@ -1271,23 +1297,6 @@ pub(crate) fn xtb_tool(method: XtbMethod) -> Tool {
     }
 }
 
-/// Whether `tool` is available: installed, or a path typed into the parameters window.
-fn tool_available(state: &State, tool: Tool) -> bool {
-    let params = state.force_fields.params.as_ref();
-    let set_path = if tool == Tool::Orca {
-        params
-            .and_then(|p| p.surff())
-            .and_then(|set| set.executable.as_ref())
-    } else {
-        params
-            .and_then(|p| p.gfnff())
-            .filter(|set| xtb_tool(set.method) == tool)
-            .and_then(|set| set.executable.as_ref())
-    };
-
-    set_path.is_some_and(|path| path.is_file()) || is_installed(tool)
-}
-
 /// Shared by the sidebar and the MD panel, so the two cannot diverge. `compact` shows only the
 /// combobox, as the rest is too wide for the sidebar. `md_only` limits failures shown to molecules
 /// selected for MD.
@@ -1334,22 +1343,6 @@ pub fn selector(state: &mut State, ui: &mut Ui, id: &str, compact: bool, md_only
         }
 
         return;
-    }
-
-    let needed = match state.force_fields.family {
-        ForceFieldFamily::Gfnn | ForceFieldFamily::Gfn2 => Some(Tool::Xtb),
-        ForceFieldFamily::Gxtb => Some(Tool::Gxtb),
-        ForceFieldFamily::OrcaSurff => Some(Tool::Orca),
-        _ => match state.to_save.md.backend {
-            MdBackend::xTb => Some(Tool::Xtb),
-            MdBackend::Gxtb => Some(Tool::Gxtb),
-            _ => None,
-        },
-    };
-    if let Some(tool) = needed
-        && !tool_available(state, tool)
-    {
-        install_btn(state, tool, ui);
     }
 
     let errors: Vec<_> = state

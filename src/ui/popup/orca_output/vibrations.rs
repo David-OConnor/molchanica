@@ -13,8 +13,7 @@ use std::{
 };
 
 use bio_files::orca::output::index::Output;
-use egui::{Button, Color32, Id, RichText, ScrollArea, Slider, Ui};
-use egui_file_dialog::{DialogState, FileDialogConfig};
+use egui::{Button, Color32, RichText, ScrollArea, Slider, Ui};
 use egui_plot::{Line, PlotPoints, Points};
 
 use super::{chart, table};
@@ -203,7 +202,7 @@ impl Controls {
                         .map_err(|e| format!("Could not save XYZ. {e}")),
                 );
                 self.save = None;
-            } else if *dialog.state() == DialogState::Cancelled {
+            } else if !dialog.is_open() {
                 self.save = None;
             }
         }
@@ -491,13 +490,10 @@ impl Controls {
                 if ui.button(label).on_hover_text(format!(
                     "Save at {:+.2} Å, independent of playback. The sign of a mode is arbitrary.", self.amplitude * sign
                 )).clicked() {
-                    let config = FileDialogConfig::default().add_save_extension("XYZ", "xyz");
-                    let mut dialog = FileDialog::with_config(config)
-                        .id(Id::unique("displaced_xyz"))
+                    let mut dialog = FileDialog::new()
                         .title("Save displaced geometry")
-                        .default_save_extension("XYZ")
-                        .default_file_name(&format!("mode-{}-{suffix}.xyz", mode.data.mode));
-                    dialog.save_file();
+                        .add_save_extension("XYZ", "xyz");
+                    dialog.save_file(&format!("mode-{}-{suffix}.xyz", mode.data.mode));
                     self.message = None;
                     self.save = Some((Box::new(dialog), a.xyz(mode, self.amplitude * sign, self.full_system)));
                 }

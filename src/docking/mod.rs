@@ -8,7 +8,7 @@ use std::{
 };
 
 use bincode::{Decode, Encode};
-use bio_files::{create_bonds, md_params::ForceFieldParams};
+use bio_files::md_params::ForceFieldParams;
 use dynamics::{
     ComputationDevice, FfMolType, HydrogenConstraint, MdConfig, MdState, MolDynamics, ParamError,
     params::FfParamSet,
@@ -18,7 +18,7 @@ use lin_alg::{f32::Vec3 as Vec3F32, f64::Vec3};
 use mol_defs::molecules::{peptide::MoleculePeptide, small::MoleculeSmall};
 
 use crate::{
-    md::{PeptideMdResidues, filter_peptide_atoms},
+    md::{PeptideMdResidues, filter_peptide_atoms, filter_peptide_bonds},
     state::State,
 };
 
@@ -207,12 +207,12 @@ fn build_dynamics_docking(
 
     // Filter out hetero atoms.
     let residues: Vec<_> = pep.residues.iter().map(|r| r.to_generic()).collect();
-    let (pep_atoms, set) =
-        filter_peptide_atoms(&pep.common, &PeptideMdResidues::all(residues), &[], None);
+    let peptide = PeptideMdResidues::all(residues);
+    let (pep_atoms, set) = filter_peptide_atoms(&pep.common, &peptide, &[], None);
 
     // todo: Let's try using all peptide atoms, but assigning certain
     // todo AtomsDynamics to be static and bonded only.
-    let bonds = create_bonds(&pep_atoms);
+    let bonds = filter_peptide_bonds(&pep.common, &pep_atoms);
 
     // todo: Now: How to mark certain *atoms* vs molecules as bonded nly and static.
 
@@ -227,7 +227,7 @@ fn build_dynamics_docking(
         bonded_only: false,
         mol_specific_params: None,
         explicit_params: None,
-        residues: None,
+        residues: Some(peptide.residues),
     });
 
     println!("Initializing docking MD state...");

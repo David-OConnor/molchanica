@@ -31,6 +31,7 @@ use mol_defs::molecules::common::MoleculeCommon;
 
 use crate::{
     cam::{VIEW_DIR_FRONT, reset_camera},
+    external_tools::{Tool, paths::find_executable_if_ready},
     file_io::save_mol_set_as_gro,
     md::{
         self,
@@ -231,19 +232,7 @@ pub fn launch_md(state: &mut State) {
     }
 
     let prepared = prepare_input(state).and_then(|p| {
-        let executable = state
-            .selected_force_field()
-            .surff()
-            .map(|set| set.executable.clone())
-            .ok_or_else(|| io::Error::other("SURFF parameters are not loaded"))?
-            .map_or_else(
-                || {
-                    crate::external_tools::paths::find_executable_if_ready(
-                        crate::external_tools::Tool::Orca,
-                    )
-                },
-                Ok,
-            )?;
+        let executable = find_executable_if_ready(Tool::Orca)?;
         check_mpi(&executable, &p.input.make_inp())?;
 
         let directory = std::path::absolute(bio_files::md_out::create_run_dir("orca")?)?;

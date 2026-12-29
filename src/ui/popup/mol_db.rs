@@ -93,7 +93,7 @@ pub(in crate::ui) fn parquet_db(
     )
             .clicked()
         {
-            state.volatile.dialogs.parquet_db_save.save_file();
+            state.volatile.dialogs.parquet_db_save.save_file("molecules.parquet");
         }
 
         if button!(

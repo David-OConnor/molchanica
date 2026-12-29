@@ -14,18 +14,19 @@ use crate::{
     util::{RedrawFlags, handle_err, handle_success, orbit_center},
 };
 
-pub(super) fn capture(state: &mut State, ligand: usize, set: Option<usize>) {
+pub(super) fn capture(state: &mut State, ligand: usize, set: Option<usize>) -> std::io::Result<()> {
     let mol = &state.ligands[ligand];
-    let result = match set {
-        Some(i) => state.small_mol_topologies[i].add_conformer(mol).map(|_| ()),
-        None => MoleculeSmallTopology::from_molecule(mol)
-            .map(|set| state.small_mol_topologies.push(set)),
-    };
-
-    match result {
-        Ok(()) => handle_success(&mut state.ui, "Captured conformation".into()),
-        Err(error) => handle_err(&mut state.ui, error.to_string()),
+    if let Some(i) = set {
+        state.small_mol_topologies[i].add_conformer(mol)?;
+        state.ui.mol_picker.topologies.collapsed.remove(&i);
+    } else {
+        let set = MoleculeSmallTopology::from_molecule(mol)?;
+        state.small_mol_topologies.push(set);
     }
+
+    handle_success(&mut state.ui, "Captured conformation".into());
+
+    Ok(())
 }
 
 pub(super) enum Action {
@@ -313,19 +314,17 @@ fn apply_action(
             let mol = state.small_mol_topologies[i].to_molecule(j)?;
             state.load_exact_ligand(mol, scene, updates);
         }
-        Action::Capture(k, target) => capture(state, k, target),
+        Action::Capture(k, target) => capture(state, k, target)?,
         Action::Save(i) => {
             let source = state.small_mol_topologies[i].to_mol2_set()?;
             let dialogs = &mut state.volatile.dialogs;
-            dialogs.conformer_save.config_mut().default_file_name = "conformers.mol2c".into();
             dialogs.conformer_save_source = Some(source);
-            dialogs.conformer_save.save_file();
+            dialogs.conformer_save.save_file("conformers.mol2c");
         }
         Action::Import(i) => {
             let mut dialog = crate::file_io::FileDialog::new()
                 .title("Import conformer")
-                .add_file_filter_extensions("Small molecule", vec!["sdf", "mol", "mol2", "xyz"])
-                .default_file_filter("Small molecule");
+                .add_file_filter("Small molecule", &["sdf", "mol", "mol2", "xyz"]);
             dialog.pick_file();
             state.volatile.dialogs.conformer_import = Some((i, dialog));
         }

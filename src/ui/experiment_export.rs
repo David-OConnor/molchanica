@@ -96,7 +96,7 @@ pub(super) fn show(state: &mut State, scene: &Scene, ctx: &Context) {
                 }
             }
             export.dialog = None;
-        } else if !matches!(dialog.state(), egui_file_dialog::DialogState::Open) {
+        } else if !dialog.is_open() {
             export.dialog = None;
         }
     }
@@ -203,10 +203,8 @@ pub(super) fn show(state: &mut State, scene: &Scene, ctx: &Context) {
                 {
                     let mut dialog = FileDialog::new()
                         .title("Export experiment")
-                        .add_save_extension("Experiment ZIP", "zip")
-                        .default_save_extension("Experiment ZIP")
-                        .default_file_name("experiment.zip");
-                    dialog.save_file();
+                        .add_save_extension("Experiment ZIP", "zip");
+                    dialog.save_file("experiment.zip");
                     export.dialog = Some(dialog);
                 }
             }

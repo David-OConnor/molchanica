@@ -3,7 +3,6 @@
 use std::{io, path::Path};
 
 use bio_files::Xyz;
-use egui_file_dialog::FileDialogConfig;
 use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::{MolType, MoleculeGeneric, common::MolVisibility};
 
@@ -18,12 +17,10 @@ use crate::{
 };
 
 pub(super) fn export_dialog(label: &str) -> FileDialog {
-    let config = FileDialogConfig::default().add_save_extension("Molchanica project", "mcproj");
-    let mut dialog = FileDialog::with_config(config)
+    let mut dialog = FileDialog::new()
         .title("Save structure as a separate project")
-        .default_save_extension("Molchanica project")
-        .default_file_name(&format!("{label}.mcproj"));
-    dialog.save_file();
+        .add_save_extension("Molchanica project", "mcproj");
+    dialog.save_file(&format!("{label}.mcproj"));
 
     dialog
 }

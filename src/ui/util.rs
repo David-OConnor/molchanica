@@ -438,7 +438,7 @@ pub fn update_file_dialogs(
     crate::ui::wavefunction::update_save_dialog(state, ctx);
     if let Some((_, dialog)) = &mut state.volatile.dialogs.conformer_import {
         dialog.update(ctx);
-        if !matches!(dialog.state(), egui_file_dialog::DialogState::Open)
+        if !dialog.is_open()
             && let Some((i, mut dialog)) = state.volatile.dialogs.conformer_import.take()
             && let Some(path) = dialog.take_picked()
         {
@@ -452,10 +452,8 @@ pub fn update_file_dialogs(
 
     let dialogs = &mut state.volatile.dialogs;
     dialogs.conformer_save.update(ctx);
-    if !matches!(
-        dialogs.conformer_save.state(),
-        egui_file_dialog::DialogState::Open
-    ) && let Some(set) = dialogs.conformer_save_source.take()
+    if !dialogs.conformer_save.is_open()
+        && let Some(set) = dialogs.conformer_save_source.take()
         && let Some(path) = dialogs.conformer_save.take_picked()
     {
         crate::file_io::managed_mols::write_atomically(&path, |temp| set.save(temp))?;
@@ -1338,11 +1336,13 @@ fn run_query(request: QueryRequest) -> QueryResult {
             };
             let smiles_start: String = input.chars().take(5).collect();
             common.ident = format!("From SMILES {smiles_start}");
-            let mol = MoleculeSmall {
+            let mut mol = MoleculeSmall {
                 common,
                 idents: vec![MolIdent::Smiles(input.clone())],
                 ..Default::default()
             };
+            crate::chemistry::bridge::annotate(&mut mol);
+
             QueryResult::Smiles { input, mol }
         }
     }

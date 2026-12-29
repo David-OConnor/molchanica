@@ -10,7 +10,7 @@ use bio_apis::{
     mcsa, pdbe,
     rhea::{self, Reaction},
 };
-use mol_defs::molecules::{MolGenericRef, MolIdent, MolIdentType, peptide::MoleculePeptide};
+use mol_defs::molecules::{MolGenericRef, MolIdent, MolIdentType, MolType, peptide::MoleculePeptide};
 use na_seq::AminoAcid;
 
 use crate::{
@@ -147,6 +147,8 @@ pub enum ParticipantAction {
 /// Queries, including empty results, survive closing the popup and switching molecules.
 #[derive(Default)]
 pub struct ReactionsState {
+    pub chemistry: crate::ui::chemistry::Workspace,
+    target: Option<(MolType, usize, String)>,
     pub diagrams: crate::mol_diagrams::DiagramCache,
     pub participant_action: ParticipantAction,
     pub download_message: Option<String>,
@@ -528,6 +530,15 @@ pub fn open_url(url: &str) {
     }
 }
 
+pub fn showing_active(state: &State) -> bool {
+    let Some((kind, i, ident)) = &state.ui.reactions.target else {
+        return false;
+    };
+
+    state.volatile.active_mol == Some((*kind, *i))
+        && state.active_mol().is_some_and(|m| m.common().ident == *ident)
+}
+
 pub fn open_for_active(state: &mut State) {
     let Some(mol) = state.active_mol() else {
         return;
@@ -560,7 +571,14 @@ pub fn open_for_active(state: &mut State) {
         _ => None,
     };
 
+    let target = state
+        .volatile
+        .active_mol
+        .map(|(kind, i)| (kind, i, mol.common().ident.clone()));
+
     let reactions = &mut state.ui.reactions;
+    reactions.target = target;
+    reactions.chemistry.request.tool = crate::chemistry::Tool::Rhea;
     reactions.title = title;
     reactions.pubchem_cid = pubchem_cid;
     reactions.peptide_ident = peptide_ident;

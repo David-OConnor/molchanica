@@ -126,7 +126,7 @@ fn picker_name(name: &str, help: &str) -> (String, String) {
 /// Actions requested by picker rows. Applied after all rows are drawn; avoids borrow errors.
 #[derive(Default)]
 struct PickerActions {
-    capture: Option<(usize, Option<usize>)>,
+    move_to_set: Option<(usize, Option<usize>)>,
     recenter_orbit: bool,
     close: Option<(MolType, usize)>,
     convert: Option<(MolType, usize, ConversionTarget)>,
@@ -319,7 +319,7 @@ pub(super) fn capture_menu(
         }
     })
     .response
-    .on_hover_text("Store the current pose, hydrogens, and bonds.");
+    .on_hover_text("Standalone molecules move into the set. Existing conformers are copied.");
 
     target
 }
@@ -487,7 +487,7 @@ fn mol_picker_one(
             && mol_type == MolType::Ligand
             && let Some(capture) = capture_menu(ui, i_mol, &state.small_mol_topologies)
         {
-            actions.capture = Some(capture);
+            actions.move_to_set = Some(capture);
         }
 
         if state.ui.ui_vis.mol_picker_details {
@@ -1180,9 +1180,6 @@ pub fn mol_picker(
         }
     }
 
-    if let Some((ligand, set)) = actions.capture {
-        super::conformer_sets::capture(state, ligand, set);
-    }
     if let Some(action) = topology_action {
         super::conformer_sets::apply(state, scene, updates, redraw, action);
     }
@@ -1239,6 +1236,13 @@ pub fn mol_picker(
     // Before closing, so the index is still valid.
     if let Some(molecule) = actions.cam_to {
         move_cam_to_mol_front(state, scene, molecule, updates);
+    }
+
+    if let Some((ligand, set)) = actions.move_to_set {
+        match super::conformer_sets::capture(state, ligand, set) {
+            Ok(()) => actions.close = Some((MolType::Ligand, ligand)),
+            Err(e) => handle_err(&mut state.ui, e.to_string()),
+        }
     }
 
     if let Some((mol_type, i_mol)) = actions.close {

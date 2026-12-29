@@ -332,6 +332,7 @@ pub enum EntityClass {
     SelectionHighlight = 15,
     Floor = 16,
     Volume = 17,
+    Tunnels = 18,
     Other = 99,
 }
 

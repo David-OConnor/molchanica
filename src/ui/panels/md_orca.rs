@@ -55,7 +55,7 @@ pub(super) fn setup(state: &mut State, ui: &mut Ui) {
                 }
             });
 
-        CollapsingHeader::new("SURFF model and executable").show(ui, |ui| {
+        CollapsingHeader::new("SURFF model").show(ui, |ui| {
             surff_model(state, ui);
         });
     });
@@ -96,7 +96,7 @@ pub(super) fn temperature(state: &mut State, ui: &mut Ui) {
     );
 }
 
-/// Charge, solvent, `%SURFF` options and the ORCA path. Changes rebuild SURFF.
+/// Changes to charge, solvent or options rebuild SURFF.
 pub(in crate::ui) fn surff_model(state: &mut State, ui: &mut Ui) {
     ui.horizontal(|ui| {
         crate::md::force_fields::gfnff_solvent_selector(state, ui, "surff_alpb");
@@ -110,11 +110,9 @@ pub(in crate::ui) fn surff_model(state: &mut State, ui: &mut Ui) {
     else {
         return;
     };
-    let before = (
-        set.total_charge,
-        set.options.clone(),
-        set.executable.clone(),
-    );
+
+    let previous_charge = set.total_charge;
+    let previous_options = set.options.clone();
 
     ui.horizontal_wrapped(|ui| {
         let mut charge = set.total_charge.unwrap_or(0.);
@@ -154,19 +152,7 @@ pub(in crate::ui) fn surff_model(state: &mut State, ui: &mut Ui) {
         }
     });
 
-    super::md_xtb::path_field(
-        ui,
-        "ORCA executable:",
-        &mut set.executable,
-        "ORCA 7 or newer. Blank uses the installed ORCA, or orca on PATH.",
-    );
-
-    let after = (
-        set.total_charge,
-        set.options.clone(),
-        set.executable.clone(),
-    );
-    if after != before {
+    if set.total_charge != previous_charge || set.options != previous_options {
         state.force_fields.invalidate();
     }
 }

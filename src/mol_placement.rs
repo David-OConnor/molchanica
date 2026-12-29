@@ -10,6 +10,7 @@ use crate::superposition::fit_rotation;
 
 mod conformation;
 pub(crate) mod pocket;
+pub(crate) mod reactants;
 
 struct Site {
     index: usize,

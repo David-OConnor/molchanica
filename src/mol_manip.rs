@@ -551,8 +551,15 @@ pub(crate) fn imd_supported(target: ManipTarget) -> bool {
 
 impl TransformSession {
     fn pivot(&self) -> Vec3F64 {
-        self.pull_atom
-            .map_or_else(|| self.before.pivot(), |i| self.before.positions[i])
+        let atom = match (self.before.operating_mode, self.before.mode) {
+            (OperatingMode::MolEditor, ManipMode::Move(ManipTarget::Mol(MolType::Ligand, i))) => {
+                Some(i)
+            }
+            _ => self.pull_atom,
+        };
+
+        atom.and_then(|i| self.before.positions.get(i).copied())
+            .unwrap_or_else(|| self.before.pivot())
     }
 }
 
@@ -959,6 +966,7 @@ fn quantize(value: f64, step: f64, snap: bool) -> f64 {
 fn preview(
     state: &mut State,
     scene: &mut Scene,
+    depth_move: Option<Vec3F64>,
     redraw: &mut RedrawFlags,
     updates: &mut EngineUpdates,
 ) {
@@ -991,6 +999,8 @@ fn preview(
                     _ => RIGHT_VEC.into(),
                 };
                 movement = direction * number;
+            } else if let Some(translation) = depth_move {
+                movement = translation;
             } else {
                 movement = Vec3F64::new(
                     quantize(movement.x, 1., snap),
@@ -1111,15 +1121,8 @@ pub(crate) fn begin_drag(state: &mut State, scene: &Scene, handle: Option<Handle
         Some(Handle::MovePlane(axis)) => manip.constraint = Constraint::Plane(axis),
         _ => (),
     }
-    let before = &manip.session.as_ref().unwrap().before;
-    manip.pivot = Some(match before.mode {
-        ManipMode::Move(ManipTarget::Mol(MolType::Ligand, i))
-            if state.volatile.operating_mode == OperatingMode::MolEditor =>
-        {
-            before.positions[i].into()
-        }
-        _ => manip.session.as_ref().unwrap().pivot().into(),
-    });
+
+    manip.pivot = Some(manip.session.as_ref().unwrap().pivot().into());
 }
 
 pub fn handle_mol_manip_in_plane(
@@ -1212,7 +1215,8 @@ pub fn handle_mol_manip_in_plane(
         }
         ManipMode::None => return,
     }
-    preview(state, scene, redraw, updates);
+
+    preview(state, scene, None, redraw, updates);
 }
 
 pub fn handle_mol_manip_in_out(
@@ -1230,17 +1234,44 @@ pub fn handle_mol_manip_in_out(
         MouseScrollDelta::LineDelta(_, y) => y as f64,
         MouseScrollDelta::PixelDelta(p) => p.y / 120.,
     } * fine_factor(state);
+
+    let snap = snapping(state);
     let session = state.volatile.mol_manip.session.as_mut().unwrap();
     let fwd: Vec3F64 = scene.camera.orientation.rotate_vec(FWD_VEC).into();
+    let mut depth_move = None;
+
     match session.before.mode {
         ManipMode::Move(_) => {
-            let direction = match state.volatile.mol_manip.constraint {
-                Constraint::Axis(axis) => Vec3F64::from(axis.vector()),
-                _ => fwd,
-            };
-            let distance = (session.pivot() - Vec3F64::from(scene.camera.position)).magnitude();
-            let step = state.to_save.control_settings.mol_move_sens as f64 / 1_000. * distance;
-            session.raw_translation += direction * (scroll * step);
+            let offset = session.pivot() - Vec3F64::from(scene.camera.position);
+            let step = scroll * state.to_save.control_settings.mol_move_sens as f64 / 1_000.
+                * offset.magnitude();
+
+            match state.volatile.mol_manip.constraint {
+                Constraint::Free => {
+                    // Follow the ray through the current pivot, including any in-plane drag.
+                    let current = session.values.translation;
+                    let ray = offset + current;
+                    let distance = ray.magnitude();
+                    if distance < 1.0e-6 {
+                        return;
+                    }
+
+                    // Snap along the ray, retaining sub-step scroll input.
+                    let axis = ray / distance;
+                    let raw_delta = (session.raw_translation - current).dot(axis) + step;
+                    let delta = quantize(raw_delta, 1., snap);
+                    if distance + delta < 1.0e-6 {
+                        return;
+                    }
+
+                    session.raw_translation = current + axis * raw_delta;
+                    depth_move = Some(current + axis * delta);
+                }
+                Constraint::Axis(axis) => {
+                    session.raw_translation += Vec3F64::from(axis.vector()) * step;
+                }
+                Constraint::Plane(_) => session.raw_translation += fwd * step,
+            }
         }
         ManipMode::Rotate(_) => {
             let angle = scroll * SENS_MOL_ROT_SCROLL as f64 * scene.camera.screen_x_sign() as f64;
@@ -1250,7 +1281,8 @@ pub fn handle_mol_manip_in_out(
         }
         ManipMode::None => return,
     }
-    preview(state, scene, redraw, updates);
+
+    preview(state, scene, depth_move, redraw, updates);
 }
 
 pub(crate) fn finish_drag(state: &mut State, redraw: &mut RedrawFlags) {
@@ -1496,7 +1528,8 @@ pub(crate) fn handle_key(
             return false;
         }
     }
-    preview(state, scene, redraw, updates);
+
+    preview(state, scene, None, redraw, updates);
 
     true
 }

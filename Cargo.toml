@@ -18,8 +18,9 @@ png = "0.18"
 # ChEBI supplies molecular diagrams as SVG, with atom labels already outlined.
 egui_extras = { version = "0.37.0", default-features = false, features = ["svg"] }
 
+# OS-native file dialogs
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 #egui_tiles = "0.12.0" # For layouts etc. Experimenting
-egui-file-dialog = "0.16.0" # Fallback file dialogs.
 egui_plot = "0.38.0"  # For Rama plots
 
 # My own libraries here, many of which were designed specilfically for use
@@ -33,6 +34,7 @@ mcubes = "0.1.7"
 dynamics = { version = "0.2.7", features = ["encode"] }
 ewald = { version = "0.2.0" }
 mol_defs = { version = "0.1.1", features = ["render"] }
+chematic = { version = "1.3.16", default-features = false, features = ["chem", "smarts", "fp", "rxn", "depict"] }
 
 # ADME and synthesis are private, unpublished crates. Cargo requires path deps to exist even when
 # optional, so these stay commented out. Uncomment locally to build with `--features adme,synthesis`.
@@ -47,17 +49,19 @@ ureq = "3.6"
 # Native HF, DFT, MP2, and coupled cluster.
 hartree = "0.2.3"
 
-# todo: Consider removing rustiq; not in a usable state, and vibe-coded.
+# todo: Consider removing rustiq; not in a usable state, and despite several updates,
+# todo: it fails to return results for basic QM tasks which the other backends
+# todo: all handle.
 # Native Hartree–Fock and MP2, for the quantum chemistry window.
-rustiq-chem-core = { version = "=0.1.0-beta.2", optional = true }
-toml = { version = "1.1", optional = true }
-bytesize = { version = "2.7", optional = true }
+rustiq-chem-core = { version = "=0.1.0-beta.3", optional = true }
+toml = { version = "1.2", optional = true }
+bytesize = { version = "2.9", optional = true }
 
 # Shared updater for the About popup, without the optional `gui` feature.
 software_manager = "0.1.2"
 
 # For loading and saving config
-bincode = "2.0.1"
+bincode = "2.0.1"  # todo: Replace
 rayon = "1.12"
 
 rand = "0.10"
@@ -71,7 +75,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
 flate2 = "1.1" # Preview and load compressed model outputs while preserving raw files.
-zip = { version = "9.5", default-features = false, features = ["deflate"] }
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
 sha2 = "0.11"
 tempfile = "3"
 
@@ -95,7 +99,7 @@ nvml-wrapper = { version = "0.13", optional = true }
 
 rodio = { version = "0.23", optional = true }  # For sonification of bonds etc.
 webbrowser = "1.2"  # For opening links, e.g. from the remote DBs
-# Available system memory, for sizing MD trajectory loads. Already a dep of egui-file-dialog.
+# Available system memory for sizing MD trajectory loads.
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 
@@ -113,16 +117,13 @@ mol_defs = { path = "../mol_defs" }
 ewald = { path = "../ewald" }
 pauli_effect = { path = "../pauli_effect" }
 
-[target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
-rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
-
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 # cuEST jobs run natively on Linux and via the Pauli Effect CLI in WSL on Windows.
 pauli_effect = { version = "0.1.0", optional = true }
 
 
 [build-dependencies]
-toml = "1.1"
+toml = "1.2"
 cuda_setup = { version = "0.1.10", optional = true }
 # This is for embedding an application icon, on Windows.
 winresource = "0.1"

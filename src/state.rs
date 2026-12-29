@@ -695,6 +695,7 @@ pub struct StateUi {
     pub inspection: crate::ui::measurements::InspectionUi,
     pub binding: crate::ui::popup::binding::BindingUi,
     pub superposition: crate::ui::popup::superposition::Superposition,
+    pub tunnels: crate::ui::popup::tunnels::Tunnels,
     pub selection_editor: crate::ui::popup::selections::SelectionEditor,
     pub reactions: crate::reactions::ReactionsState,
     #[cfg(feature = "synthesis")]

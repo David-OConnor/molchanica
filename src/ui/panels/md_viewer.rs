@@ -1075,15 +1075,9 @@ pub(in crate::ui) fn md_mol_set_editor(
                 .name
                 .replace(' ', "_")
         );
-        state
-            .volatile
-            .dialogs
-            .save_gro
-            .config_mut()
-            .default_file_name = name;
 
         state.volatile.dialogs.save_gro_mol_set_i = Some(set_i);
-        state.volatile.dialogs.save_gro.save_file();
+        state.volatile.dialogs.save_gro.save_file(&name);
     }
 
     ui.add_space(ROW_SPACING);
@@ -1283,9 +1277,8 @@ pub(in crate::ui) fn viewer_mol_set(
 
                 if button!(ui, "Save", COLOR_ACTION, "Save this mol set as a GRO file.").clicked() {
                     let name = format!("{}.gro", set_name.replace(' ', "_"));
-                    state.volatile.dialogs.save_gro.config_mut().default_file_name = name;
                     state.volatile.dialogs.save_gro_mol_set_i = Some(i);
-                    state.volatile.dialogs.save_gro.save_file();
+                    state.volatile.dialogs.save_gro.save_file(&name);
                 }
 
                 if ui

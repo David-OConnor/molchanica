@@ -380,7 +380,7 @@ pub fn md_skips_hidden_chains(state: &State) -> bool {
 }
 
 /// Filter out hetero atoms, atoms outside amino acid residues or in hidden chains, and if
-/// necessary, atoms not close to a ligand.
+/// necessary, residues outside the ligand cutoff.
 pub fn filter_peptide_atoms(
     pep: &MoleculeCommon,
     pep_res: &PeptideMdResidues,
@@ -390,41 +390,50 @@ pub fn filter_peptide_atoms(
     let mut set = HashSet::new();
     let excluded = non_amino_acid_sns(&pep_res.residues);
 
+    let nearby = near_lig_thresh.map(|threshold| {
+        let mut selected = HashSet::new();
+        for (atom, &posit) in pep.atoms.iter().zip(&pep.atom_posits) {
+            if !atom.hetero
+                && mols_non_pep.iter().any(|(kind, mol, _)| {
+                    *kind != FfMolType::Peptide
+                        && mol
+                            .atom_posits
+                            .iter()
+                            .any(|&p| (p - posit).magnitude() < threshold)
+                })
+            {
+                selected.insert(atom.serial_number);
+            }
+        }
+
+        // Keep complete charge templates at the cutoff.
+        for res in &pep_res.residues {
+            if res.atom_sns.iter().any(|sn| selected.contains(sn)) {
+                selected.extend(res.atom_sns.iter().copied());
+            }
+        }
+
+        selected
+    });
+
     let atoms = pep
         .atoms
         .iter()
         .enumerate()
         .filter_map(|(i, a)| {
-            if excluded.contains(&a.serial_number) || pep_res.hidden_sns.contains(&a.serial_number)
+            if a.hetero
+                || excluded.contains(&a.serial_number)
+                || pep_res.hidden_sns.contains(&a.serial_number)
+                || nearby
+                    .as_ref()
+                    .is_some_and(|sns| !sns.contains(&a.serial_number))
             {
                 return None;
             }
 
-            let pass = if let Some(thresh) = near_lig_thresh {
-                let mut closest_dist = f64::MAX;
-                for lig in mols_non_pep {
-                    if lig.0 == FfMolType::Peptide {
-                        continue;
-                    }
-                    for p in &lig.1.atom_posits {
-                        let dist = (*p - pep.atom_posits[i]).magnitude();
-                        if dist < closest_dist {
-                            closest_dist = dist;
-                        }
-                    }
-                }
-                !a.hetero && closest_dist < thresh
-            } else {
-                !a.hetero
-            };
+            set.insert((0, i));
 
-            if pass {
-                // The caller remaps this local peptide index when combining multiple peptides.
-                set.insert((0, i));
-                Some(a.to_generic())
-            } else {
-                None
-            }
+            Some(a.to_generic())
         })
         .collect();
 
@@ -1617,15 +1626,6 @@ pub(crate) fn setup_mols_dyn_with_residues(
             let atoms = mol.atoms.iter().map(|a| a.to_generic()).collect();
             let bonds = mol.bonds.iter().map(|b| b.to_generic()).collect();
             let msp = mol_specific_params.get(&mol.ident).cloned();
-            if msp.is_none()
-                && *ff_mol_type == FfMolType::SmallOrganic
-                && ff_family == ForceFieldFamily::Amber
-            {
-                return Err(ParamError::new(&format!(
-                    "Missing molecule-specific parameters for  {}",
-                    mol.ident
-                )));
-            }
 
             MolDynamics {
                 ff_mol_type: *ff_mol_type,
@@ -1853,13 +1853,13 @@ fn ready_to_run_helper(state: &mut State) -> bool {
 
     let mut ready_to_run = true;
 
-    // Check that we have FF params and mol-specific parameters.
+    // Dynamics resolves missing GAFF2 terms when no FRCMOD is supplied.
     for lig in &state.ligands {
         if lig.common.selected_for_md.is_none() {
             continue;
         }
 
-        if !lig.ff_params_loaded || !lig.frcmod_loaded {
+        if !lig.ff_params_loaded {
             state.ui.popup.show_get_geostd = true;
             ready_to_run = false;
         }

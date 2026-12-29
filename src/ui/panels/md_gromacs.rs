@@ -66,11 +66,12 @@ pub(super) fn pick(state: &mut State, file: InputFile) {
         .or(setup.topology.as_deref())
         .or(setup.mdp_path.as_deref())
         .and_then(|path| path.parent());
-    let config = dialogs.open_gromacs.config_mut();
-    config.default_file_filter = Some(file.filter().into());
+
+    dialogs.open_gromacs.default_filter = Some(file.filter());
     if let Some(parent) = parent {
-        config.initial_directory = parent.to_owned();
+        dialogs.open_gromacs.initial_directory = Some(parent.to_owned());
     }
+
     dialogs.gromacs_file = Some(file);
     if matches!(file, InputFile::Bundle) {
         dialogs.open_gromacs.pick_multiple();
@@ -163,14 +164,7 @@ pub(super) fn setup(state: &mut State, ui: &mut Ui) {
             pick(state, file);
         }
         if save_mdp {
-            let dialog = &mut state.volatile.dialogs.save;
-            let config = dialog.config_mut();
-            let old_name = std::mem::replace(&mut config.default_file_name, "md.mdp".into());
-            let old_extension = config.default_save_extension.replace("MDP (MD params)".into());
-            dialog.save_file();
-            let config = dialog.config_mut();
-            config.default_file_name = old_name;
-            config.default_save_extension = old_extension;
+            state.volatile.dialogs.save.save_file("md.mdp");
         }
     });
 }

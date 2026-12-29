@@ -50,9 +50,10 @@ pub const MESH_FLOOR_AXIS_Z: usize = 15;
 pub const MESH_VOLUME: usize = 16;
 pub const MESH_PARTIAL_BOND: usize = 17;
 pub const MESH_PARTIAL_BOND_CAP: usize = 18;
+pub const MESH_TUNNELS: usize = 19;
 
 // We support an arbitrary number of pockets.
-pub const MESH_POCKET_START: usize = 19;
+pub const MESH_POCKET_START: usize = MESH_TUNNELS + crate::caver::MAX_PATHS;
 
 // pub const SHELL_OPACITY: f32 = 0.01;
 
@@ -298,6 +299,8 @@ pub fn render(state: State) {
         window_title: WINDOW_TITLE.to_owned(),
         ..Default::default()
     };
+
+    scene.meshes.resize_with(MESH_POCKET_START, Mesh::default);
 
     let ui_settings = UiSettings {
         layout_sides: UiLayoutSides::Left,

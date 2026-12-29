@@ -46,6 +46,7 @@ use crate::{
 
 mod action_search;
 mod camera;
+pub(crate) mod chemistry;
 pub(crate) mod experiment_export;
 mod mdposit;
 pub(crate) mod measurements;
@@ -871,6 +872,15 @@ fn top_controls(
                 state.ui.popup.parquet_db = !state.ui.popup.parquet_db;
             }
 
+            if button!(
+                ui,
+                "Reactions",
+                COLOR_HIGHLIGHT,
+                "Analyze molecules, compare structures, apply reactions or find a route."
+            ).clicked() {
+                chemistry::open(state);
+            }
+
             #[cfg(feature = "synthesis")]
             if button!(
                     ui,
@@ -893,6 +903,15 @@ fn top_controls(
                 .clicked()
             {
                 state.ui.popup.protein_tools = !state.ui.popup.protein_tools;
+            }
+
+            if button!(
+                ui,
+                "Tunnels",
+                COLOR_HIGHLIGHT,
+                "Find and inspect protein access tunnels or open CAVER profiles."
+            ).clicked() {
+                state.ui.tunnels.open = !state.ui.tunnels.open;
             }
 
             if button!(
@@ -965,7 +984,7 @@ fn top_controls(
                     ui,
                     "Tools",
                     COLOR_HIGHLIGHT,
-                    "Show which optional third-party tools (OpenFold, RFdiffusion3, OpenDDE, Boltz-2, LigandMPNN, \
+                    "Show which optional external tools (OpenFold, RFdiffusion3, OpenDDE, Boltz-2, LigandMPNN, \
                     GROMACS, ORCA, ...) are installed and working, and how to install the ones that \
                     are not."
                 )
@@ -1282,6 +1301,7 @@ pub fn ui_handler(state: &mut State, ui: &mut Ui, scene: &mut Scene) -> EngineUp
         ui.request_repaint_after(Duration::from_millis(50));
     }
 
+    popup::tunnels::show(state, scene, &mut updates, &mut redraw, ui.ctx());
     handle_redraw(state, scene, &mut redraw, &mut updates);
 
     wavefunction::update(state, scene, &mut updates, ui.ctx());
@@ -1296,6 +1316,7 @@ pub fn ui_handler(state: &mut State, ui: &mut Ui, scene: &mut Scene) -> EngineUp
     crate::drawing::floor::update(state, scene, &mut updates);
     crate::volume::sync_scene(state, scene, &mut updates, ui.ctx());
     crate::reflection::sync_scene(state, scene, &mut updates);
+    popup::tunnels::sync(state, scene, &mut updates);
     crate::util::release_unused_scene_memory(state, scene, &mut updates);
     state.release_mol_db_caches();
     updates.camera |= cam::apply_slab(state, &mut scene.camera);

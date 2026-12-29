@@ -296,7 +296,7 @@ fn settings_ui(params: &mut Params, ui: &mut Ui) {
 
         let dft = settings.method != Method::Rhf;
         ui.label("Presets")
-            .on_hover_text("Both presets select native FP64.");
+            .on_hover_text("Interactive selects Auto (mixed precision). Reference selects native FP64.");
         ui.horizontal(|ui| {
             let interactive = if dft {
                 "Medium grid, angular pruning and density fitting where available."
@@ -305,6 +305,7 @@ fn settings_ui(params: &mut Params, ui: &mut Ui) {
             };
             if ui.button("Interactive").on_hover_text(interactive).clicked() {
                 settings.set_interactive();
+                settings.math_mode = Params::DEFAULT_MATH_MODE;
             }
 
             let reference = if dft {
@@ -328,7 +329,7 @@ fn settings_ui(params: &mut Params, ui: &mut Ui) {
             ui,
             "cuest_math_mode",
             &mut settings.math_mode,
-            &[MathMode::NativeFp64, MathMode::Auto],
+            &[MathMode::Auto, MathMode::NativeFp64],
             MathMode::name,
         )
         .on_hover_text(math_hint);

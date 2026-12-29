@@ -692,6 +692,10 @@ pub fn close_mol(
 
     state.volatile.mol_manip.removed_molecule(mol_type, i);
 
+    // Orbit updates must not read a selection from the removed molecule.
+    redraw.set_from_sel(&state.ui.selection);
+    state.ui.selection = Selection::None;
+
     if let Some(path) = &path {
         for history in &mut state.to_save.open_history {
             if history.path == *path && history.last_session {
@@ -762,17 +766,10 @@ pub fn close_mol(
     state.ui.binding.on_close(mol_type, i);
     redraw.set(mol_type);
 
-    if let Some((orbit_mol_type, orbit_i)) = &state.volatile.orbit_center
-        && (*orbit_mol_type, *orbit_i) == (mol_type, i)
-    {
+    if state.volatile.orbit_center == Some((mol_type, i)) {
+        state.volatile.orbit_center = None;
         reset_orbit_center(state, scene);
     }
-
-    // Prevents out of bounds.
-    // todo: This is overkill, but a safe option for now.
-    // if matches!(self.ui.selection, Selection::AtomPeptide(_) | Selection::AtomsPeptide(_) | Selection::BondPeptide(_)) {
-    state.ui.selection = Selection::None;
-    // }
 }
 
 pub fn reset_orbit_center(state: &mut State, scene: &mut Scene) {

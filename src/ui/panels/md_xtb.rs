@@ -109,7 +109,7 @@ pub(super) fn setup(state: &mut State, ui: &mut Ui) {
             });
         });
 
-        let model_title = format!("{} model and executable", method.name());
+        let model_title = format!("{} model", method.name());
         CollapsingHeader::new(model_title).show(ui, |ui| {
             crate::md::force_fields::gfnff_solvent_selector(state, ui, "xtb_alpb");
             let Some(set) = state
@@ -123,7 +123,6 @@ pub(super) fn setup(state: &mut State, ui: &mut Ui) {
             let mut charge = set.total_charge.unwrap_or(0.);
             let previous_charge = set.total_charge;
             let previous_params = set.parameter_file.clone();
-            let previous_executable = set.executable.clone();
             ui.horizontal_wrapped(|ui| {
                 num_field(&mut charge, "Total charge (e):", 60, ui);
                 if charge != previous_charge.unwrap_or(0.) {
@@ -144,20 +143,8 @@ pub(super) fn setup(state: &mut State, ui: &mut Ui) {
                     "Blank uses the built-in GFN-FF parameters.",
                 );
             }
-            path_field(
-                ui,
-                "Executable:",
-                &mut set.executable,
-                if method == XtbMethod::Gxtb {
-                    "g-xTB's xtb build. Blank uses the installed g-xTB or GXTB_EXECUTABLE."
-                } else {
-                    "Blank uses the installed xTB or XTB_EXECUTABLE/PATH."
-                },
-            );
-            if set.total_charge != previous_charge
-                || set.parameter_file != previous_params
-                || set.executable != previous_executable
-            {
+
+            if set.total_charge != previous_charge || set.parameter_file != previous_params {
                 state.force_fields.invalidate();
                 state.ui.ff_params.gfnff_report = None;
                 state.ui.ff_params.gfnff_error = None;
@@ -231,7 +218,7 @@ fn optimizer_label(engine: XtbOptimizer) -> &'static str {
     }
 }
 
-pub(super) fn path_field(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>, help: &str) {
+fn path_field(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>, help: &str) {
     ui.horizontal_wrapped(|ui| {
         ui.label(label).on_hover_text(help);
         let id = ui.make_persistent_id(label);

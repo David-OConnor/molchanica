@@ -26,7 +26,8 @@ use crate::{
     drawing::{
         CHARGE_MAP_MAX, CHARGE_MAP_MIN, COLOR_AA_NON_RESIDUE_EGUI, wrappers::draw_all_pockets,
     },
-    file_io::{gemmi_dir, lock_density_conversion},
+    external_tools::{Tool, find_executable},
+    file_io::lock_density_conversion,
     label,
     md::mdposit,
     peptide_ligands::{LigAttachUi, detach_het_res, remove_het_res},
@@ -829,10 +830,10 @@ fn display_peptide_actions(
             )
             .clicked()
         {
-            match gemmi_dir().and_then(|dir| {
+            match find_executable(Tool::Gemmi).and_then(|exe| {
                 let _conversion = lock_density_conversion();
 
-                density_from_2fo_fc_rcsb_gemmi(&mol.common.ident, Some(&dir))
+                density_from_2fo_fc_rcsb_gemmi(&mol.common.ident, Some(&exe))
             }) {
                 Ok(density) => {
                     density_to_load = Some((density, format!("{} 2Fo−Fc", mol.common.ident)));
@@ -872,6 +873,10 @@ fn display_peptide_actions(
                     format!("Error loading RCSB Map for {:?}", &mol.common.ident),
                 ),
             }
+        }
+
+        if files_avail.validation_2fo_fc {
+            popup::external_tools::backend_menu(state, Tool::Gemmi, ui);
         }
     }
 

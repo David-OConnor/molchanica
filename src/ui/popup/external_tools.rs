@@ -16,12 +16,14 @@ use std::{
     time::Duration,
 };
 
-use dynamics::ForceFieldFamily;
 use egui::{Color32, RichText, ScrollArea, Ui};
 
 use crate::{
     button,
-    external_tools::{self, CheckResult, Tool, ToolCheckUpdate, ToolStatus},
+    external_tools::{
+        self, CheckResult, Tool, ToolCheckUpdate, ToolStatus,
+        paths::{Executable, ExecutableSource, native_executable_if_ready},
+    },
     file_io::FileDialog,
     state::{ComputationType, Computations},
     ui::{
@@ -40,6 +42,7 @@ pub struct ExternalToolsUi {
     /// each queued job finishes.
     probes: Vec<(mpsc::Receiver<ToolCheckUpdate>, Vec<Tool>)>,
     executable_dialog: Option<(Tool, FileDialog)>,
+    executable_edits: HashMap<Tool, String>,
     executable_probe: Option<(Tool, mpsc::Receiver<io::Result<PathBuf>>)>,
     executable_error: Option<(Tool, String)>,
     refresh_surff_executable: bool,
@@ -259,35 +262,64 @@ impl ExternalToolsUi {
         !self.probes.is_empty()
     }
 
-    fn locate_executable(&mut self, tool: Tool, saved: Option<&Path>, ui: &mut Ui) {
-        let checking = self.executable_probe.as_ref().map(|(tool, _)| *tool);
-        if ui
-            .add_enabled(checking.is_none(), egui::Button::new("Locate executable…"))
-            .clicked()
-        {
-            let mut dialog = FileDialog::new()
-                .id(egui::Id::unique("external_tool_executable"))
-                .title(&format!("Locate {tool} executable"));
+    fn check_selection(&mut self, tool: Tool, path: PathBuf, ctx: &egui::Context) {
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = sender.send(verify_executable_selection(tool, &path));
+            ctx.request_repaint();
+        });
+        self.executable_probe = Some((tool, receiver));
+        self.executable_error = None;
+    }
 
-            let current = saved.or_else(|| self.statuses.get(&tool)?.path.as_deref());
-            if let Some(parent) = current.and_then(Path::parent).filter(|path| path.is_dir()) {
-                dialog.config_mut().initial_directory = parent.to_owned();
+    fn executable_label(
+        &mut self,
+        tool: Tool,
+        resolved: &io::Result<Executable>,
+        ui: &Ui,
+    ) -> RichText {
+        let found = match resolved {
+            Ok(found) => found,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return RichText::new(format!("{tool} · Checking…")).color(COLOR_ACTION);
             }
-            dialog.pick_file();
-            self.executable_dialog = Some((tool, dialog));
-            self.executable_error = None;
-        }
+            Err(_) => return RichText::new(format!("{tool} · Not available")).color(COLOR_AMBER),
+        };
 
-        if checking == Some(tool) {
-            ui.spinner();
-            ui.label("Checking executable…");
-        }
-        if let Some((_, error)) = self
-            .executable_error
-            .as_ref()
-            .filter(|(failed, _)| *failed == tool)
-        {
-            ui.colored_label(Color32::ORANGE, error);
+        let source = match found.source {
+            ExecutableSource::Managed => "Managed by bio_tools".to_owned(),
+            ExecutableSource::Path => "Found on system PATH".to_owned(),
+            ExecutableSource::Saved => "Found at saved path".to_owned(),
+            ExecutableSource::Environment(name) => format!("Set by {name}"),
+            #[cfg(target_os = "linux")]
+            ExecutableSource::SystemDirectory => "Found in system directory".to_owned(),
+        };
+        let status = self
+            .statuses
+            .get(&tool)
+            .filter(|s| s.path.as_ref() == Some(&found.path));
+
+        match status.map(|s| s.result) {
+            Some(CheckResult::Pass) => {
+                RichText::new(format!("{tool} · {source}")).color(Color32::LIGHT_GREEN)
+            }
+            Some(_) => {
+                RichText::new(format!("{tool} · Unavailable · {source}")).color(Color32::ORANGE)
+            }
+            None => {
+                if !self.has_pending_job(tool)
+                    && !self
+                        .probes
+                        .iter()
+                        .any(|(_, pending)| pending.contains(&tool))
+                {
+                    self.recheck(tool);
+                }
+                ui.request_repaint_after(Duration::from_millis(50));
+
+                RichText::new(format!("{tool} · {source} · Checking…")).color(COLOR_ACTION)
+            }
         }
     }
 
@@ -296,25 +328,149 @@ impl ExternalToolsUi {
             return false;
         }
 
-        ui.horizontal_wrapped(|ui| {
-            self.locate_executable(tool, saved, ui);
-            if let Some(name) = tool
-                .spec()
-                .exe_override_env
-                .filter(|name| std::env::var_os(name).is_some())
-            {
-                ui.small(format!("Overridden by {name}"));
-            }
-            let Some(path) = saved else { return false };
-            ui.small(format!("Saved: {}", path.display()));
+        let resolved = native_executable_if_ready(tool);
+        let active = resolved.as_ref().ok().map(|found| found.path.as_path());
+        if active.is_none()
+            && self
+                .statuses
+                .get(&tool)
+                .is_some_and(|status| status.path.is_some())
+            && !self.has_pending_job(tool)
+        {
+            self.recheck(tool);
+        }
 
-            ui.add_enabled(
-                self.executable_probe.is_none(),
-                egui::Button::new("Use automatic discovery"),
-            )
+        let idle = self.executable_probe.is_none() && self.executable_dialog.is_none();
+        let mut clear = false;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(self.executable_label(tool, &resolved, ui));
+
+            if ui
+                .add_enabled(idle, egui::Button::new("Locate executable"))
+                .on_hover_text(
+                    "Choose a file for all local runs. This leaves system PATH unchanged.",
+                )
+                .clicked()
+            {
+                let mut dialog = FileDialog::new().title(&format!("Locate {tool} executable"));
+                if let Some(parent) = saved
+                    .or(active)
+                    .and_then(Path::parent)
+                    .filter(|p| p.is_dir())
+                {
+                    dialog.initial_directory = Some(parent.to_owned());
+                }
+
+                dialog.pick_file();
+                self.executable_dialog = Some((tool, dialog));
+                self.executable_error = None;
+            }
+
+            self.executable_field(tool, saved, active, idle, ui);
+
+            if saved.is_some() {
+                clear = ui
+                    .add_enabled(idle, egui::Button::new("Revert to PATH"))
+                    .on_hover_text(
+                        "Clear the saved path. Environment overrides and managed installs still take priority.",
+                    )
+                    .clicked();
+            }
+
+            if self
+                .executable_probe
+                .as_ref()
+                .is_some_and(|(pending, _)| *pending == tool)
+            {
+                ui.spinner();
+                ui.label("Checking executable…");
+            }
+        });
+
+        if let Some(path) = active
+            && (self.executable_edits.contains_key(&tool) || saved.is_some_and(|p| p != path))
+        {
+            ui.small(format!("In use · {}", path.display()));
+        }
+
+        let env = tool
+            .spec()
+            .exe_override_env
+            .filter(|name| std::env::var_os(name).is_some());
+        if let Some(name) = env {
+            ui.small(format!("{name} takes precedence over the saved path."));
+        }
+        if let Err(error) = &resolved
+            && error.kind() != io::ErrorKind::WouldBlock
+            && (saved.is_some() || env.is_some())
+        {
+            ui.colored_label(Color32::ORANGE, error.to_string());
+        }
+
+        if let Some((_, error)) = self
+            .executable_error
+            .as_ref()
+            .filter(|(failed, _)| *failed == tool)
+        {
+            ui.colored_label(Color32::ORANGE, format!("Path not saved. {error}"));
+        }
+
+        clear
+    }
+
+    fn executable_field(
+        &mut self,
+        tool: Tool,
+        saved: Option<&Path>,
+        active: Option<&Path>,
+        idle: bool,
+        ui: &mut Ui,
+    ) {
+        const APPLY_WIDTH: f32 = 60.;
+
+        if ui.available_size_before_wrap().x < 100. + APPLY_WIDTH {
+            ui.end_row();
+        }
+
+        let width = (ui.available_size_before_wrap().x - APPLY_WIDTH).clamp(100., 260.);
+        let current = saved.or(active);
+        let mut value = self
+            .executable_edits
+            .remove(&tool)
+            .unwrap_or_else(|| current.map(|p| p.display().to_string()).unwrap_or_default());
+        let field = ui.add_enabled(
+            idle,
+            egui::TextEdit::singleline(&mut value)
+                .id_salt(("executable_path", tool))
+                .desired_width(width)
+                .hint_text(format!("Paste a path to the {tool} executable")),
+        );
+        let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        let focused = field.has_focus();
+        let path = Path::new(value.trim().trim_matches('"'));
+        if let Some(active) = active {
+            field.on_hover_text(format!("In use: {}", active.display()));
+        }
+
+        let changed = !path.as_os_str().is_empty() && Some(path) != current;
+        if ui
+            .add_enabled(idle && changed, egui::Button::new("Apply"))
             .clicked()
-        })
-        .inner
+            || (idle && changed && entered)
+        {
+            self.check_selection(tool, path.to_owned(), ui.ctx());
+        }
+
+        if changed && ui.add_enabled(idle, egui::Button::new("Cancel")).clicked() {
+            self.executable_error = None;
+
+            return;
+        }
+
+        if changed || focused {
+            self.executable_edits.insert(tool, value);
+        }
     }
 
     fn poll_executable_picker(&mut self, ctx: &egui::Context) -> Option<(Tool, PathBuf)> {
@@ -322,15 +478,9 @@ impl ExternalToolsUi {
             dialog.update(ctx);
             if let Some(path) = dialog.take_picked() {
                 let tool = *tool;
-                let (sender, receiver) = mpsc::channel();
-                let ctx = ctx.clone();
-                thread::spawn(move || {
-                    let _ = sender.send(verify_executable_selection(tool, &path));
-                    ctx.request_repaint();
-                });
-                self.executable_probe = Some((tool, receiver));
+                self.check_selection(tool, path, ctx);
                 self.executable_dialog = None;
-            } else if *dialog.state() == egui_file_dialog::DialogState::Cancelled {
+            } else if !dialog.is_open() {
                 self.executable_dialog = None;
             }
         }
@@ -580,13 +730,14 @@ pub(in crate::ui) fn process_finished_jobs(state: &mut crate::state::State, ctx:
     if external_tools::paths::orca_lookup_pending() {
         state.ui.external_tools.refresh_surff_executable = true;
         ctx.request_repaint_after(Duration::from_millis(50));
-    } else if mem::take(&mut state.ui.external_tools.refresh_surff_executable) {
-        state.force_fields.refresh_orca();
+    } else if mem::take(&mut state.ui.external_tools.refresh_surff_executable)
+        && state.force_fields.external_tool() == Some(Tool::Orca)
+    {
+        state.force_fields.invalidate();
     }
 
-    let tools = &mut state.ui.external_tools;
-
-    let finished = tools.collect_finished();
+    state.ui.external_tools.poll();
+    let finished = state.ui.external_tools.collect_finished();
     if finished.is_empty() {
         return;
     }
@@ -597,20 +748,16 @@ pub(in crate::ui) fn process_finished_jobs(state: &mut crate::state::State, ctx:
         state.ui.reactions.diagrams = Default::default();
     }
 
-    let xtb_tool = match state.force_fields.family {
-        ForceFieldFamily::Gfnn | ForceFieldFamily::Gfn2 => Some(Tool::Xtb),
-        ForceFieldFamily::Gxtb => Some(Tool::Gxtb),
-        _ => None,
-    };
-    if finished.iter().any(|job| Some(job.tool) == xtb_tool) {
-        // Re-resolves xTB or g-xTB, so the xTB family sees the install or removal.
-        state.force_fields.invalidate();
-        state.ui.ff_params.gfnff_executable = None;
+    for job in &finished {
+        refresh_executable(state, job.tool);
     }
 
+    let tools = &mut state.ui.external_tools;
     if !state.ui.popup.external_tools {
-        // Probes are polled only with the window open, so probe when it next opens.
         tools.probed_once = false;
+        for job in &finished {
+            tools.statuses.remove(&job.tool);
+        }
 
         return;
     }
@@ -626,6 +773,19 @@ pub(in crate::ui) fn process_finished_jobs(state: &mut crate::state::State, ctx:
     }
 }
 
+fn refresh_executable(state: &mut crate::state::State, tool: Tool) {
+    if tool == Tool::Orca {
+        state.ui.external_tools.refresh_surff_executable = true;
+    }
+
+    if matches!(tool, Tool::Xtb | Tool::Gxtb) && state.force_fields.external_tool() == Some(tool) {
+        state.force_fields.invalidate();
+        state.ui.ff_params.gfnff_report = None;
+        state.ui.ff_params.gfnff_error = None;
+        state.ui.ff_params.gfnff_job = None;
+    }
+}
+
 fn save_executable(state: &mut crate::state::State, tool: Tool, path: Option<PathBuf>) {
     let paths = &mut state.to_save.external_executables;
     if let Some(path) = path {
@@ -633,28 +793,67 @@ fn save_executable(state: &mut crate::state::State, tool: Tool, path: Option<Pat
     } else {
         paths.remove(&tool);
     }
+
     external_tools::paths::set_saved_executables(paths);
+    #[cfg(target_os = "linux")]
+    if tool == Tool::Orca {
+        external_tools::paths::refresh_orca_lookup();
+    }
+
+    state.ui.external_tools.executable_edits.remove(&tool);
     state.ui.external_tools.executable_error = None;
-    state.ui.external_tools.refresh_surff_executable |= tool == Tool::Orca;
+    refresh_executable(state, tool);
     state.ui.external_tools.recheck(tool);
     state.update_save_prefs();
 }
 
-/// The window's Install button, for use beside a feature that needs the tool. Shows queue progress
-/// once clicked.
-pub fn install_btn(state: &mut crate::state::State, tool: Tool, ui: &mut Ui) {
-    let computations = &state.volatile.ongoing_computations;
-    let tools = &mut state.ui.external_tools;
-    let spec = tool.spec();
+pub(in crate::ui) fn backend_menu(state: &mut crate::state::State, tool: Tool, ui: &mut Ui) {
+    let resolved = native_executable_if_ready(tool);
+    let label = state
+        .ui
+        .external_tools
+        .executable_label(tool, &resolved, ui);
+    ui.menu_button(label, |ui| {
+        ui.set_width(430.);
+        backend_ui(state, tool, ui);
+    });
+}
 
+/// Local backend controls, shared with External tools.
+pub fn backend_ui(state: &mut crate::state::State, tool: Tool, ui: &mut Ui) {
     if tool.can_locate_executable() {
         let saved = state
             .to_save
             .external_executables
             .get(&tool)
             .map(PathBuf::as_path);
-        ui.horizontal_wrapped(|ui| tools.locate_executable(tool, saved, ui));
+        if state.ui.external_tools.executable_controls(tool, saved, ui) {
+            save_executable(state, tool, None);
+
+            return;
+        }
+
+        if let Some(status) = state.ui.external_tools.statuses.get(&tool)
+            && status.result == CheckResult::Error
+            && status.path.is_some()
+        {
+            ui.colored_label(Color32::ORANGE, &status.detail);
+        }
+
+        if tool == Tool::Orca && external_tools::paths::orca_lookup_pending() {
+            return;
+        }
     }
+
+    if state.ui.external_tools.has_pending_job(tool) || !external_tools::is_installed(tool) {
+        install_btn(state, tool, ui);
+    }
+}
+
+fn install_btn(state: &mut crate::state::State, tool: Tool, ui: &mut Ui) {
+    let computations = &state.volatile.ongoing_computations;
+    let tools = &mut state.ui.external_tools;
+    let spec = tool.spec();
 
     if !spec.can_install_here() {
         ui.label(RichText::new(spec.install_command()).color(COLOR_INACTIVE));
@@ -669,7 +868,9 @@ pub fn install_btn(state: &mut crate::state::State, tool: Tool, ui: &mut Ui) {
     }
 
     ui.horizontal_wrapped(|ui| {
-        ui.label(format!("{} isn't installed.", spec.name()));
+        if !tool.can_locate_executable() {
+            ui.label(format!("{} isn't installed.", spec.name()));
+        }
         if button!(ui, "Install", COLOR_AMBER, spec.summary()).clicked() {
             tools.queue_install(tool, ui.ctx(), computations);
         }
@@ -685,7 +886,6 @@ pub fn external_tools_window(state: &mut crate::state::State, ui: &mut Ui) {
     let context = ui.ctx().clone();
     let computations = &state.volatile.ongoing_computations;
     let tools = &mut state.ui.external_tools;
-    tools.poll();
 
     if !tools.probed_once {
         tools.start_probe();
@@ -955,14 +1155,6 @@ pub fn external_tools_window(state: &mut crate::state::State, ui: &mut Ui) {
                             );
                         }
                         CheckResult::CantFind => {
-                            if tool.can_locate_executable()
-                                && (saved.is_some()
-                                    || spec
-                                        .exe_override_env
-                                        .is_some_and(|name| std::env::var_os(name).is_some()))
-                            {
-                                ui.colored_label(Color32::ORANGE, &status.detail);
-                            }
                             if !spec.is_supported() {
                                 ui.label(
                                     RichText::new("Installation is unavailable on this platform.")
@@ -1034,7 +1226,9 @@ pub fn external_tools_window(state: &mut crate::state::State, ui: &mut Ui) {
                     }
 
                     if tools.expanded == Some(status.tool) {
-                        if let Some(path) = &status.path {
+                        if !tool.can_locate_executable()
+                            && let Some(path) = &status.path
+                        {
                             ui.label(
                                 RichText::new(format!("Found at {}", path.display()))
                                     .color(COLOR_INACTIVE)

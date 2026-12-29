@@ -31,7 +31,7 @@
 #
 # Note that this does nothing for Gemmi, installed from the Tools window: `gemmi.exe` is a
 # separately-built C++ binary that imports `MSVCP140.dll` and `VCRUNTIME140_1.dll`, so loading MTZ
-# and 2fo-fc files (see `file_io::gemmi_dir`) still wants the redistributable present.
+# and 2fo-fc files still wants the redistributable present.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 

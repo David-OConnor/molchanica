@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use bio_files::molden::Wavefunction;
 use egui::{Color32, Context, DragValue, Id, Key, Modifiers, RichText, ScrollArea, Slider, Ui};
-use egui_file_dialog::DialogState;
 use graphics::{EngineUpdates, Scene};
 
 use crate::{
@@ -143,12 +142,11 @@ fn save_as(item: &Item, dialogs: &mut FileDialogs) {
         item.path.file_name()
     };
 
-    let dialog = &mut dialogs.save_wavefunction;
-    dialog.config_mut().default_file_name = name
-        .map(|name| name.to_string_lossy().into_owned())
+    let name = name
+        .map(|name| name.to_string_lossy())
         .unwrap_or_else(|| "orbitals.molden".into());
     dialogs.save_wavefunction_source = Some(Arc::clone(&item.source));
-    dialog.save_file();
+    dialogs.save_wavefunction.save_file(&name);
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -656,7 +654,7 @@ pub(in crate::ui) fn update_save_dialog(state: &mut State, ctx: &Context) {
     let dialogs = &mut state.volatile.dialogs;
     let dialog = &mut dialogs.save_wavefunction;
     dialog.update(ctx);
-    if matches!(dialog.state(), DialogState::Open) {
+    if dialog.is_open() {
         return;
     }
 
