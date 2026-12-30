@@ -8,6 +8,7 @@ mod electronic;
 pub(super) mod forms;
 pub(super) mod hartree;
 mod methods;
+mod neb;
 pub(super) mod orca;
 pub(super) mod pocket;
 mod qmmm;
@@ -67,7 +68,9 @@ use crate::{
         axtb_qc::{AxtbJob, AxtbMethod, AxtbParams, AxtbTask},
         hartree_qc::HartreeJob,
         input_geometry::{read_xyz_positions, xyz_rows},
-        orca::{JobFile, JobFileSource, OrcaJob, qmmm as orca_qmmm, referenced_files},
+        orca::{
+            Execution, JobFile, JobFileSource, OrcaJob, irc, qmmm as orca_qmmm, referenced_files,
+        },
         overridden,
         runs::MolTarget,
         xtb_qc::{XtbJob, XtbProgram},
@@ -77,6 +80,18 @@ use crate::{
     ui::{COL_SPACING, COLOR_ACTION, COLOR_AMBER, misc::resizable_text_edit},
     util::{RedrawFlags, handle_err, handle_success},
 };
+
+pub(super) const JOB_HEADING_SIZE: f32 = 16.;
+
+pub(super) fn job_heading(ui: &mut Ui, results: bool) {
+    let label = if results { "Job Results" } else { "Job setup" };
+    ui.label(
+        RichText::new(label)
+            .color(Color32::WHITE)
+            .size(JOB_HEADING_SIZE)
+            .strong(),
+    );
+}
 
 /// The backends this window offers.
 pub(super) const BACKENDS: &[Tool] = &[
@@ -104,6 +119,7 @@ const NO_MD_MOLS: &str = "No molecules are selected for MD. Select them with MD 
 pub(super) enum GeometryFrom {
     Active,
     Protein(usize),
+    Ligand(usize),
     ProteinLigand(usize, usize),
     /// Every molecule selected for MD, at their current positions.
     MdSelection,
@@ -121,6 +137,13 @@ pub(super) enum QcRequest {
     /// Write the ORCA input text from its parameters.
     OrcaText,
     OrcaRun,
+    OrcaIrc {
+        directory: PathBuf,
+        settings: irc::Settings,
+        qm_override: Option<&'static str>,
+        wsl: bool,
+        run: bool,
+    },
     XtbRun(XtbProgram),
     AxtbRun,
     #[cfg(feature = "rustiq")]
@@ -274,7 +297,7 @@ pub(super) fn window(
             .ligands
             .iter()
             .enumerate()
-            .map(|(i, l)| mol_name(state, &(MolType::Ligand, i, &l.common)))
+            .map(|(i, l)| summary(state, &[(MolType::Ligand, i, &l.common)]))
             .collect(),
         proteins: state
             .peptides
@@ -306,8 +329,6 @@ pub(super) fn window(
 
 #[cfg(windows)]
 fn wsl_ui(state: &mut State, tool: Tool, ui: &mut Ui) {
-    use crate::quantum_chem::orca::Execution;
-
     let settings = &mut state.to_save.quantum_wsl;
     let saved = settings.clone();
     match tool {
@@ -503,6 +524,12 @@ struct Geometry {
 fn geometry_mols(state: &State, from: GeometryFrom) -> Vec<MolRef<'_>> {
     match from {
         GeometryFrom::Active => active_mol(state).into_iter().collect(),
+        GeometryFrom::Ligand(i) => state
+            .ligands
+            .get(i)
+            .map(|l| (MolType::Ligand, i, &l.common))
+            .into_iter()
+            .collect(),
         GeometryFrom::Protein(i) => state
             .peptides
             .get(i)
@@ -529,9 +556,9 @@ fn geometry(state: &State, from: GeometryFrom) -> Result<Geometry, &'static str>
         return Err(match from {
             GeometryFrom::Active => "No active molecule. Select one first.",
             GeometryFrom::MdSelection => NO_MD_MOLS,
-            GeometryFrom::Protein(_) | GeometryFrom::ProteinLigand(_, _) => {
-                "The selected molecule is no longer open."
-            }
+            GeometryFrom::Ligand(_)
+            | GeometryFrom::Protein(_)
+            | GeometryFrom::ProteinLigand(_, _) => "The selected molecule is no longer open.",
         });
     }
 
@@ -893,7 +920,99 @@ fn handle_request(
             let window = state.ui.tool_windows.quantum_chem();
             window.orca.set_text_from_params();
         }
-        QcRequest::OrcaRun => {
+        QcRequest::OrcaRun | QcRequest::OrcaIrc { .. } => {
+            if let QcRequest::OrcaIrc {
+                directory,
+                settings,
+                qm_override,
+                wsl,
+                run,
+            } = request
+            {
+                let remote = state.to_save.quantum_compute_target == ComputeTarget::Remote;
+                let window = state.ui.tool_windows.quantum_chem();
+                if window.busy() {
+                    window.set_error("Wait for the running job to finish.".into());
+                    return;
+                }
+                if run && remote {
+                    window.set_error("Set Compute to Local to run ORCA.".into());
+                    return;
+                }
+
+                // The files may have changed since the results page was opened.
+                let mut setup = match irc::Setup::read(&directory, settings) {
+                    Ok(setup) => setup,
+                    Err(error) => {
+                        window.set_error(error);
+                        return;
+                    }
+                };
+                if run && !setup.stationary {
+                    window
+                        .set_error("Review the stationary point with Configure IRC first.".into());
+                    return;
+                }
+
+                #[cfg(windows)]
+                if wsl {
+                    let mut settings = state.to_save.quantum_wsl.clone();
+                    settings.orca = true;
+                    setup.params.execution = Execution::Wsl(settings);
+                }
+                #[cfg(not(windows))]
+                if wsl && run {
+                    window.set_error(
+                        "This run used WSL. Use Configure IRC to select a local ORCA installation."
+                            .into(),
+                    );
+                    return;
+                }
+
+                if let Some(method) = qm_override {
+                    if run || setup.text.is_some() {
+                        window.set_error("Review the QM method in job setup.".into());
+                        return;
+                    }
+
+                    setup.params.method = method.to_owned();
+                    setup.params.method_custom.clear();
+                    setup.params.irc_hessian = None;
+                }
+
+                let form = orca::OrcaForm::for_irc(&directory, setup);
+                if run && let Some(reason) = form.not_ready() {
+                    window.set_error(reason.to_owned());
+                    return;
+                }
+                if run
+                    && form.params.execution == Execution::Native
+                    && !external_tools::is_installed(Tool::Orca)
+                {
+                    window.set_error("Locate the ORCA executable before running IRC.".into());
+                    return;
+                }
+
+                window.show_irc_setup(form);
+                if qm_override.is_some() {
+                    window.set_message(
+                        "QM method changed. Check the basis and solvent. Reoptimize the TS and \
+                         verify its frequencies at this level before following the IRC. \
+                         This setup skips the original Hessian."
+                            .into(),
+                    );
+                }
+                if !run {
+                    #[cfg(windows)]
+                    if state.to_save.quantum_wsl.orca != wsl {
+                        state.to_save.quantum_wsl.orca = wsl;
+                        state.to_save.save_flag = true;
+                    }
+
+                    return;
+                }
+            }
+
             let computations = &state.volatile.ongoing_computations;
             let window = state.ui.tool_windows.quantum_chem();
             let form = &mut window.orca;
@@ -1359,7 +1478,7 @@ fn has_optimized_geometry(details: &Value) -> bool {
             || details["optimized_geometry"].as_bool() == Some(true))
 }
 
-fn optimization_ui(details: &Value, ui: &mut Ui) -> Option<QcRequest> {
+fn optimization_ui(details: &Value, is_ts: bool, ui: &mut Ui) -> Option<QcRequest> {
     if !has_optimized_geometry(details) {
         return None;
     }
@@ -1411,7 +1530,8 @@ fn optimization_ui(details: &Value, ui: &mut Ui) -> Option<QcRequest> {
             }
             Some(_) => "Open global minimum as new molecule",
             None if qmmm => "Open as one XYZ molecule",
-            None => "Open optimized geometry as new molecule",
+            None if is_ts => "Open TS as a new mol",
+            None => "Open optimized geometry as a new mol",
         };
         if ui
             .button(RichText::new(label).color(COLOR_ACTION))

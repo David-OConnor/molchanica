@@ -9,7 +9,7 @@ use std::{
     fs, io,
     io::Read,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -69,6 +69,123 @@ use crate::{
     util::{RedrawFlags, handle_err, handle_success},
     wavefunction,
 };
+
+struct IrcSource {
+    stationary: bool,
+    final_geometry_is_ts: bool,
+    qm_method: Option<String>,
+}
+
+/// Only the selected result needs checking. Large frequency files stay off the UI thread.
+struct IrcCheck {
+    directory: PathBuf,
+    status: Arc<OnceLock<Result<IrcSource, String>>>,
+    settings: orca::irc::Settings,
+    qm_override: Option<&'static str>,
+}
+
+impl IrcCheck {
+    fn start(result: &AdapterResult, ui: &Ui) -> Self {
+        let directory = result.directory.clone();
+        let geometry = result.details["final_geometry"].as_str().map(PathBuf::from);
+        let status = Arc::new(OnceLock::new());
+        let worker = status.clone();
+        let source = directory.clone();
+        let context = ui.ctx().clone();
+        thread::spawn(move || {
+            let check =
+                orca::irc::Setup::read(&source, Default::default()).map(|setup| IrcSource {
+                    stationary: setup.stationary,
+                    final_geometry_is_ts: geometry
+                        .as_deref()
+                        .is_some_and(|path| setup.matches_ts(path)),
+                    qm_method: setup
+                        .text
+                        .is_none()
+                        .then(|| setup.params.method().to_owned()),
+                });
+            let _ = worker.set(check);
+            context.request_repaint();
+        });
+
+        Self {
+            directory,
+            status,
+            settings: Default::default(),
+            qm_override: None,
+        }
+    }
+
+    fn controls(
+        &mut self,
+        busy: bool,
+        remote: bool,
+        details: &Value,
+        ui: &mut Ui,
+    ) -> Option<QcRequest> {
+        let blocker = match self.status.get() {
+            None => Some("Checking the transition state and Hessian."),
+            Some(Err(error)) => Some(error.as_str()),
+            Some(Ok(source)) if !source.stationary => Some(
+                "Stationarity could not be verified. Use Configure IRC to review the geometry.",
+            ),
+            Some(Ok(_)) if self.qm_override.is_some() => {
+                Some("Review the new QM method in Configure IRC.")
+            }
+            Some(Ok(_)) if busy => Some("Wait for the current job to finish."),
+            Some(Ok(_)) if remote => Some("Set Compute to Local to run ORCA."),
+            Some(Ok(_)) => None,
+        };
+
+        let mut action = None;
+        ui.horizontal_wrapped(|ui| {
+            let button = Button::new(RichText::new("Run IRC").color(COLOR_ACTION));
+            if ui
+                .add_enabled(blocker.is_none(), button)
+                .on_hover_text(
+                    "Start from this TS with its Hessian and electronic structure settings.",
+                )
+                .on_disabled_hover_text(blocker.unwrap_or_default())
+                .clicked()
+            {
+                action = Some(true);
+            }
+
+            if let Some(Ok(source)) = self.status.get() {
+                quantum_chem::orca::irc_controls(&mut self.settings, ui);
+                if let Some(method) = &source.qm_method {
+                    quantum_chem::orca::irc_qm_method(method, &mut self.qm_override, ui);
+                }
+
+                if ui
+                    .add_enabled(!busy, Button::new("Configure IRC"))
+                    .on_hover_text(
+                        "Review the TS geometry, Hessian and other settings in job setup.",
+                    )
+                    .clicked()
+                {
+                    action = Some(false);
+                }
+            }
+        });
+
+        if self.qm_override.is_some() {
+            ui.colored_label(
+                COLOR_AMBER,
+                "Changing the QM method can move the TS. Use Configure IRC to review the model \
+                 without the old Hessian.",
+            );
+        }
+
+        action.map(|run| QcRequest::OrcaIrc {
+            directory: self.directory.clone(),
+            settings: self.settings,
+            qm_override: self.qm_override,
+            wsl: details["execution"] == "wsl",
+            run,
+        })
+    }
+}
 
 /// Outputs larger than this are not previewed inline.
 const MAX_PREVIEW_BYTES: u64 = 2_000_000;
@@ -1347,6 +1464,7 @@ pub(crate) struct ToolWindow {
     /// Runs' output files, and the molecules the runs were for.
     run_names: Vec<(Vec<PathBuf>, String)>,
     selected_result: usize,
+    result_label: String,
     selected_file: Option<PathBuf>,
     preview: Option<String>,
     dialog: FileDialog,
@@ -1361,6 +1479,7 @@ pub(crate) struct ToolWindow {
     /// When set, the window shows results only (without the input form), under this heading.
     /// `None` shows the job setup form.
     results_heading: Option<&'static str>,
+    irc_check: Option<IrcCheck>,
     boltz_outputs: HashMap<PathBuf, BoltzOutputs>,
     /// Height of the controls under the form, as of last frame.
     footer_height: f32,
@@ -1398,9 +1517,11 @@ impl ToolWindow {
         self.results.clear();
         self.run_names.clear();
         self.selected_result = 0;
+        self.result_label.clear();
         self.results_heading = None;
         self.selected_file = None;
         self.preview = None;
+        self.irc_check = None;
         self.boltz_outputs.clear();
     }
 
@@ -1432,6 +1553,7 @@ impl ToolWindow {
             job_name: None,
             run_names: Vec::new(),
             selected_result: 0,
+            result_label: String::new(),
             selected_file: None,
             preview: None,
             dialog: FileDialog::new(),
@@ -1441,6 +1563,7 @@ impl ToolWindow {
             sequence_file_target: None,
             pending_sequence: None,
             results_heading: None,
+            irc_check: None,
             boltz_outputs: HashMap::new(),
             footer_height: 0.,
             orca: OrcaForm::default(),
@@ -1822,7 +1945,6 @@ impl ToolWindow {
                     self.run_names.push((result.files.clone(), name));
                 }
 
-                let first = primary_file(self.tool, &result);
                 let message = if remote_results_url(&result).is_some() {
                     "Downloaded from athanortools.com. All raw results are retained on disk."
                 } else {
@@ -1841,9 +1963,7 @@ impl ToolWindow {
                     self.kind == ToolWindowKind::QuantumChemistry,
                 ));
                 self.results.push((self.tool, result, Some(elapsed)));
-                self.selected_result = self.results.len() - 1;
-                self.preview = first.as_ref().map(|path| preview_text(path));
-                self.selected_file = first;
+                self.select_result(self.results.len() - 1);
                 self.message = Some(message.into());
             }
             JobResult::Run(Err(error))
@@ -2020,7 +2140,7 @@ impl ToolWindow {
         }
 
         if let Some(heading) = self.results_heading {
-            return self.results_page(heading, ui);
+            return self.results_page(heading, remote, ui);
         }
 
         let busy = self.receiver.is_some();
@@ -2045,8 +2165,17 @@ impl ToolWindow {
             compute_guidance(self.tool, compute.target, compute.adapter, ui);
         }
 
-        // Also at the bottom, under the form; see `footer_end`.
-        if !self.results.is_empty() && !busy {
+        let show_results = !self.results.is_empty() && !busy;
+        if kind == ToolWindowKind::QuantumChemistry {
+            ui.horizontal_wrapped(|ui| {
+                if show_results {
+                    self.view_results_btn(ui);
+                }
+
+                quantum_chem::job_heading(ui, false);
+            });
+            ui.add_space(ROW_SPACING);
+        } else if show_results {
             self.view_results_btn(ui);
             ui.add_space(ROW_SPACING);
         }
@@ -2717,11 +2846,11 @@ impl ToolWindow {
         run
     }
 
-    /// The status, a link to past results, and reserving the footer's space in `ui`.
+    /// Show status and reserve the footer height.
     fn footer_end(&mut self, mut footer: Ui, busy: bool, ui: &mut Ui) {
         self.status_ui(&mut footer);
 
-        if !self.results.is_empty() && !busy {
+        if self.kind != ToolWindowKind::QuantumChemistry && !self.results.is_empty() && !busy {
             footer.add_space(ROW_SPACING);
             self.view_results_btn(&mut footer);
         }
@@ -2769,39 +2898,107 @@ impl ToolWindow {
         }
     }
 
-    /// Switches from the job setup form to the results page. Shown above and below the form.
+    fn navigation_text(&self, label: &'static str) -> RichText {
+        let text = RichText::new(label);
+        if self.kind == ToolWindowKind::QuantumChemistry {
+            text.color(COLOR_HIGHLIGHT)
+        } else {
+            text
+        }
+    }
+
     fn view_results_btn(&mut self, ui: &mut Ui) {
         if ui
-            .button("View results ▶")
+            .button(self.navigation_text("View results ▶"))
             .on_hover_text("Show the results of this window's previous runs.")
             .clicked()
         {
             self.error = None;
             self.message = None;
+            self.irc_check = None;
             self.results_heading = Some("Previous results");
         }
     }
 
-    /// Switches from the results page back to the job setup form. Shown above and below the
-    /// results.
     fn back_to_setup_btn(&mut self, ui: &mut Ui) {
-        if ui.button("◀ Back to job setup").clicked() {
+        if ui
+            .button(self.navigation_text("◀ Back to job setup"))
+            .clicked()
+        {
             self.results_heading = None;
             self.error = None;
             self.message = None;
         }
     }
 
-    /// The window after a run: its results only, and a way back to the job setup form.
-    fn results_page(&mut self, heading: &str, ui: &mut Ui) -> Option<PathBuf> {
+    pub(super) fn show_irc_setup(&mut self, form: OrcaForm) {
+        self.set_tool(Tool::Orca);
+        self.orca = form;
+        self.results_heading = None;
+        self.error = None;
+        self.message = None;
+    }
+
+    fn select_result(&mut self, index: usize) {
+        let (tool, result, _) = &self.results[index];
+        self.selected_result = index;
+        self.selected_file = primary_file(*tool, result);
+        self.preview = self.selected_file.as_ref().map(|path| preview_text(path));
+        self.irc_check = None;
+        if self.kind == ToolWindowKind::QuantumChemistry {
+            self.result_label = runs::result_label(result);
+        }
+    }
+
+    fn check_irc(&mut self, ui: &Ui) {
+        let candidate = self
+            .results
+            .get(self.selected_result)
+            .filter(|(tool, result, _)| {
+                *tool == Tool::Orca
+                    && result.details["vibrational_modes"]
+                        .as_array()
+                        .is_some_and(|modes| {
+                            modes.iter().filter(|m| m["imaginary"] == true).count() == 1
+                        })
+                    && result.files.iter().any(|p| p.ends_with("input.hess"))
+            });
+
+        let Some((_, result, _)) = candidate else {
+            self.irc_check = None;
+            return;
+        };
+
+        if self
+            .irc_check
+            .as_ref()
+            .is_none_or(|check| check.directory != result.directory)
+        {
+            self.irc_check = Some(IrcCheck::start(result, ui));
+        }
+    }
+
+    fn results_page(&mut self, heading: &str, remote: bool, ui: &mut Ui) -> Option<PathBuf> {
+        self.check_irc(ui);
+
         ui.horizontal_wrapped(|ui| {
             self.back_to_setup_btn(ui);
+            if self.kind == ToolWindowKind::QuantumChemistry {
+                quantum_chem::job_heading(ui, true);
+                if !self.result_label.is_empty() {
+                    let width = (ui.max_rect().width() * 0.32).min(400.);
+                    ui.allocate_ui(egui::vec2(width, ui.spacing().interact_size.y), |ui| {
+                        ui.add(egui::Label::new(&self.result_label).truncate())
+                            .on_hover_text(&self.result_label);
+                    });
+                }
+            }
             ui.add_space(COL_SPACING);
 
             ui.label(
                 RichText::new(heading)
                     .color(Color32::LIGHT_GREEN)
-                    .size(16.)
+                    .size(quantum_chem::JOB_HEADING_SIZE)
                     .strong(),
             );
 
@@ -2822,18 +3019,23 @@ impl ToolWindow {
             }
 
             if let Some((tool, result, _)) = self.results.get(self.selected_result)
-                && matches!(tool, Tool::Orca | Tool::Xtb | Tool::Gxtb)
+                && match tool {
+                    Tool::Orca | Tool::Xtb | Tool::Gxtb => true,
+                    #[cfg(cuest)]
+                    Tool::Cuest => true,
+                    _ => false,
+                }
             {
                 let standalone = result
                     .files
                     .iter()
                     .find(|p| p.ends_with("input.hess"))
                     .or_else(|| {
-                        result
-                            .files
-                            .iter()
-                            .rev()
-                            .find(|p| vibrations::standalone(p) && !vibrations::is_carthess(p))
+                        result.files.iter().rev().find(|p| {
+                            !p.ends_with(orca::irc::START_HESSIAN)
+                                && vibrations::standalone(p)
+                                && !vibrations::is_carthess(p)
+                        })
                     })
                     .or_else(|| result.files.iter().find(|p| vibrations::is_carthess(p)));
                 let log = result
@@ -2885,6 +3087,14 @@ impl ToolWindow {
         if self.results_heading.is_none() {
             return None;
         }
+
+        let busy = self.busy();
+        if let Some(check) = &mut self.irc_check
+            && let Some((Tool::Orca, result, _)) = self.results.get(self.selected_result)
+            && let Some(request) = check.controls(busy, remote, &result.details, ui)
+        {
+            self.request = Some(request);
+        }
         ui.add_space(ROW_SPACING);
 
         // E.g. a saved run loaded while another is still going.
@@ -2895,8 +3105,10 @@ impl ToolWindow {
         flex_lists::page(ui, "tool_results_page", |ui, lists| {
             let load = self.results_ui(lists, ui);
 
-            ui.add_space(ROW_SPACING);
-            self.back_to_setup_btn(ui);
+            if self.kind != ToolWindowKind::QuantumChemistry {
+                ui.add_space(ROW_SPACING);
+                self.back_to_setup_btn(ui);
+            }
 
             load
         })
@@ -2955,9 +3167,7 @@ impl ToolWindow {
             result,
             self.kind == ToolWindowKind::QuantumChemistry,
         ));
-        self.selected_file = primary_file(*tool, result);
-        self.preview = self.selected_file.as_ref().map(|path| preview_text(path));
-        self.selected_result = index;
+        self.select_result(index);
         self.error = None;
         self.message = (!notes.is_empty()).then(|| notes.join(" "));
         self.results_heading = Some("Saved run loaded");
@@ -3345,16 +3555,20 @@ impl ToolWindow {
             }
         });
         if previous != self.selected_result {
-            let (tool, result, _) = &self.results[self.selected_result];
-            self.selected_file = primary_file(*tool, result);
-            self.preview = self.selected_file.as_ref().map(|path| preview_text(path));
+            self.select_result(self.selected_result);
         }
 
         let (tool, result, _) = &self.results[self.selected_result];
         let mut export =
             quantum_chem::scan_peak_ui(&result.details["scan_peak"], &result.directory, lists, ui);
 
-        if let Some(request) = quantum_chem::results::summary_ui(&result.details, *tool, lists, ui)
+        let is_ts = self
+            .irc_check
+            .as_ref()
+            .and_then(|check| check.status.get())
+            .is_some_and(|status| matches!(status, Ok(source) if source.final_geometry_is_ts));
+        if let Some(request) =
+            quantum_chem::results::summary_ui(&result.details, *tool, is_ts, lists, ui)
         {
             self.request = Some(request);
         }
@@ -3373,28 +3587,6 @@ impl ToolWindow {
         };
         if let Some(request) = bond_orders {
             self.request = Some(request);
-        }
-
-        if *tool == Tool::Orca
-            && result.details["vibrational_modes"]
-                .as_array()
-                .is_some_and(|modes| {
-                    modes.iter().filter(|mode| mode["imaginary"].as_bool() == Some(true)).count() == 1
-                })
-            && let Some(geometry) = result.details["final_geometry"].as_str()
-            && let Some(hessian) = result
-                .files
-                .iter()
-                .find(|path| path.file_name().is_some_and(|name| name == "input.hess"))
-            && ui
-                .add_enabled(!self.busy(), Button::new("Use geometry and Hessian for IRC"))
-                .on_hover_text("Load into the ORCA form. Use the same method, charge, and solvent as the transition-state run.")
-                .clicked()
-        {
-            match self.orca.set_irc_start(Path::new(geometry), hessian.clone()) {
-                Ok(()) => self.message = Some("Loaded the IRC starting geometry and Hessian into the ORCA form.".into()),
-                Err(error) => self.error = Some(error.to_string()),
-            }
         }
 
         match tool {

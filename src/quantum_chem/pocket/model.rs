@@ -33,6 +33,14 @@ pub(crate) struct Change {
     pub end: f64,
 }
 
+/// Additional connectivity checked at the endpoints, never an ORCA restraint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BondRule {
+    pub pair: [Site; 2],
+    pub forming: bool,
+    pub required: bool,
+}
+
 /// How to choose which protein residues may move during the reaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Shell {
@@ -112,6 +120,8 @@ impl Method {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Settings {
     pub changes: Vec<Change>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connectivity: Vec<BondRule>,
     pub shell: Shell,
     pub radius: f64,
     pub include: BTreeSet<String>,
@@ -136,6 +146,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             changes: Vec::new(),
+            connectivity: Vec::new(),
             shell: Shell::Marked,
             radius: 5.,
             include: BTreeSet::new(),
@@ -315,6 +326,7 @@ pub(crate) struct Model {
     pub qm: BTreeSet<usize>,
     pub active: BTreeSet<usize>,
     pub pairs: Vec<[usize; 2]>,
+    pub rule_pairs: Vec<[usize; 2]>,
     pub links: usize,
     pub first_ligand: usize,
     pub signature: Signature,
@@ -366,8 +378,8 @@ impl Model {
         )?;
 
         validate(
-            (1..=3).contains(&s.changes.len()),
-            "Choose one to three bond changes.",
+            (1..=orca::MAX_SCAN_COORDS).contains(&s.changes.len()),
+            "Choose one to three Scan coordinates. Expected and Permitted rows do not count.",
         )?;
         validate(
             (3..=200).contains(&s.steps)
@@ -550,24 +562,44 @@ impl Model {
             Ok(offsets[site.ligand] + i)
         };
 
-        let mut pairs = Vec::new();
-        for change in &s.changes {
-            let [a, b] = change.pair;
-            let [a, b] = sorted(resolve(a)?, resolve(b)?);
+        let mut seen = BTreeSet::new();
+        let mut resolve_pair = |pair: [Site; 2], forming: bool| -> io::Result<[usize; 2]> {
+            let [a, b] = sorted(resolve(pair[0])?, resolve(pair[1])?);
             validate(
-                a != b && !pairs.contains(&[a, b]),
-                "Choose two distinct atoms for each unique pair.",
+                a != b && seen.insert([a, b]),
+                "Choose distinct atoms and assign each pair only one role.",
             )?;
-            let bonded = bonds.contains(&[a - first_ligand, b - first_ligand]);
+            let bonded = bonds
+                .binary_search(&[a - first_ligand, b - first_ligand])
+                .is_ok();
             validate(
-                change.forming != bonded,
+                forming != bonded,
                 "Bond change conflicts with the reactant topology. Review atom serials and bond direction.",
             )?;
+
+            Ok([a, b])
+        };
+
+        let mut pairs = Vec::new();
+        for change in &s.changes {
             validate(
                 (0.4..=10.).contains(&change.end),
                 "Invalid target distance.",
             )?;
-            pairs.push([a, b]);
+            pairs.push(resolve_pair(change.pair, change.forming)?);
+        }
+
+        let mut rule_pairs = Vec::new();
+        for rule in &s.connectivity {
+            let pair = resolve_pair(rule.pair, rule.forming)?;
+            let [a, b] = pair;
+            let distance = (atoms[a].1 - atoms[b].1).magnitude();
+            let radius = atoms[a].0.covalent_radius() + atoms[b].0.covalent_radius();
+            validate(
+                super::connectivity::bonded(distance, radius) == Some(!rule.forming),
+                "An endpoint rule conflicts with the initial geometry or has an ambiguous distance.",
+            )?;
+            rule_pairs.push(pair);
         }
 
         let result = Self {
@@ -576,6 +608,7 @@ impl Model {
             active,
             links,
             pairs,
+            rule_pairs,
             first_ligand,
             signature: Signature {
                 residue_names,

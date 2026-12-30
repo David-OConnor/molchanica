@@ -17,9 +17,11 @@ use super::{
     Dropdown, GeometryFrom, InputPreview, QcRequest, TWO_COLUMN_MIN_WIDTH,
     forms::{
         GeometryInfo, GeometrySource, GeometrySources, InputMode, PREVIEW_MAX_ATOMS,
-        code_rows_height, geometry_buttons, heading, keyword_combo, molecule_heading, molecule_ui,
+        geometry_buttons, heading, keyword_combo, molecule_heading, molecule_ui,
     },
-    input_preview_ui, override_box,
+    input_preview_ui,
+    neb::Products,
+    override_box,
     qmmm::Regions,
     zero_is_default,
 };
@@ -27,25 +29,20 @@ use crate::{
     file_io::FileDialog,
     project::qc,
     quantum_chem::{
-        KCAL_PER_HARTREE,
-        atom_order::{AtomOrder, match_atoms},
-        electron_count,
-        input_geometry::{
-            self, OrcaGeometry, geometry_atoms, geometry_elements, geometry_positions,
-            reorder_rows, xyz_file,
-        },
+        KCAL_PER_HARTREE, electron_count,
+        input_geometry::{self, OrcaGeometry, geometry_elements, geometry_positions, xyz_file},
         orca::{
             AuxBasis, BASIS_CATEGORIES, COSMORS_SOLVENTS, ChargeScheme, DftGrid, Dispersion,
             FreqKind, GBW, GOAT_ENSEMBLE_INPUT, IrcDirection, JobFile, JobFileSource,
             MAX_SCAN_COORDS, METHODS, MOLDEN, MdThermostat, NEB_PRODUCT, NebKind, OPT_THRESHOLDS,
             OrcaJob, OrcaParams, OrcaTask, QmmmMm, Reference, RiApprox, SOLVENTS, ScanCoord,
-            ScanKind, ScfAid, ScfConv, Solvation, referenced_files, round_to,
+            ScanKind, ScfAid, ScfConv, Solvation, irc, referenced_files, round_to,
         },
         runs::{MolTarget, SavedInput},
     },
     ui::{
         COLOR_AMBER, ROW_SPACING,
-        misc::{corner_resizable_text_edit, resizable_text_edit, selector_box, selector_option},
+        misc::{resizable_text_edit, selector_box, selector_option},
         popup::flex_lists::PageLists,
     },
 };
@@ -55,6 +52,7 @@ use crate::{
 pub(in crate::ui::popup) enum GeometrySlot {
     /// The NEB product.
     Product,
+    AddProduct,
     /// A file the entered input refers to, by name.
     File(String),
 }
@@ -111,15 +109,7 @@ pub(in crate::ui::popup) struct OrcaForm {
     /// What the pickers added to the QM/MM regions, to label them.
     region_origins: RegionOrigins,
     pub(super) geometry_from: Option<GeometryFrom>,
-    /// The NEB product's molecules, and the rows taken from them.
-    product_source: Option<(String, String, qc::Inputs)>,
-    /// The NEB product's atom count, and why it can't be used, as of the preview.
-    product_count: usize,
-    neb_error: Option<&'static str>,
-    /// How the NEB product's rows match the geometry's.
-    product_order: Option<AtomOrder>,
-    /// The geometry and product [`Self::product_order`] is for.
-    order_source: Option<(String, String)>,
+    products: Products,
 }
 
 impl OrcaForm {
@@ -154,7 +144,10 @@ impl OrcaForm {
                 .params
                 .irc_error(self.elements.len())
                 .or_else(|| self.params.qmmm_error(self.elements.len()))
-                .or(self.neb_error)
+                .or(self
+                    .products
+                    .error
+                    .filter(|_| self.params.task == OrcaTask::Neb))
                 .or_else(|| self.params.goat_error(self.elements.len()))
                 .or_else(|| self.params.cosmors_error())
                 .or_else(|| self.params.plot_error()),
@@ -242,6 +235,10 @@ impl OrcaForm {
             if self.params.qmmm_ff == "system.ORCAFF.prms" {
                 self.params.prepared_qmmm_ff = saved.file(&self.params.qmmm_ff).map(Into::into);
             }
+            let hessian = saved.directory.join(irc::START_HESSIAN);
+            if self.params.task == OrcaTask::Irc && hessian.is_file() {
+                self.params.irc_hessian = Some(hessian);
+            }
             let ensemble = saved.directory.join(GOAT_ENSEMBLE_INPUT);
             if ensemble.is_file() && self.params.task == OrcaTask::ConformerSearch {
                 self.params.goat.read_ensemble = Some(ensemble);
@@ -281,7 +278,7 @@ impl OrcaForm {
         self.inline_inputs = self.inputs();
         self.sync_files();
 
-        let product = self.product_name().unwrap_or("Product").to_owned();
+        let product = self.products.name().unwrap_or_else(|| "Product".to_owned());
         for (name, contents) in self.params.input_files(self.title()) {
             let count = contents.lines().next().unwrap_or_default().trim();
             let label = if name == NEB_PRODUCT {
@@ -296,13 +293,18 @@ impl OrcaForm {
                     text: contents,
                     inputs: match name.as_str() {
                         "reactant.xyz" => self.inline_inputs.clone(),
-                        NEB_PRODUCT => self.product_inputs(),
+                        NEB_PRODUCT => self.products.inputs(&self.params.neb_product),
                         _ => Default::default(),
                     },
                 },
             );
         }
 
+        if self.params.task == OrcaTask::Irc
+            && let Some(path) = self.params.irc_hessian.clone()
+        {
+            self.set_file(irc::START_HESSIAN, FileSource::from_disk(path));
+        }
         if self.params.task == OrcaTask::ConformerSearch
             && let Some(path) = self.params.goat.read_ensemble.clone()
         {
@@ -364,7 +366,7 @@ impl OrcaForm {
         job.add_inputs(file, self.inputs());
 
         if self.params.task == OrcaTask::Neb {
-            job.add_inputs(NEB_PRODUCT, self.product_inputs());
+            job.add_inputs(NEB_PRODUCT, self.products.inputs(&self.params.neb_product));
         }
 
         job
@@ -431,7 +433,15 @@ impl OrcaForm {
         inputs: qc::Inputs,
     ) {
         match slot {
-            GeometrySlot::Product => self.set_product(rows, name, inputs),
+            GeometrySlot::Product | GeometrySlot::AddProduct => {
+                self.products.set(
+                    &mut self.params,
+                    rows,
+                    name,
+                    inputs,
+                    slot == GeometrySlot::AddProduct,
+                );
+            }
             GeometrySlot::File(file) => {
                 let label = format!("{name}, {} atoms", rows.lines().count());
                 let text = xyz_file(&rows, &name);
@@ -487,40 +497,24 @@ impl OrcaForm {
     /// Use a file from disk for the NEB product, or for a file the input refers to.
     pub fn set_from_disk(&mut self, slot: GeometrySlot, path: PathBuf) -> std::io::Result<()> {
         match slot {
-            GeometrySlot::Product => {
+            GeometrySlot::Product | GeometrySlot::AddProduct => {
                 let rows = read_xyz_rows(&path)?;
                 let name = path.file_name().map_or_else(
                     || "Product".to_owned(),
                     |name| name.to_string_lossy().into(),
                 );
-                self.set_product(rows, name, Default::default());
+                self.products.set(
+                    &mut self.params,
+                    rows,
+                    name,
+                    Default::default(),
+                    slot == GeometrySlot::AddProduct,
+                );
             }
             GeometrySlot::File(file) => self.set_file(&file, FileSource::from_disk(path)),
         }
 
         Ok(())
-    }
-
-    fn set_product(&mut self, rows: String, name: String, inputs: qc::Inputs) {
-        self.product_source = Some((name, rows.clone(), inputs));
-        self.params.neb_product = rows;
-    }
-
-    fn product_inputs(&self) -> qc::Inputs {
-        self.product_source
-            .as_ref()
-            .filter(|_| self.product_name().is_some())
-            .map(|(_, _, inputs)| inputs.clone())
-            .unwrap_or_default()
-    }
-
-    /// The molecules the NEB product came from, while its rows are unedited.
-    fn product_name(&self) -> Option<&str> {
-        let (name, rows, _) = self.product_source.as_ref()?;
-
-        rows.split_whitespace()
-            .eq(self.params.neb_product.split_whitespace())
-            .then_some(name.as_str())
     }
 
     /// Replace the geometry with molecules' atoms.
@@ -549,22 +543,32 @@ impl OrcaForm {
         self.preview_source = None;
     }
 
-    pub fn set_irc_start(&mut self, geometry: &Path, hessian: PathBuf) -> std::io::Result<()> {
-        let rows = read_xyz_rows(geometry)
-            .map_err(|_| std::io::Error::other("The transition-state XYZ is invalid."))?;
+    /// Rebuild from the selected run, independent of any edits in the current form.
+    pub(in crate::ui::popup) fn for_irc(directory: &Path, setup: irc::Setup) -> Self {
+        let mut form = Self {
+            geometry_source: Some(GeometrySource::new(
+                setup.params.geometry.clone(),
+                "Transition state".into(),
+                None,
+                None,
+                Default::default(),
+            )),
+            params: setup.params,
+            ..Default::default()
+        };
 
-        self.set_geometry(GeometrySource::new(
-            rows,
-            "Transition state".into(),
-            None,
-            None,
-            Default::default(),
-        ));
-        self.params.irc_hessian = Some(hessian);
-        self.params.task = OrcaTask::Irc;
-        self.mode = InputMode::Parameters;
+        if let Some(input) = setup.text {
+            form.mode = InputMode::Text;
+            form.set_text_from_disk(input, directory);
+            form.set_file(
+                irc::START_HESSIAN,
+                FileSource::from_disk(directory.join("input.hess")),
+            );
+        }
 
-        Ok(())
+        form.refresh();
+
+        form
     }
 
     /// Where the geometry came from, while its elements still match.
@@ -600,40 +604,20 @@ impl OrcaForm {
     /// are cut short, as previewing every atom would be slow to draw.
     pub fn refresh(&mut self) {
         if self.preview_source.as_ref() == Some(&self.params) {
+            self.products.refresh(&mut self.params, &self.elements);
             return;
         }
 
         self.elements = geometry_elements(&self.params.geometry);
         self.positions = geometry_positions(&self.params.geometry);
-        self.product_count = geometry_elements(&self.params.neb_product).len();
-        self.neb_error = self.params.neb_error(&self.elements);
-        self.match_product();
+        self.products.refresh(&mut self.params, &self.elements);
+
         let text = self
             .params
             .make_input_abridged(self.title(), PREVIEW_MAX_ATOMS);
 
         self.preview.set(text);
         self.preview_source = Some(self.params.clone());
-    }
-
-    /// Match the NEB product's rows to the geometry's, if either changed.
-    fn match_product(&mut self) {
-        if self.params.task != OrcaTask::Neb {
-            return;
-        }
-
-        let source = (
-            self.params.geometry.clone(),
-            self.params.neb_product.clone(),
-        );
-        if self.order_source.as_ref() == Some(&source) {
-            return;
-        }
-
-        self.product_order = geometry_atoms(&source.0)
-            .zip(geometry_atoms(&source.1))
-            .and_then(|(reactant, product)| match_atoms(&reactant, &product));
-        self.order_source = Some(source);
     }
 }
 
@@ -749,6 +733,7 @@ pub(in crate::ui::popup) fn form_ui(
                 .show(ui, |ui| {
                     parameters_ui(form, sources, two_columns, &mut event, ui);
                 });
+            form.refresh();
         }
         InputMode::Text => {
             ScrollArea::vertical()
@@ -947,15 +932,6 @@ impl Atoms<'_> {
     }
 }
 
-/// The NEB product, as of the preview.
-struct ProductInfo<'a> {
-    /// The molecules it came from, while its rows are unedited.
-    name: Option<String>,
-    atom_count: usize,
-    error: Option<&'static str>,
-    order: Option<&'a AtomOrder>,
-}
-
 /// Every section, in two columns where there's room: what's computed on the left, and how on the
 /// right.
 fn parameters_ui(
@@ -984,12 +960,6 @@ fn parameters_ui(
         .copied()
         .collect::<Option<Vec<_>>>()
         .and_then(electron_count);
-    let product = ProductInfo {
-        name: form.product_name().map(str::to_owned),
-        atom_count: form.product_count,
-        error: form.neb_error,
-        order: form.product_order.as_ref(),
-    };
     let exact = geometry.exact_name.is_some();
     let atoms = Atoms {
         elements: &form.elements,
@@ -999,6 +969,7 @@ fn parameters_ui(
     };
     let params = &mut form.params;
     let origins = &mut form.region_origins;
+    let product = &mut form.products;
 
     if two_columns {
         // `vertical`, as columns are justified, which would widen links and checkboxes' click
@@ -1006,14 +977,14 @@ fn parameters_ui(
         ui.columns_const(|[left, right]| {
             left.vertical(|ui| {
                 system_sections_ui(
-                    params, origins, sources, &geometry, &atoms, &product, event, ui,
+                    params, origins, sources, &geometry, &atoms, product, event, ui,
                 )
             });
             right.vertical(|ui| setup_sections_ui(params, ui));
         });
     } else {
         system_sections_ui(
-            params, origins, sources, &geometry, &atoms, &product, event, ui,
+            params, origins, sources, &geometry, &atoms, product, event, ui,
         );
         setup_sections_ui(params, ui);
     }
@@ -1120,7 +1091,7 @@ fn system_sections_ui(
     sources: &GeometrySources,
     geometry: &GeometryInfo,
     atoms: &Atoms,
-    product: &ProductInfo,
+    product: &mut Products,
     event: &mut FormEvent,
     ui: &mut Ui,
 ) {
@@ -1339,8 +1310,16 @@ fn setup_sections_ui(params: &mut OrcaParams, ui: &mut Ui) {
     }
 
     heading("orca", "Resources", "", ui, |ui| {
+        let images = params.neb_images.max(1);
+        let excess_cores = params.task == OrcaTask::Neb && params.nprocs > images;
+
         ui.horizontal_wrapped(|ui| {
-            ui.label("CPU cores").on_hover_text(
+            let mut label = RichText::new("CPU cores");
+            if excess_cores {
+                label = label.color(COLOR_AMBER);
+            }
+
+            ui.label(label).on_hover_text(
                 "Parallel runs need MPI: Microsoft MPI on Windows, Open MPI elsewhere. Each core \
                  uses its own memory allowance.",
             );
@@ -1355,6 +1334,21 @@ fn setup_sections_ui(params: &mut OrcaParams, ui: &mut Ui) {
                     .custom_formatter(zero_is_default),
             );
         });
+
+        if excess_cores {
+            let unit = if images == 1 { "image" } else { "images" };
+            ui.colored_label(
+                COLOR_AMBER,
+                format!(
+                    "{} cores for {images} NEB {unit}. Extra cores per image can slow down xTB.",
+                    params.nprocs
+                ),
+            )
+            .on_hover_text(
+                "Use one core per image for fast methods. For expensive calculations, choose a \
+                 whole number of cores per image to distribute the work evenly.",
+            );
+        }
     });
 
     if params.task == OrcaTask::CosmoRs {
@@ -1634,7 +1628,7 @@ fn task_options_ui(
     params: &mut OrcaParams,
     origins: &mut RegionOrigins,
     atoms: &Atoms,
-    product: &ProductInfo,
+    product: &mut Products,
     sources: &GeometrySources,
     event: &mut FormEvent,
     ui: &mut Ui,
@@ -1772,7 +1766,7 @@ fn task_options_ui(
 /// The NEB variant and its settings, and the product geometry.
 fn neb_ui(
     params: &mut OrcaParams,
-    product: &ProductInfo,
+    product: &mut Products,
     sources: &GeometrySources,
     event: &mut FormEvent,
     ui: &mut Ui,
@@ -1793,6 +1787,28 @@ fn neb_ui(
         ui.checkbox(&mut params.neb_preopt, "Pre-optimize ends")
             .on_hover_text("Optimize the reactant and product before the NEB. PreOpt.");
     });
+
+    ui.checkbox(&mut params.neb_reaction_path, "Reaction-aware initial path")
+        .on_hover_text(
+            "For a coupled bond exchange, bring the forming and breaking pairs into contact in a middle image. \
+             ORCA interpolates through this geometric guess. The guide adds no constraints to the NEB.",
+        );
+    if params.neb_reaction_path && !params.neb_product.trim().is_empty() {
+        if params.custom_neb_block() {
+            ui.small("Custom %neb block supplied. Automatic guide disabled.");
+        } else if params.guide_rows().is_some() {
+            ui.small(format!(
+                "Guide at image {} · neb_guide.xyz",
+                params.guide_image()
+            ));
+        } else if product.pending_match() {
+            ui.small("Apply the proposed atom match to check for a path guide.");
+        } else if product.error.is_none() {
+            ui.small("No guide available. Using ORCA’s standard interpolation.")
+                .on_hover_text("A guide needs a single connected exchange of two to four bonds and a geometry that passes the contact checks.");
+        }
+    }
+
     opt_convergence_ui(
         params,
         "%geom convergence, for pre-optimizing the ends and the TS optimization.",
@@ -1807,108 +1823,81 @@ fn neb_ui(
     }
 
     ui.add_space(ROW_SPACING);
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Product geometry").on_hover_text(format!(
-            "The molecule above is the reactant. The product needs the same atoms, in the same \
-            order. Written to {NEB_PRODUCT}."
-        ));
-        if let Some(name) = &product.name {
-            ui.colored_label(Color32::GREEN, name);
-        }
+    product.ui(params, sources, event, ui);
+}
 
-        if let Some(from) = geometry_buttons(sources, ui) {
-            event.use_atoms = Some((GeometrySlot::Product, from));
-        }
-        if ui.button("Choose XYZ…").clicked() {
-            event.pick_from_disk = Some(GeometrySlot::Product);
+// Nested horizontal controls need space for both the label and the widget before wrapping.
+fn irc_field(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {
+    let size = egui::vec2(220., ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), draw);
+}
+
+pub(in crate::ui::popup) fn irc_controls(settings: &mut irc::Settings, ui: &mut Ui) {
+    const HELP: &str = "Maximum steps on each side of the TS. ORCA stops earlier on convergence. \
+                        Enter 0 for the ORCA default (20 in ORCA 7).";
+
+    irc_field(ui, |ui| {
+        ui.label("Max steps per direction").on_hover_text(HELP);
+        ui.add(
+            DragValue::new(&mut settings.max_iter)
+                .range(0..=10_000)
+                .custom_formatter(zero_is_default),
+        )
+        .on_hover_text(HELP);
+    });
+    irc_field(ui, |ui| {
+        keyword_combo!(
+            ui,
+            "Direction",
+            "orca_irc_direction",
+            &mut settings.direction,
+            IrcDirection,
+            settings.direction.help()
+        );
+    });
+    irc_field(ui, |ui| {
+        keyword_combo!(
+            ui,
+            "IRC method",
+            "orca_irc_method",
+            &mut settings.method,
+            irc::Method,
+            settings.method.help()
+        );
+    });
+}
+
+pub(in crate::ui::popup) fn irc_qm_method(
+    original: &str,
+    selected: &mut Option<&'static str>,
+    ui: &mut Ui,
+) {
+    irc_field(ui, |ui| {
+        ui.label("QM method")
+            .on_hover_text("Use the TS method to reuse the checked geometry and Hessian.");
+        if let Some(choice) = Dropdown::Standard.show(
+            ui,
+            "irc_qm_method",
+            METHODS,
+            selected.unwrap_or(original),
+            false,
+        ) {
+            *selected = (!choice.value.eq_ignore_ascii_case(original)).then_some(choice.value);
         }
     });
 
-    let editor = TextEdit::multiline(&mut params.neb_product)
-        .code_editor()
-        .hint_text("Element, then x, y, z in Å, one atom per row")
-        .desired_rows(5)
-        .desired_width(f32::INFINITY);
-    let id = ui.make_persistent_id("orca_neb_product");
-    let shrink = matches!(event.use_atoms, Some((GeometrySlot::Product, _)))
-        .then(|| code_rows_height(2, ui));
-    corner_resizable_text_edit(ui, id, editor, 150., shrink);
-
-    let count = product.atom_count;
-    let mut summary = match &product.name {
-        Some(name) => format!("{count} atoms, from {name}"),
-        None => format!("{count} atoms"),
-    };
-    if let Some(changes) = product
-        .order
-        .filter(|order| !order.reorder)
-        .and_then(|order| order.listed_changes)
+    if selected.is_some()
+        && ui
+            .small_button("Use TS method")
+            .on_hover_text(original)
+            .clicked()
     {
-        summary += &format!("; {changes} bonds form or break");
-    }
-    ui.label(RichText::new(summary).small());
-
-    if let Some(error) = product.error {
-        ui.colored_label(COLOR_AMBER, error);
-    }
-    if let Some(order) = product.order.filter(|order| order.reorder) {
-        product_order_ui(params, order, ui);
-    }
-}
-
-/// A warning that the product's rows don't match the molecule's atoms, and a button to reorder
-/// them. Where the elements don't line up, the NEB error says so instead.
-fn product_order_ui(params: &mut OrcaParams, order: &AtomOrder, ui: &mut Ui) {
-    let found = if order.proven {
-        ""
-    } else {
-        " (best found; search cut short)"
-    };
-    let warning = match order.listed_changes {
-        Some(listed) if listed > order.changes => Some(format!(
-            "The product's atoms seem to be in a different order from the molecule's: as \
-            listed, {listed} bonds form or break; reordered, {}{found}.",
-            order.changes
-        )),
-        Some(_) => Some(
-            "Equivalent atoms in the product seem swapped, e.g. H's on one carbon; reordering \
-            shortens the path."
-                .to_owned(),
-        ),
-        None => None,
-    };
-    if let Some(warning) = warning {
-        ui.colored_label(COLOR_AMBER, warning);
-    }
-
-    let reorder = ui.button("Reorder product atoms").on_hover_text(format!(
-        "Put the product's rows in the molecule's atom order: fewest bonds formed or broken \
-        ({}{found}), then least movement. Or reorder the rows yourself.",
-        order.changes
-    ));
-    if reorder.clicked() {
-        params.neb_product = reorder_rows(&params.neb_product, &order.order);
+        *selected = None;
     }
 }
 
 fn irc_ui(params: &mut OrcaParams, atoms: &Atoms, pick_hessian: &mut bool, ui: &mut Ui) {
-    keyword_combo!(
-        ui,
-        "Direction",
-        "orca_irc_direction",
-        &mut params.irc_direction,
-        IrcDirection,
-        params.irc_direction.help()
-    );
-    ui.horizontal(|ui| {
-        ui.label("Max IRC steps per direction")
-            .on_hover_text("0 uses ORCA's default.");
-        ui.add(
-            DragValue::new(&mut params.irc_max_iter)
-                .range(0..=10_000)
-                .custom_formatter(zero_is_default),
-        );
-    });
+    irc_controls(&mut params.irc, ui);
     ui.horizontal_wrapped(|ui| {
         ui.label("Initial Hessian");
         if ui.button("Choose Hessian…").clicked() {
@@ -2090,7 +2079,7 @@ pub(in crate::ui::popup) fn filter_hessian_files(dialog: &mut FileDialog) {
 /// refers to.
 pub(in crate::ui::popup) fn filter_slot_files(dialog: &mut FileDialog, slot: &GeometrySlot) {
     let extension = match slot {
-        GeometrySlot::Product => Some("xyz"),
+        GeometrySlot::Product | GeometrySlot::AddProduct => Some("xyz"),
         GeometrySlot::File(name) => Path::new(name).extension().and_then(|ext| ext.to_str()),
     };
 
@@ -2216,20 +2205,51 @@ pub(in crate::ui::popup) fn details_ui(
     products.map(QcRequest::OpenGoatProducts)
 }
 
-/// A NEB path's images, from ORCA's path summary.
+/// ORCA lists the climbing image and the separately optimized saddle in the same table.
+fn neb_barrier(images: &[Value]) -> Option<(usize, f64)> {
+    let candidates = images.iter().enumerate().filter_map(|(i, image)| {
+        let energy = image["relative_kcal_mol"].as_f64()?;
+
+        Some((i, energy))
+    });
+
+    candidates.max_by(|&(i, a), &(j, b)| {
+        is_neb_ts(&images[i])
+            .cmp(&is_neb_ts(&images[j]))
+            .then_with(|| a.total_cmp(&b))
+    })
+}
+
+fn is_neb_ts(image: &Value) -> bool {
+    ["marker", "image"].iter().any(|&key| {
+        image[key]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("TS"))
+    })
+}
+
 fn neb_path_ui(images: &[Value], lists: &mut PageLists, ui: &mut Ui) {
-    let relative = |image: &Value| image["relative_kcal_mol"].as_f64();
-    let Some(barrier) = images.iter().filter_map(relative).reduce(f64::max) else {
+    let Some((peak, barrier)) = neb_barrier(images) else {
         return;
     };
+
     let distances = images
         .iter()
         .any(|image| image["distance_angstrom"].is_number());
 
-    let title = format!(
-        "Reaction path · {} images, {barrier:.2} kcal/mol barrier",
-        images.len()
-    );
+    let count = images.iter().filter(|image| !is_neb_ts(image)).count();
+    let (kind, help) = if is_neb_ts(&images[peak]) {
+        (
+            "TS barrier",
+            "Amber marks the refined transition state. Energies are relative to the reactant.",
+        )
+    } else {
+        (
+            "path maximum",
+            "Amber marks the highest image. Energies are relative to the reactant.",
+        )
+    };
+    let title = format!("Reaction path · {count} images · {kind} {barrier:.2} kcal/mol");
     CollapsingHeader::new(title)
         .id_salt("orca_neb_path")
         .default_open(true)
@@ -2248,7 +2268,7 @@ fn neb_path_ui(images: &[Value], lists: &mut PageLists, ui: &mut Ui) {
                         ui.strong("");
                         ui.end_row();
 
-                        for image in images {
+                        for (index, image) in images.iter().enumerate() {
                             ui.label(image["image"].as_str().unwrap_or("—"));
                             if distances {
                                 ui.label(
@@ -2263,14 +2283,16 @@ fn neb_path_ui(images: &[Value], lists: &mut PageLists, ui: &mut Ui) {
                                     .map_or_else(|| "—".to_owned(), |e| format!("{e:.8}")),
                             );
 
-                            let value = relative(image).unwrap_or_default();
-                            let text = RichText::new(format!("{value:.2}"));
-                            ui.label(if value == barrier {
+                            let value = image["relative_kcal_mol"].as_f64();
+                            let text = RichText::new(
+                                value.map_or_else(|| "—".to_owned(), |v| format!("{v:.2}")),
+                            );
+                            ui.label(if index == peak {
                                 text.color(COLOR_AMBER)
                             } else {
                                 text
                             })
-                            .on_hover_text("Relative to the reactant. Amber: the highest.");
+                            .on_hover_text(help);
                             ui.label(image["marker"].as_str().unwrap_or_default());
                             ui.end_row();
                         }

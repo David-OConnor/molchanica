@@ -7,7 +7,11 @@ use bio_files::orca::output::{
     hessian::{Hess, atom_map},
 };
 
-use super::{Atoms, Model, Settings, validate};
+use super::{
+    Atoms, Model, Settings,
+    connectivity::{self, Observations, Tracker},
+    validate,
+};
 use crate::quantum_chem::{KCAL_PER_HARTREE, input_geometry, orca};
 
 pub(super) fn geometry(path: &Path, model: &Model) -> io::Result<Atoms> {
@@ -63,10 +67,10 @@ pub(super) fn energy(text: &str, water: bool, expected: usize) -> io::Result<f64
         .ok_or_else(|| io::Error::other("Missing final energy for this model."))
 }
 
-/// Scan energies and the first frame with an abrupt change in an unscanned ligand distance.
+/// Checked energies and geometry changes for all frames.
 pub(super) struct Profile {
     pub energies: Vec<f64>,
-    pub jump: Option<usize>,
+    pub observations: Observations,
 }
 
 pub(super) fn scan(
@@ -74,7 +78,7 @@ pub(super) fn scan(
     text: &str,
     model: &Model,
     s: &Settings,
-    start: &[f64],
+    relaxed: &Atoms,
 ) -> io::Result<Profile> {
     let rows = output::relaxed_scan(dir, "input", text)
         .ok_or_else(|| io::Error::other("Missing actual scan energies."))?;
@@ -82,7 +86,9 @@ pub(super) fn scan(
 
     let mut energies = Vec::new();
     let mut previous: Option<Atoms> = None;
-    let mut jump = None;
+    let start = model.distances(relaxed);
+    let mut observations = Observations::default();
+    let mut tracker = Tracker::default();
     for (i, row) in rows.iter().enumerate() {
         validate(
             row.len() == start.len() + 1 && row.iter().all(|v| v.is_finite()),
@@ -100,22 +106,14 @@ pub(super) fn scan(
             "Fixed atoms moved during the scan.",
         )?;
 
-        if let Some(last) = &previous
-            && jump.is_none()
-        {
-            // Pair distances are invariant to rotation and translation of the solute.
-            for a in model.first_ligand..xyz.len() {
-                if (model.first_ligand..a).any(|b| {
-                    !model.pairs.contains(&[b, a])
-                        && ((last[a].1 - last[b].1).magnitude() - (xyz[a].1 - xyz[b].1).magnitude())
-                            .abs()
-                            > 1.
-                }) {
-                    jump = Some(i + 1);
-                    break;
-                }
-            }
-        }
+        tracker.observe(
+            model,
+            previous.as_ref().unwrap_or(relaxed),
+            &xyz,
+            1,
+            Some(i + 1),
+            &mut observations,
+        );
 
         for (j, d) in model.distances(&xyz).into_iter().enumerate() {
             let target =
@@ -129,7 +127,10 @@ pub(super) fn scan(
         previous = Some(xyz);
     }
 
-    Ok(Profile { energies, jump })
+    Ok(Profile {
+        energies,
+        observations,
+    })
 }
 
 pub(super) fn peak(energies: &[f64], choice: Option<usize>) -> io::Result<usize> {
@@ -257,9 +258,9 @@ pub(super) fn endpoint(model: &Model, s: &Settings, xyz: &Atoms) -> io::Result<b
     let mut product = None;
     for (&[a, b], change) in model.pairs.iter().zip(&s.changes) {
         let r = xyz[a].0.covalent_radius() + xyz[b].0.covalent_radius();
-        let d = (xyz[a].1 - xyz[b].1).magnitude() / r;
-        validate(d < 1.2 || d > 1.35, "Ambiguous endpoint bond distance.")?;
-        let formed = (d < 1.2) == change.forming;
+        let present = connectivity::bonded((xyz[a].1 - xyz[b].1).magnitude(), r)
+            .ok_or_else(|| io::Error::other("Ambiguous endpoint bond distance."))?;
+        let formed = present == change.forming;
         validate(
             product.is_none_or(|p| p == formed),
             "Only some of the requested changes occurred.",
@@ -267,9 +268,22 @@ pub(super) fn endpoint(model: &Model, s: &Settings, xyz: &Atoms) -> io::Result<b
         product = Some(formed);
     }
 
+    for (&[a, b], rule) in model.rule_pairs.iter().zip(&s.connectivity) {
+        let r = xyz[a].0.covalent_radius() + xyz[b].0.covalent_radius();
+        let present =
+            connectivity::bonded((xyz[a].1 - xyz[b].1).magnitude(), r).ok_or_else(|| {
+                io::Error::other(format!("Ambiguous connectivity at rows {a} and {b}."))
+            })?;
+        if rule.required && (present == rule.forming) != (product == Some(true)) {
+            return Err(io::Error::other(format!(
+                "Expected bond change at rows {a} and {b} disagrees with the endpoint. Review connectivity."
+            )));
+        }
+    }
+
     for a in model.first_ligand..xyz.len() {
         for b in 0..a {
-            if model.pairs.contains(&[b, a]) {
+            if model.pairs.contains(&[b, a]) || model.rule_pairs.contains(&[b, a]) {
                 continue;
             }
 

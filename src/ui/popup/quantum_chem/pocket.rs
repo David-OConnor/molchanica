@@ -30,7 +30,9 @@ use crate::{
     quantum_chem::{
         atom_order,
         orca::{MAX_SCAN_COORDS, OrcaParams},
-        pocket::{self, Change, Method, Model, Prepared, Report, Request, Settings, Site, Until},
+        pocket::{
+            self, BondRule, Change, Method, Model, Prepared, Report, Request, Settings, Site, Until,
+        },
     },
     selection::Selection,
     state::State,
@@ -73,6 +75,39 @@ enum Comparison {
     Error(String),
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Role {
+    #[default]
+    Scan,
+    Expected,
+    Permitted,
+}
+
+impl Role {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Scan => "Scan",
+            Self::Expected => "Expected",
+            Self::Permitted => "Permitted",
+        }
+    }
+
+    fn picker(&mut self, ui: &mut Ui, can_scan: bool) {
+        ComboBox::from_id_salt("bond_role")
+            .width(88.)
+            .selected_text(self.name())
+            .show_ui(ui, |ui| {
+                for role in [Self::Scan, Self::Expected, Self::Permitted] {
+                    ui.add_enabled_ui(role != Self::Scan || can_scan || *self == role, |ui| {
+                        ui.selectable_value(self, role, role.name());
+                    })
+                    .response
+                    .on_disabled_hover_text("Three distances are already scanned.");
+                }
+            });
+    }
+}
+
 /// A proposed bond change with matching atoms and distances in the reactants and products.
 struct Suggestion {
     reactant: [Site; 2],
@@ -81,6 +116,7 @@ struct Suggestion {
     start: f64,
     product_distance: Option<f64>,
     selected: bool,
+    role: Role,
 }
 
 impl Suggestion {
@@ -104,6 +140,7 @@ impl Suggestion {
 
         ChangeDraft {
             pair: self.reactant.map(Some),
+            role: self.role,
             forming: self.forming,
             end: target.map(|d| d.to_string()).unwrap_or_default(),
             product_distance: self.product_distance,
@@ -114,6 +151,7 @@ impl Suggestion {
 /// Atom picks and distances can be incomplete until review.
 #[derive(Default)]
 struct ChangeDraft {
+    role: Role,
     pair: [Option<Site>; 2],
     forming: bool,
     end: String,
@@ -123,10 +161,26 @@ struct ChangeDraft {
 impl From<Change> for ChangeDraft {
     fn from(change: Change) -> Self {
         Self {
+            role: Role::Scan,
             pair: change.pair.map(Some),
             forming: change.forming,
             end: change.end.to_string(),
             product_distance: None,
+        }
+    }
+}
+
+impl From<BondRule> for ChangeDraft {
+    fn from(rule: BondRule) -> Self {
+        Self {
+            role: if rule.required {
+                Role::Expected
+            } else {
+                Role::Permitted
+            },
+            pair: rule.pair.map(Some),
+            forming: rule.forming,
+            ..Default::default()
         }
     }
 }
@@ -158,11 +212,51 @@ impl ChangeDraft {
         ))
     }
 
-    fn resolve(&self) -> Result<Change, String> {
+    fn scan_target(&mut self, state: &State, ligands: &[usize], ui: &mut Ui) {
+        ui.label("Scan to");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.end)
+                .desired_width(58.)
+                .hint_text("Target"),
+        );
+        ui.label("Å");
+        if let Some(d) = self.product_distance
+            && self.end.parse::<f64>().ok() != Some(d)
+            && ui.small_button(format!("Use product {d:.3} Å"))
+                .on_hover_text("Use the measured product distance. Coupled scans initially limit heavy-atom breaking distances to twice the sum of covalent radii.")
+                .clicked()
+        {
+            self.end = d.to_string();
+        }
+
+        if self.end.is_empty()
+            && let Some(d) = self.estimate(state, ligands)
+        {
+            let source = if self.forming {
+                "Sum of covalent radii. Review the target."
+            } else {
+                "Sum of van der Waals radii. Review the target."
+            };
+            if ui
+                .small_button(format!("Use {d:.2} Å"))
+                .on_hover_text(source)
+                .clicked()
+            {
+                self.end = d.to_string();
+            }
+        }
+    }
+
+    fn sites(&self) -> Result<[Site; 2], String> {
         let [Some(a), Some(b)] = self.pair else {
             return Err("Choose both atoms for each bond change.".into());
         };
 
+        Ok([a, b])
+    }
+
+    fn resolve(&self) -> Result<Change, String> {
+        let [a, b] = self.sites()?;
         let end = self
             .end
             .trim()
@@ -302,7 +396,10 @@ impl Window {
 
     pub fn finished(&mut self, report: Box<Report>) {
         self.review = None;
-        self.frame = report.frame.unwrap_or(2);
+        self.frame = report
+            .frame
+            .or_else(|| report.observations.jumps.first().map(|j| j.frame))
+            .unwrap_or(2);
         self.animate = false;
         self.report = Some(report.into());
         self.results.export = None;
@@ -378,14 +475,21 @@ impl Window {
 
     fn prepare(&self, state: &State) -> Result<Review, String> {
         let mols = self.mols(state)?;
-        let mut settings = Settings {
-            changes: self
-                .changes
-                .iter()
-                .map(ChangeDraft::resolve)
-                .collect::<Result<_, _>>()?,
-            ..self.settings.clone()
-        };
+        let mut settings = self.settings.clone();
+        settings.changes.clear();
+        settings.connectivity.clear();
+        for c in &self.changes {
+            if c.role == Role::Scan {
+                settings.changes.push(c.resolve()?);
+            } else {
+                settings.connectivity.push(BondRule {
+                    pair: c.sites()?,
+                    forming: c.forming,
+                    required: c.role == Role::Expected,
+                });
+            }
+        }
+
         let mut g = capture_geometry(state, mols)?;
         if settings.water {
             settings.included_hetero.clear();
@@ -531,7 +635,7 @@ impl Window {
     }
 
     fn apply_suggestions(&mut self, state: &State, changes: Vec<Suggestion>) {
-        let coupled = changes.iter().any(|c| c.forming);
+        let coupled = changes.iter().any(|c| c.forming && c.role == Role::Scan);
 
         self.changes = changes
             .into_iter()
@@ -546,7 +650,7 @@ impl Window {
         };
 
         ui.label(format!(
-            "Found {} bond changes. Choose 1–{MAX_SCAN_COORDS} for this step, then edit the scan targets.",
+            "Found {} changes. Select 1–{MAX_SCAN_COORDS} distances to scan and any additional endpoint rules.",
             changes.len()
         ));
 
@@ -556,7 +660,10 @@ impl Window {
             format!("{a} – {b}")
         };
 
-        let mut count = changes.iter().filter(|c| c.selected).count();
+        let mut count = changes
+            .iter()
+            .filter(|c| c.selected && c.role == Role::Scan)
+            .count();
         egui::ScrollArea::both()
             .id_salt("bond_suggestions")
             .max_height(240.)
@@ -566,6 +673,7 @@ impl Window {
                     .striped(true)
                     .show(ui, |ui| {
                         ui.strong("Change");
+                        ui.strong("Role");
                         ui.strong("Reactant atoms");
                         ui.strong("Start").on_hover_text(
                             "Distance when the atoms were matched, before relaxation.",
@@ -576,20 +684,22 @@ impl Window {
                         ui.strong("Product distance");
                         ui.end_row();
 
-                        for c in changes.iter_mut() {
+                        for (i, c) in changes.iter_mut().enumerate() {
                             let action = if c.forming { "Form" } else { "Break" };
-                            let enabled = c.selected || count < MAX_SCAN_COORDS;
-                            if ui
-                                .add_enabled(enabled, egui::Checkbox::new(&mut c.selected, action))
-                                .on_disabled_hover_text("Uncheck another change first.")
-                                .changed()
+                            let used_scan = c.selected && c.role == Role::Scan;
+                            if ui.checkbox(&mut c.selected, action).changed()
+                                && c.selected
+                                && c.role == Role::Scan
+                                && count == MAX_SCAN_COORDS
                             {
-                                if c.selected {
-                                    count += 1;
-                                } else {
-                                    count -= 1;
-                                }
+                                c.role = Role::Expected;
                             }
+                            ui.push_id(i, |ui| {
+                                c.role.picker(ui, count < MAX_SCAN_COORDS);
+                            });
+
+                            count -= usize::from(used_scan);
+                            count += usize::from(c.selected && c.role == Role::Scan);
 
                             ui.label(pair(c.reactant, &self.ligands));
                             ui.label(format!("{:.3} Å", c.start));
@@ -608,7 +718,7 @@ impl Window {
 
         let picks = changes
             .iter()
-            .filter(|c| c.selected)
+            .filter(|c| c.selected && c.role != Role::Permitted)
             .map(|c| (c.forming, c.reactant.map(Some)));
         if let Some([released, attached]) = different_hydrogens(state, &self.ligands, picks) {
             let name = |site| site_name(state, &self.ligands, site, self.ligands.len() > 1);
@@ -624,7 +734,7 @@ impl Window {
 
         let (apply, cancel) = ui
             .horizontal_wrapped(|ui| {
-                ui.label(format!("{count} / {MAX_SCAN_COORDS} selected"));
+                ui.label(format!("{count} / {MAX_SCAN_COORDS} scan coordinates"));
                 let label = if self.changes.is_empty() {
                     "Use selected changes"
                 } else {
@@ -652,7 +762,11 @@ impl Window {
     }
 
     fn check_hydrogen_transfer(&mut self, state: &State, ui: &mut Ui) {
-        let pairs = self.changes.iter().map(|c| (c.forming, c.pair));
+        let pairs = self
+            .changes
+            .iter()
+            .filter(|c| c.role != Role::Permitted)
+            .map(|c| (c.forming, c.pair));
         let Some([released, attached]) = different_hydrogens(state, &self.ligands, pairs) else {
             return;
         };
@@ -678,7 +792,11 @@ impl Window {
             .inner;
 
         if use_released {
-            for c in &mut self.changes {
+            for c in self
+                .changes
+                .iter_mut()
+                .filter(|c| c.role != Role::Permitted)
+            {
                 if let Some(i) = c.pair.iter().position(|&s| s == Some(attached)) {
                     c.pair[i] = Some(released);
                 }
@@ -712,7 +830,12 @@ impl Window {
 
                 let name = |site| site_name(state, &self.ligands, site, self.ligands.len() > 1);
                 let action = if change.forming { "Form" } else { "Break" };
-                bonds.push(format!("{} – {} ({action})", name(a), name(b)));
+                bonds.push(format!(
+                    "{} – {} ({} · {action})",
+                    name(a),
+                    name(b),
+                    change.role.name()
+                ));
             }
 
             let count = bonds.len();
@@ -731,9 +854,8 @@ impl Window {
             return;
         }
 
-        ui.label(
-            "Scan from the relaxed reactant to these distances together. The scan peak provides a transition-state guess.",
-        );
+        ui.label("Scan drives up to three distances together. Other rows only check connectivity.");
+        ui.weak("Expected changes must occur only on the product side. Permitted changes are optional on either side.");
         egui::CollapsingHeader::new("Suggest changes from product molecules")
             .default_open(true)
             .show(ui, |ui| self.suggest_changes(state, ui));
@@ -744,12 +866,17 @@ impl Window {
             return;
         }
 
+        let mut scans = self.changes.iter().filter(|c| c.role == Role::Scan).count();
         let picked = selected_sites(state, &self.ligands);
         let mut remove = None;
         for (i, c) in self.changes.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let previous = (c.pair, c.forming);
+                    let was_scan = c.role == Role::Scan;
+                    c.role.picker(ui, scans < MAX_SCAN_COORDS);
+                    scans -= usize::from(was_scan);
+                    scans += usize::from(c.role == Role::Scan);
                     ui.selectable_value(&mut c.forming, false, "Break");
                     ui.selectable_value(&mut c.forming, true, "Form");
                     for (j, site) in c.pair.iter_mut().enumerate() {
@@ -773,37 +900,8 @@ impl Window {
                         self.comparison = None;
                     }
 
-                    ui.label("Scan to");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut c.end)
-                            .desired_width(58.)
-                            .hint_text("Target"),
-                    );
-                    ui.label("Å");
-                    if let Some(d) = c.product_distance
-                        && c.end.parse::<f64>().ok() != Some(d)
-                        && ui.small_button(format!("Use product {d:.3} Å"))
-                            .on_hover_text("Use the measured product distance. Coupled scans initially limit heavy-atom breaking distances to twice the sum of covalent radii.")
-                            .clicked()
-                    {
-                        c.end = d.to_string();
-                    }
-
-                    if c.end.is_empty()
-                        && let Some(d) = c.estimate(state, &self.ligands)
-                    {
-                        let source = if c.forming {
-                            "Sum of covalent radii. Review the target."
-                        } else {
-                            "Sum of van der Waals radii. Review the target."
-                        };
-                        if ui
-                            .small_button(format!("Use {d:.2} Å"))
-                            .on_hover_text(source)
-                            .clicked()
-                        {
-                            c.end = d.to_string();
-                        }
+                    if c.role == Role::Scan {
+                        c.scan_target(state, &self.ligands, ui);
                     }
 
                     if ui.small_button("Remove").clicked() {
@@ -820,27 +918,31 @@ impl Window {
 
         self.check_hydrogen_transfer(state, ui);
 
-        ui.add_enabled_ui(self.changes.len() < MAX_SCAN_COORDS, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (forming, label) in [(false, "+ Break bond"), (true, "+ Form bond")] {
-                    if ui.button(label).clicked() {
-                        self.comparison = None;
-                        let pair = match picked.as_slice() {
-                            [a, b] => [Some(*a), Some(*b)],
-                            [a] => [Some(*a), None],
-                            _ => [None, None],
-                        };
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(format!("{scans}/{MAX_SCAN_COORDS} scanned"));
+            for (forming, label) in [(false, "+ Break bond"), (true, "+ Form bond")] {
+                if ui.button(label).clicked() {
+                    self.comparison = None;
+                    let pair = match picked.as_slice() {
+                        [a, b] => [Some(*a), Some(*b)],
+                        [a] => [Some(*a), None],
+                        _ => [None, None],
+                    };
 
-                        self.changes.push(ChangeDraft {
-                            pair,
-                            forming,
-                            ..Default::default()
-                        });
-                    }
+                    self.changes.push(ChangeDraft {
+                        role: if scans < MAX_SCAN_COORDS {
+                            Role::Scan
+                        } else {
+                            Role::Expected
+                        },
+                        pair,
+                        forming,
+                        ..Default::default()
+                    });
                 }
+            }
 
-                ui.weak("Select a bond or two atoms first, or use the atom menus.");
-            });
+            ui.weak("Select a bond or two atoms first, or use the atom menus.");
         });
 
         ui.horizontal_wrapped(|ui| {
@@ -1142,23 +1244,40 @@ impl Window {
             ));
         }
 
+        let label = |site: Site| {
+            let ligand = p.inputs[site.ligand + usize::from(!s.water)]
+                .molecule
+                .common();
+            let atom = ligand
+                .atoms
+                .iter()
+                .find(|a| a.serial_number == site.serial)
+                .unwrap();
+
+            site.label(&ligand.name(None), &atom.element.to_letter())
+        };
+        ui.strong("Scan coordinates");
         for ((c, &[a, b]), d) in s.changes.iter().zip(&m.pairs).zip(m.distances(&m.atoms)) {
-            let [left, right] = c.pair.map(|site| {
-                let ligand = p.inputs[site.ligand + usize::from(!s.water)]
-                    .molecule
-                    .common();
-                let atom = ligand
-                    .atoms
-                    .iter()
-                    .find(|a| a.serial_number == site.serial)
-                    .unwrap();
-                atom_label(&ligand.name(None), site, atom.element.to_letter())
-            });
+            let [left, right] = c.pair.map(label);
             ui.label(format!(
                 "{} {left} – {right}    {d:.3} Å  ->  {:.3} Å    (ORCA rows {a}, {b})",
                 if c.forming { "Form" } else { "Break" },
                 c.end
             ));
+        }
+
+        if !s.connectivity.is_empty() {
+            ui.strong("Endpoint rules · unrestrained");
+            for rule in &s.connectivity {
+                let [a, b] = rule.pair.map(label);
+                let role = if rule.required {
+                    "Expected"
+                } else {
+                    "Permitted"
+                };
+                let action = if rule.forming { "Form" } else { "Break" };
+                ui.label(format!("{role} · {action} {a} – {b}"));
+            }
         }
 
         ui.weak(
@@ -1249,26 +1368,6 @@ fn site_element(state: &State, ligands: &[usize], site: Site) -> Option<Element>
         .map(|a| a.element)
 }
 
-/// Keep the molecule number and atom visible even for long chemical names.
-fn atom_label(name: &str, site: Site, element: String) -> String {
-    let name = name
-        .split_once(", ")
-        .map_or(name, |(short, _)| short)
-        .trim();
-    let slot = site.ligand + 1;
-    let serial = site.serial;
-
-    if name.is_empty() {
-        return format!("{slot} · {element}{serial}");
-    }
-
-    if let Some((end, _)) = name.char_indices().nth(16) {
-        return format!("{slot} · {}… · {element}{serial}", &name[..end]);
-    }
-
-    format!("{slot} · {name} · {element}{serial}")
-}
-
 fn site_name(state: &State, ligands: &[usize], site: Site, show_ligand: bool) -> String {
     let el = site_element(state, ligands, site)
         .map(|el| el.to_letter())
@@ -1284,7 +1383,7 @@ fn site_name(state: &State, ligands: &[usize], site: Site, show_ligand: bool) ->
         .map(|m| m.common.name(Some(&m.idents)))
         .unwrap_or_default();
 
-    atom_label(&name, site, el)
+    site.label(&name, &el)
 }
 
 fn atom_column(ui: &mut Ui, state: &State, i: usize, slot: usize, site: &mut Option<Site>) {
@@ -1301,7 +1400,7 @@ fn atom_column(ui: &mut Ui, state: &State, i: usize, slot: usize, site: &mut Opt
             ligand: slot,
             serial: atom.serial_number,
         };
-        let label = atom_label(&name, candidate, atom.element.to_letter());
+        let label = candidate.label(&name, &atom.element.to_letter());
 
         ui.selectable_value(site, Some(candidate), label);
     }
@@ -1496,6 +1595,7 @@ fn propose(
                 start: (r[a].1 - r[b].1).magnitude(),
                 product_distance,
                 selected: false,
+                role: Role::Scan,
             });
         }
     }
@@ -1577,6 +1677,10 @@ pub(super) fn show(
         if (window.report.is_some() || window.review.is_some()) && ui.button("New setup").clicked()
         {
             window.use_scene();
+        }
+
+        if window.review.is_none() || window.report.is_some() {
+            super::job_heading(ui, window.report.is_some());
         }
 
         if let Some(reference) = &window.reference {

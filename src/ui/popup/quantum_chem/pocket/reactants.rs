@@ -11,7 +11,7 @@ use egui::{Button, DragValue, RichText, Ui};
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::MolType;
 
-use super::{Comparison, Window, section_header, site_name};
+use super::{Comparison, Role, Window, section_header, site_name};
 use crate::{
     edit_history::Operation,
     external_tools::RunControl,
@@ -194,7 +194,7 @@ impl Window {
         self.products.hash(&mut key);
         self.settings.qm_charge().hash(&mut key);
         self.settings.multiplicity.hash(&mut key);
-        for c in &self.changes {
+        for c in self.changes.iter().filter(|c| c.role == Role::Scan) {
             c.forming.hash(&mut key);
             c.pair
                 .map(|s| s.map(|s| (s.ligand, s.serial)))
@@ -241,13 +241,14 @@ impl Window {
         let changes: Option<Vec<_>> = self
             .changes
             .iter()
+            .filter(|c| c.role == Role::Scan)
             .map(|c| Some((c.forming, [c.pair[0]?, c.pair[1]?])))
             .collect();
         let blocked = match changes.as_deref() {
             _ if matches!(self.comparison, Some(Comparison::Choose(_))) => {
                 Some("Apply or cancel the bond suggestions above.")
             }
-            None => Some("Choose both atoms in each row or remove unfinished rows."),
+            None => Some("Choose both atoms in each Scan row or remove unfinished rows."),
             Some(rows)
                 if rows
                     .iter()
@@ -258,7 +259,7 @@ impl Window {
             Some(rows) if rows.iter().any(|(form, _)| *form) => Some(
                 "Both atoms are on the same reactant. Choose one atom from each reactant in a Form row.",
             ),
-            _ => Some("Add a Form bond between two different reactants."),
+            _ => Some("Set an intermolecular Form bond to Scan to position the reactants."),
         };
 
         let panel = &mut self.positioning;

@@ -235,6 +235,38 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
+fn start_label(stamp: u64) -> String {
+    let started: DateTime<Local> = (UNIX_EPOCH + Duration::from_nanos(stamp)).into();
+
+    started.format("%b %-d %H:%M").to_string()
+}
+
+/// Copies may have been renamed. Use the original run directory for the start time.
+pub fn result_label(result: &AdapterResult) -> String {
+    let details = &result.details;
+    let stamp = details["run_log_dir"]
+        .as_str()
+        .and_then(|dir| dir.rsplit(['/', '\\']).next())
+        .and_then(|name| run_stamp(Path::new(name)))
+        .or_else(|| run_stamp(&result.directory));
+    let title = read_json(&result.directory.join(FORM_FILE))
+        .and_then(|form| text(&form["title"]))
+        .or_else(|| text(&details["molecule"]["ident"]))
+        .or_else(|| {
+            let submitted = read_json(&result.directory.join(SUBMITTED_FILE))?;
+
+            text(&submitted["molecule_name"]).or_else(|| text(&submitted["calculation"]))
+        })
+        .or_else(|| text(&details["summary"]["task"]));
+
+    stamp
+        .into_iter()
+        .map(start_label)
+        .chain(title)
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 fn entry(stamp: u64, tool: Tool, directory: PathBuf) -> Option<RecentRun> {
     let envelope = read_json(&directory.join(RESULT_FILE))?;
 
@@ -250,12 +282,7 @@ fn entry(stamp: u64, tool: Tool, directory: PathBuf) -> Option<RecentRun> {
     let method = text(&details["summary"]["method"]).or_else(|| text(&form["method"]));
     let task = text(&details["summary"]["task"]).or_else(|| text(&form["calculation"]));
 
-    let started: DateTime<Local> = (UNIX_EPOCH + Duration::from_nanos(stamp)).into();
-
-    let mut parts = vec![
-        started.format("%b %-d %H:%M").to_string(),
-        tool.spec().name().to_owned(),
-    ];
+    let mut parts = vec![start_label(stamp), tool.spec().name().to_owned()];
     parts.extend(molecule);
 
     let calculation: Vec<_> = method.into_iter().chain(task).collect();
@@ -534,6 +561,19 @@ pub fn load_result(dir: &Path) -> io::Result<AdapterResult> {
         if let Some(first) = super::orca::initial_qmmm_energy(&text) {
             details["initial_energy_hartree"] = json!(first);
         }
+    }
+
+    if details["tool_slug"] == "orca"
+        && details["irc_stopped_directions"].is_null()
+        && files.iter().any(|path| {
+            path.ends_with("input_IRC_F_trj.xyz")
+                || path.ends_with("input_IRC_B_trj.xyz")
+                || path.ends_with("input_IRC_Full_trj.xyz")
+        })
+        && let Some(output) = files.iter().find(|path| path.ends_with("input.out"))
+        && let Ok(text) = fs::read_to_string(output)
+    {
+        super::orca::irc::read_status(&text, &mut details);
     }
 
     // Reopen old COSMO-RS runs without rereading large, unrelated ORCA logs.

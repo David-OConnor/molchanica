@@ -2,8 +2,10 @@
 
 use std::{fs, io};
 
-pub use pauli_effect::job::{GRADIENT, LAST, MOLDEN, OPTIMIZED, OUTPUT, TRAJECTORY, Task};
-use pauli_effect::{MathMode, Optimization, Settings, job::Job};
+pub use pauli_effect::job::{
+    GRADIENT, HESSIAN, LAST, MODES, MOLDEN, OPTIMIZED, OUTPUT, TRAJECTORY, Task,
+};
+use pauli_effect::{FrequencyOptions, MathMode, Optimization, Settings, job::Job};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -23,6 +25,8 @@ pub struct Params {
     pub task: Task,
     #[serde(default)]
     pub optimization: Optimization,
+    #[serde(default)]
+    pub frequencies: FrequencyOptions,
     pub geometry: String,
     pub charge: i32,
     pub multiplicity: u32,
@@ -34,6 +38,7 @@ impl Default for Params {
         Self {
             task: Task::default(),
             optimization: Optimization::default(),
+            frequencies: FrequencyOptions::default(),
             geometry: String::new(),
             charge: 0,
             multiplicity: 1,
@@ -68,6 +73,7 @@ impl Params {
             settings: self.settings.clone(),
             task: self.task,
             optimization: self.optimization,
+            frequencies: self.frequencies,
         })
     }
 }
@@ -111,19 +117,19 @@ fn run_wsl(
         )
     })?;
     let mut details: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let complete = match job.task {
-        Task::SinglePoint => true,
-        Task::Gradient => directory.join(GRADIENT).is_file(),
-        Task::Optimize => {
-            let name = if details["optimization_converged"] == true {
-                OPTIMIZED
-            } else {
-                LAST
-            };
-
-            directory.join(name).is_file() && directory.join(TRAJECTORY).is_file()
+    let has = |file: &str| directory.join(file).is_file();
+    let converged = details["optimization_converged"] == true;
+    let mut complete = job.task == Task::SinglePoint || has(GRADIENT);
+    if job.task.optimizes() {
+        complete &= has(if converged { OPTIMIZED } else { LAST }) && has(TRAJECTORY);
+    }
+    if job.task.hessian() && (!job.task.optimizes() || converged) {
+        complete &= has(HESSIAN);
+        if job.task.frequencies() {
+            complete &= has(MODES) && details["vibrational_modes"].is_array();
         }
-    };
+    }
+
     if !complete || !details["energy_hartree"].is_number() || !directory.join(MOLDEN).is_file() {
         return Err(io::Error::other(
             "Incomplete Pauli Effect result. Check the WSL executable version.",

@@ -53,6 +53,7 @@ use crate::{
 };
 
 mod goat;
+pub(crate) mod irc;
 pub(crate) mod qmmm;
 pub(crate) use goat::{
     ENSEMBLE_INPUT as GOAT_ENSEMBLE_INPUT, GoatKind, GoatMetric, GoatParams, GoatUphill,
@@ -254,6 +255,15 @@ impl NebKind {
 
 /// The NEB product file, as the input names it.
 pub const NEB_PRODUCT: &str = "product.xyz";
+pub(crate) const NEB_GUIDE: &str = "neb_guide.xyz";
+
+/// Only valid for the exact rows used to build the guide.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NebGuide {
+    pub reactant: String,
+    pub product: String,
+    pub rows: String,
+}
 
 keyword_enum! {
     /// Which direction to follow from a transition state along the intrinsic reaction coordinate.
@@ -783,9 +793,8 @@ pub struct OrcaParams {
     pub opt_max_iter: u32,
     pub goat: GoatParams,
     pub freq: FreqKind,
-    pub irc_direction: IrcDirection,
-    /// 0 for ORCA's default.
-    pub irc_max_iter: u32,
+    #[serde(flatten)]
+    pub irc: irc::Settings,
     pub irc_hessian: Option<PathBuf>,
     /// Zero-based atom pairs to report along the path.
     pub irc_bonds: Vec<[u32; 2]>,
@@ -812,6 +821,12 @@ pub struct OrcaParams {
     pub neb_kind: NebKind,
     pub neb_images: u32,
     pub neb_preopt: bool,
+    /// Runs saved before this option keep their original interpolation.
+    #[serde(default)]
+    pub neb_reaction_path: bool,
+    /// Rebuilt when either endpoint changes.
+    #[serde(skip)]
+    pub(crate) neb_guide: Option<NebGuide>,
     /// Frequencies at the TS, for variants that find one.
     pub neb_freq: bool,
     /// The product's `* xyz` rows, in the reactant's atom order. Written to [`NEB_PRODUCT`].
@@ -865,8 +880,7 @@ impl Default for OrcaParams {
             opt_max_iter: 0,
             goat: GoatParams::default(),
             freq: FreqKind::default(),
-            irc_direction: IrcDirection::default(),
-            irc_max_iter: 0,
+            irc: irc::Settings::default(),
             irc_hessian: None,
             irc_bonds: Vec::new(),
             charge_scheme: ChargeScheme::default(),
@@ -885,6 +899,8 @@ impl Default for OrcaParams {
             neb_kind: NebKind::default(),
             neb_images: 8,
             neb_preopt: false,
+            neb_reaction_path: true,
+            neb_guide: None,
             neb_freq: true,
             neb_product: String::new(),
             nprocs: 1,
@@ -1168,13 +1184,39 @@ impl OrcaParams {
         }
         let product = geometry_elements(&self.neb_product);
         if !same_atoms(&product, reactant) {
-            return Some("The product needs the molecule's atoms.");
+            return Some("Match the element counts by adding or removing product molecules.");
         }
         if product != reactant {
-            return Some("The product's atoms are in a different order from the molecule's.");
+            return Some("Match the product rows to the reactant atom order.");
         }
 
         None
+    }
+
+    pub(crate) fn custom_neb_block(&self) -> bool {
+        self.extra_blocks.lines().any(|line| {
+            line.split_whitespace()
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("%neb"))
+        })
+    }
+
+    pub(crate) fn guide_image(&self) -> u32 {
+        self.neb_images.max(1).div_ceil(2)
+    }
+
+    pub(crate) fn guide_rows(&self) -> Option<&str> {
+        let guide = self.neb_guide.as_ref()?;
+        if self.task != OrcaTask::Neb
+            || !self.neb_reaction_path
+            || self.custom_neb_block()
+            || guide.reactant != self.geometry
+            || guide.product != self.neb_product
+        {
+            return None;
+        }
+
+        Some(&guide.rows)
     }
 
     /// Files the input refers to by name, as `(name, contents)`, written to the run folder.
@@ -1193,10 +1235,18 @@ impl OrcaParams {
             return Vec::new();
         }
 
-        vec![(
+        let mut files = vec![(
             NEB_PRODUCT.to_owned(),
             xyz_file(&self.neb_product, &format!("{title} product")),
-        )]
+        )];
+        if let Some(rows) = self.guide_rows() {
+            files.push((
+                NEB_GUIDE.to_owned(),
+                xyz_file(rows, &format!("{title} initial path guide")),
+            ));
+        }
+
+        files
     }
 
     /// The task, as results describe it.
@@ -1400,7 +1450,13 @@ impl OrcaParams {
             if self.neb_preopt {
                 block.push_str("  PreOpt true\n");
             }
+
             let _ = writeln!(block, "  NImages {}", self.neb_images.max(1));
+            if self.guide_rows().is_some() {
+                let _ = writeln!(block, "  TS \"{NEB_GUIDE}\"");
+                let _ = writeln!(block, "  NEB_TS_Image {}", self.guide_image());
+            }
+
             block.push_str("end");
             blocks.push(block);
         }
@@ -1455,25 +1511,7 @@ impl OrcaParams {
         }
 
         if self.task == OrcaTask::Irc {
-            let mut block = format!("%irc\n  Direction {}\n", self.irc_direction.keyword());
-            if self.irc_max_iter > 0 {
-                let _ = writeln!(block, "  MaxIter {}", self.irc_max_iter);
-            }
-            if let Some(path) = &self.irc_hessian {
-                let name = path.to_string_lossy();
-                #[cfg(windows)]
-                let name = name.replace('\\', "/");
-                let _ = writeln!(block, "  InitHess read\n  Hess_Filename \"{name}\"");
-            }
-            if !self.irc_bonds.is_empty() {
-                block.push_str("  Monitor_Internals\n");
-                for [a, b] in &self.irc_bonds {
-                    let _ = writeln!(block, "    {{ B {a} {b} }}");
-                }
-                block.push_str("  end\n");
-            }
-            block.push_str("end");
-            blocks.push(block);
+            blocks.push(self.irc.block(self.irc_hessian.is_some(), &self.irc_bonds));
         }
 
         if self.task == OrcaTask::ExcitedStates {
@@ -1794,6 +1832,8 @@ impl OrcaParams {
         }
 
         if params.task == OrcaTask::Neb {
+            params.neb_reaction_path =
+                value_after("TS").is_some_and(|file| file.trim_matches('"') == NEB_GUIDE);
             params.neb_product = fs::read_to_string(directory.join(NEB_PRODUCT))
                 .ok()
                 .and_then(|xyz| super::runs::xyz_rows(&xyz))
@@ -2027,6 +2067,14 @@ impl OrcaJob {
                 source: JobFileSource::Text(text),
             })
             .collect();
+        if params.task == OrcaTask::Irc
+            && let Some(path) = &params.irc_hessian
+        {
+            files.push(JobFile {
+                name: irc::START_HESSIAN.to_owned(),
+                source: JobFileSource::Copy(path.clone()),
+            });
+        }
         if params.task == OrcaTask::ConformerSearch
             && let Some(path) = &params.goat.read_ensemble
         {
@@ -2729,6 +2777,9 @@ pub fn parse_output(text: &str) -> Value {
             })
             .collect();
         details["neb_path"] = json!(images);
+    }
+    if text.contains("IRC PATH SUMMARY") || text.contains("STOPPING IRC RUN") {
+        irc::read_status(text, &mut details);
     }
 
     details

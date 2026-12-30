@@ -18,6 +18,7 @@ use crate::{
 pub(in crate::ui::popup) fn summary_ui(
     details: &Value,
     tool: Tool,
+    is_ts: bool,
     lists: &mut PageLists,
     ui: &mut Ui,
 ) -> Option<QcRequest> {
@@ -46,6 +47,7 @@ pub(in crate::ui::popup) fn summary_ui(
     ui.strong(title);
     let warnings = details["warnings"].as_array().into_iter().flatten();
     for warning in [
+        &details["irc_warning"],
         &details["orbital_warning"],
         &details["plot_warning"],
         &details["gpu_warning"],
@@ -96,7 +98,7 @@ pub(in crate::ui::popup) fn summary_ui(
         }
     });
 
-    let mut request = super::optimization_ui(details, ui);
+    let mut request = super::optimization_ui(details, is_ts, ui);
     let show_energy = !super::has_optimized_geometry(details);
     Grid::new("qc_summary").show(ui, |ui| {
         let mut row = |label: &str, value: String| {

@@ -1,6 +1,7 @@
 //! Step a prepared system through local ORCA jobs and replay their checks.
 
 mod analysis;
+mod connectivity;
 mod model;
 mod progress;
 
@@ -13,9 +14,10 @@ use std::{
 };
 
 use bio_files::orca::output;
+pub(crate) use connectivity::{Observations, ObservedBond};
 use lin_alg::f64::Vec3;
 pub(crate) use model::{
-    Change, Method, Model, Residue, Settings, Shell, Signature, Site, residues,
+    BondRule, Change, Method, Model, Residue, Settings, Shell, Signature, Site, residues,
 };
 use na_seq::Element;
 pub(crate) use progress::{Progress, RunStatus, StageStatus};
@@ -135,6 +137,10 @@ pub(crate) struct Report {
     pub next: usize,
     pub mode: Option<[Atoms; 2]>,
     pub pairs: Vec<[usize; 2]>,
+    pub rule_pairs: Vec<[usize; 2]>,
+    pub observations: Observations,
+    pub atom_labels: Vec<String>,
+    elements: Vec<Element>,
 }
 
 impl Report {
@@ -142,6 +148,7 @@ impl Report {
         if self.signature.ligands != model.signature.ligands
             || self.signature.bonds != model.signature.bonds
             || s.changes != self.settings.changes
+            || s.connectivity != self.settings.connectivity
             || s.ligand_charge != self.settings.ligand_charge
         {
             return Err(
@@ -196,6 +203,7 @@ impl Report {
             self.signature.ligands == reference.signature.ligands
                 && self.signature.bonds == reference.signature.bonds
                 && a.changes == b.changes
+                && a.connectivity == b.connectivity
                 && a.ligand_charge == b.ligand_charge
                 && a.multiplicity == b.multiplicity
                 && a.method.matches(&b.method)
@@ -213,6 +221,11 @@ impl Report {
         let (Some(current), Some(other)) = (self.barrier(), reference.barrier()) else {
             return Err(io::Error::other("Both paths need checked endpoints."));
         };
+
+        validate(
+            self.endpoint_graphs() == reference.endpoint_graphs(),
+            "The observed endpoint connectivity differs from the reference.",
+        )?;
 
         Ok(current - other)
     }
@@ -535,18 +548,23 @@ impl Workflow<'_> {
         )?;
 
         let xyz = if index == 1 {
-            let profile = analysis::scan(&dir, &text, &self.model, s, &self.model.distances(x))?;
+            let profile = analysis::scan(&dir, &text, &self.model, s, x)?;
             r.energies = profile.energies;
             validate(
                 (r.energies.last().unwrap() - energy).abs() < 1e-5,
                 "Last scan point disagrees with the output.",
             )?;
             r.scan_dir = Some(dir.clone());
-            if let Some(j) = profile.jump
+            r.observations.changes.extend(profile.observations.changes);
+            r.observations.jumps = profile.observations.jumps;
+            if let Some(j) = r.observations.jumps.first()
                 && self.manifest.frame.is_none()
             {
                 return Err(io::Error::other(format!(
-                    "Unconstrained distance jumped over 1 Å at frame {j}. Review the scan and select a frame."
+                    "Frame {} · {} changed by {:.2} Å. Review observed changes before selecting a frame.",
+                    j.frame,
+                    r.pair_label(j.pair),
+                    (j.after - j.before).abs()
                 )));
             }
 
@@ -600,6 +618,17 @@ impl Workflow<'_> {
             distances: self.model.distances(&result),
             product: None,
         });
+
+        if index != 1 {
+            connectivity::Tracker::default().observe(
+                &self.model,
+                &self.model.atoms,
+                &result,
+                index,
+                None,
+                &mut r.observations,
+            );
+        }
 
         match index {
             0 => validate(
@@ -751,7 +780,10 @@ pub(crate) fn run(
     control.set_directory(&root);
     progress.begin(&manifest, until);
 
-    let model = Model::build(&qc::load(&root)?, &manifest.settings)?;
+    let inputs = qc::load(&root)?;
+    let model = Model::build(&inputs, &manifest.settings)?;
+    let atom_labels = connectivity::labels(&inputs, manifest.settings.water);
+    drop(inputs);
     let ff: Option<Arc<str>> = if manifest.settings.water {
         None
     } else {
@@ -778,6 +810,10 @@ pub(crate) fn run(
         next: 0,
         mode: None,
         pairs: model.pairs.clone(),
+        rule_pairs: model.rule_pairs.clone(),
+        observations: Observations::default(),
+        atom_labels,
+        elements: model.atoms.iter().map(|a| a.0).collect(),
         mm_charge,
         scan_dir: None,
     };

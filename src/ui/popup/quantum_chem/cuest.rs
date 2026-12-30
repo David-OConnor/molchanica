@@ -13,7 +13,9 @@ use super::{
 };
 use crate::{
     quantum_chem::{
-        cuest::{GRADIENT, LAST, MOLDEN, OPTIMIZED, OUTPUT, Params, TRAJECTORY, Task},
+        cuest::{
+            GRADIENT, HESSIAN, LAST, MODES, MOLDEN, OPTIMIZED, OUTPUT, Params, TRAJECTORY, Task,
+        },
         input_geometry::geometry_elements,
         runs::SavedInput,
     },
@@ -85,6 +87,15 @@ impl Form {
                 ui.weak("Requires NVIDIA cuEST 0.3.");
                 ui.add_space(6.0);
                 settings_ui(p, ui);
+                if p.task.hessian() && info.atom_count > 0 {
+                    let count = 6 * info.atom_count;
+                    ui.weak(format!("{count} displaced gradient calculations on GPU 0."));
+                    if p.task == Task::Frequencies {
+                        ui.weak("Use an optimized geometry or select Optimize, then frequencies.");
+                    } else if p.task == Task::OptimizeFrequencies {
+                        ui.weak("Frequencies run only after geometry convergence.");
+                    }
+                }
                 ui.add_space(6.0);
 
                 molecule_heading("cuest", &info, ui, |ui| {
@@ -176,10 +187,17 @@ fn settings_ui(params: &mut Params, ui: &mut Ui) {
             ui,
             "cuest_task",
             &mut params.task,
-            &[Task::SinglePoint, Task::Gradient, Task::Optimize],
+            &[
+                Task::SinglePoint,
+                Task::Gradient,
+                Task::Optimize,
+                Task::Hessian,
+                Task::Frequencies,
+                Task::OptimizeFrequencies,
+            ],
             Task::name,
         );
-        if params.task == Task::Optimize {
+        if params.task.optimizes() {
             let opt = &mut params.optimization;
             ui.label("Max geometry steps");
             ui.add(DragValue::new(&mut opt.max_steps).range(1..=2000));
@@ -195,6 +213,38 @@ fn settings_ui(params: &mut Params, ui: &mut Ui) {
                     .suffix(" Eh/bohr"),
             );
             ui.end_row();
+        }
+
+        if params.task.hessian() {
+            let options = &mut params.frequencies;
+            ui.label("Displacement").on_hover_text(
+                "Central differences of analytic gradients. Use a fine DFT grid for soft modes.",
+            );
+            ui.add(
+                DragValue::new(&mut options.step_bohr)
+                    .range(0.00001..=0.1)
+                    .speed(0.0001)
+                    .max_decimals(6)
+                    .suffix(" bohr"),
+            );
+            ui.end_row();
+
+            if params.task.frequencies() {
+                ui.label("Temperature").on_hover_text("Ideal-gas thermochemistry at 1 atm.");
+                ui.add(
+                    DragValue::new(&mut options.temperature_k)
+                        .range(0.01..=10000.)
+                        .speed(0.5)
+                        .suffix(" K"),
+                );
+                ui.end_row();
+
+                ui.label("Symmetry number").on_hover_text(
+                    "Rotational symmetry number for entropy, e.g. 2 for water and 12 for benzene.",
+                );
+                ui.add(DragValue::new(&mut options.symmetry_number).range(1..=u32::MAX));
+                ui.end_row();
+            }
         }
 
         ui.label("Method");
@@ -217,7 +267,7 @@ fn settings_ui(params: &mut Params, ui: &mut Ui) {
         if let Some(label) = settings.method.correction() {
             ui.label("Corrections");
             ui.label(label).on_hover_text(
-                "D3 and gCP use libs-dftd3.so. D4 uses libdftd4.so. Each correction is evaluated once.",
+                "D3 and gCP use libs-dftd3.so. D4 uses libdftd4.so. Each correction is evaluated once per geometry.",
             );
             ui.end_row();
         }
@@ -370,6 +420,8 @@ pub(in crate::ui::popup) fn output_name(path: &Path) -> Option<&'static str> {
         "pauli_job.json" => Some("Pauli Effect input"),
         "pauli.log" => Some("Pauli Effect progress"),
         GRADIENT => Some("Cartesian energy gradient (Eh/bohr)"),
+        HESSIAN => Some("Cartesian Hessian (Eh/bohr², CSV)"),
+        MODES => Some("Hessian, vibrational modes and IR intensities"),
         OPTIMIZED => Some("Optimized geometry (XYZ)"),
         LAST => Some("Last geometry, unconverged (XYZ)"),
         TRAJECTORY => Some("Optimization trajectory (XYZ)"),
@@ -386,6 +438,31 @@ pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, u
         } else {
             ui.colored_label(COLOR_AMBER, format!("Step limit reached ({steps}). Geometry did not converge. Last coordinates saved in last.xyz."));
         }
+    }
+
+    if let (Some(step), Some(asymmetry)) = (
+        details["hessian_step_bohr"].as_f64(),
+        details["hessian_max_asymmetry"].as_f64(),
+    ) {
+        ui.label(format!(
+            "Hessian · {} displacements · ±{step} bohr · max asymmetry {asymmetry:.2e} Eh/bohr²",
+            details["displacements"]
+        ))
+        .on_hover_text("Largest difference between transposed entries before symmetrization. CSV rows and columns follow atom order, x, y, z.");
+    }
+    if let (Some(t), Some(zpe), Some(g)) = (
+        details["temperature_k"].as_f64(),
+        details["zpe_hartree"].as_f64(),
+        details["gibbs_qrrho_hartree"].as_f64(),
+    ) {
+        ui.label(format!(
+            "Ideal gas · {t} K · 1 atm · symmetry number {} · real modes only",
+            details["symmetry_number"]
+        ));
+        ui.label(format!("ZPE {zpe:.8} Eh · Gibbs (quasi-RRHO) {g:.10} Eh"))
+            .on_hover_text(
+                "The summary shows the standard rigid-rotor harmonic-oscillator result.",
+            );
     }
 
     if let Some(rows) = details["gradient_hartree_per_bohr"].as_array() {
@@ -455,7 +532,9 @@ pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, u
     }
 
     if let Some(seconds) = details["elapsed_seconds"].as_f64() {
-        let stage = if details["optimization_steps"].is_number() {
+        let stage = if details["hessian_step_bohr"].is_number() {
+            "reference SCF"
+        } else if details["optimization_steps"].is_number() {
             "final SCF"
         } else {
             "SCF"
@@ -472,7 +551,7 @@ pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, u
             timing.push_str(&format!(" · Grid XC {xc:.3} s"));
         }
         ui.label(timing)
-            .on_hover_text("Wall time for the last SCF calculation. Excludes plan setup.");
+            .on_hover_text("Wall time for the reported geometry only. Excludes plan setup.");
     }
 
     if let Ok([x, y, z]) = serde_json::from_value::<[f64; 3]>(details["dipole_xyz_debye"].clone()) {

@@ -6,7 +6,7 @@ use bio_files::Xyz;
 use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::{MolType, MoleculeGeneric, common::MolVisibility};
 
-use super::{Report, product_molecules};
+use super::{Report, connected_molecules};
 use crate::{
     cam::{MolCameraTarget, move_cam_to_target_front},
     drawing::MoleculeView,
@@ -25,11 +25,50 @@ pub(super) fn export_dialog(label: &str) -> FileDialog {
     dialog
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Structure {
+    Stage(usize),
+    Frame(usize),
+}
+
+impl Structure {
+    fn bonds(self, r: &Report) -> Option<Vec<[usize; 2]>> {
+        let mut edges = r.signature.bonds.clone();
+        let mut update = |stage, frame| {
+            for (edge, forming) in r.stage_changes(stage, frame) {
+                if forming {
+                    edges.push(edge);
+                } else {
+                    edges.retain(|p| *p != edge);
+                }
+            }
+        };
+
+        match self {
+            Self::Stage(2) => return None,
+            Self::Frame(_) | Self::Stage(1) => {
+                let frame = match self {
+                    Self::Frame(n) => n,
+                    _ => r.frame?,
+                };
+
+                update(0, None);
+                update(1, Some(frame));
+            }
+            Self::Stage(index) => update(index, None),
+        }
+        edges.sort_unstable();
+        edges.dedup();
+
+        (edges != r.signature.bonds).then_some(edges)
+    }
+}
+
 fn molecules(
     state: &State,
     r: &Report,
     path: &Path,
-    product: bool,
+    structure: Structure,
     label: &str,
 ) -> io::Result<Vec<qc::Source>> {
     let mut sources = qmmm::load_from(
@@ -38,7 +77,7 @@ fn molecules(
         &r.root,
         qmmm::Templates::Saved(r.signature.ligands.len() + usize::from(!r.settings.water)),
     )?;
-    if product {
+    if let Some(edges) = structure.bonds(r) {
         let mut xyz = Xyz::load(path)?;
         let count = r.signature.ligands.iter().map(Vec::len).sum::<usize>();
         let start = xyz
@@ -47,18 +86,15 @@ fn molecules(
             .checked_sub(count)
             .ok_or_else(|| io::Error::other("Missing ligand atoms."))?;
         xyz.atoms.drain(..start);
-        let mut edges = r.signature.bonds.clone();
-        for (&[a, b], c) in r.pairs.iter().zip(&r.settings.changes) {
-            let edge = [a - start, b - start];
-            if c.forming {
-                edges.push(edge);
-            } else {
-                edges.retain(|p| *p != edge);
+        let prefix = match structure {
+            Structure::Stage(i) if r.points[i].as_ref().and_then(|p| p.product) == Some(true) => {
+                "Product"
             }
-        }
+            _ => "Fragment",
+        };
 
         sources.truncate(usize::from(!r.settings.water));
-        for mut mol in product_molecules(xyz, &edges) {
+        for mut mol in connected_molecules(xyz, &edges, prefix) {
             mol.update_characterization();
             sources.push(qc::Source {
                 indices: (0..mol.common.atoms.len()).collect(),
@@ -100,11 +136,11 @@ pub(super) fn view(
     updates: &mut EngineUpdates,
     r: &Report,
     path: &Path,
-    product: bool,
+    structure: Structure,
     label: &str,
 ) -> io::Result<()> {
     let first = state.ligands.len();
-    for src in molecules(state, r, path, product, label)? {
+    for src in molecules(state, r, path, structure, label)? {
         if let Some(params) = src.parameters {
             state
                 .mol_specific_params
@@ -131,7 +167,7 @@ pub(super) fn save(
         .as_ref()
         .ok_or_else(|| io::Error::other("Missing stage geometry."))?;
     let mut state = State::default();
-    let sources = molecules(&state, r, &point.xyz, point.product == Some(true), label)?;
+    let sources = molecules(&state, r, &point.xyz, Structure::Stage(index), label)?;
     for src in sources {
         if let Some(params) = src.parameters {
             state

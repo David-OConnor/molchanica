@@ -1,6 +1,6 @@
 //! Matches a NEB product's atoms to the reactant's. ORCA pairs the ends by row, so each product
 //! row must be the same atom as the reactant row. The best order forms or breaks the fewest bonds;
-//! ties go to the order that moves atoms least.
+//! keep the local orientation of equivalent hydrogens before minimizing displacement.
 
 use std::{
     cmp::Reverse,
@@ -11,19 +11,16 @@ use std::{
 use lin_alg::f64::{Quaternion, Vec3};
 use na_seq::Element;
 
-use crate::superposition::fit_rotation;
+use crate::{mol_placement::neb, superposition::fit_rotation};
 
-/// Atoms within this multiple of their covalent radii's sum are bonded.
-const BOND_SCALE: f64 = 1.2;
 /// Larger structures aren't checked.
-const MAX_ATOMS: usize = 250;
+pub(crate) const MAX_ATOMS: usize = 250;
 /// Search steps per pass, before settling for the best order found.
 const MAX_NODES: usize = 300_000;
 /// Work allowed comparing tied orders: tied orders × H count³.
 const MAX_TIE_WORK: usize = 50_000_000;
 const MAX_TIED: usize = 1_000;
-/// A reorder changing no fewer bonds is suggested only if it cuts the summed squared displacement
-/// by this much, in Å².
+/// Minimum displacement gain in Å² for reordering when connectivity and H orientation tie.
 const MIN_DISPLACEMENT_GAIN: f64 = 1.;
 /// Outweighs any displacement, so each H stays on its heavy atom's match where it can.
 const PARENT_MISMATCH: f64 = 1e6;
@@ -39,8 +36,12 @@ pub struct AtomOrder {
     pub order: Vec<usize>,
     /// Bonds formed or broken with the rows as listed; `None` if their elements don't line up.
     pub listed_changes: Option<usize>,
+    /// Unchanged tetrahedral sites where the listed hydrogen order is reversed.
+    pub reversed_sites: Vec<usize>,
     /// Bonds formed or broken with `order`.
     pub changes: usize,
+    /// Reactant rows and whether the bond forms (true) or breaks (false).
+    pub edits: Vec<(usize, usize, bool)>,
     /// Whether the search finished, so no order changes fewer bonds.
     pub proven: bool,
     /// Whether the rows should be reordered.
@@ -62,14 +63,37 @@ pub fn same_atoms(a: &[Option<Element>], b: &[Option<Element>]) -> bool {
 
 /// `None` if the atoms differ, or there are too many to check.
 pub fn match_atoms(reactant: &[(Element, Vec3)], product: &[(Element, Vec3)]) -> Option<AtomOrder> {
+    match_products(reactant, product, &[])
+}
+
+/// Separate product molecules need not share a coordinate frame. Sizes are in input order.
+pub(crate) fn match_products(
+    reactant: &[(Element, Vec3)],
+    product: &[(Element, Vec3)],
+    sizes: &[usize],
+) -> Option<AtomOrder> {
     let n = reactant.len();
     let elements = |atoms: &[(Element, Vec3)]| atoms.iter().map(|a| Some(a.0)).collect::<Vec<_>>();
     if n == 0 || n > MAX_ATOMS || !same_atoms(&elements(reactant), &elements(product)) {
         return None;
     }
 
-    let r = Side::new(reactant);
-    let p = Side::new(product);
+    if (!sizes.is_empty() && (sizes.contains(&0) || sizes.iter().sum::<usize>() != n))
+        || reactant
+            .iter()
+            .chain(product)
+            .any(|(_, v)| !v.magnitude_squared().is_finite())
+    {
+        return None;
+    }
+
+    let owners: Vec<_> = sizes
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &size)| std::iter::repeat_n(i, size))
+        .collect();
+    let r = Side::new(reactant, &[]);
+    let p = Side::new(product, &owners);
     let identity: Vec<usize> = (0..n).collect();
     let listed = reactant.iter().zip(product).all(|(a, b)| a.0 == b.0);
 
@@ -97,20 +121,42 @@ pub fn match_atoms(reactant: &[(Element, Vec3)], product: &[(Element, Vec3)]) ->
     let (order, changes, displaced) = tied
         .iter()
         .map(|heavy| {
-            let map = with_hydrogens(&r, &p, heavy);
-            let changes = bond_changes(&r, &p, &map);
-            let displaced = displacement(&r, &p, &map);
+            // Fit each molecule before resolving equivalent atoms and transferring hydrogens.
+            let mut aligned = std::borrow::Cow::Borrowed(&p.posits);
+            if sizes.len() > 1 {
+                let mut targets = vec![None; n];
+                for (a, &q) in heavy.iter().enumerate() {
+                    targets[p.heavy[q]] = Some(r.posits[r.heavy[a]]);
+                }
+
+                neb::fit_parts(aligned.to_mut(), &targets, sizes);
+            }
+
+            let map = with_hydrogens(&r, &p, heavy, &aligned);
+            let changes = bond_changes(&r, &p, &map).count();
+            let displaced = displacement(&r, &aligned, &map);
 
             (map, changes, displaced)
         })
         .min_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)))?;
 
-    let listed_changes = listed.then(|| bond_changes(&r, &p, &identity));
+    let listed_changes = listed.then(|| bond_changes(&r, &p, &identity).count());
+    let reversed_sites = if listed {
+        reversed_hydrogens(&r, &p, &identity)
+            .into_iter()
+            .map(|(center, _)| center)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let reorder = match listed_changes {
         None => true,
         Some(c) if changes < c => true,
+        Some(c) if changes == c && (sizes.len() > 1 || !reversed_sites.is_empty()) => {
+            order != identity
+        }
         Some(c) if changes == c => {
-            displacement(&r, &p, &identity) - displaced > MIN_DISPLACEMENT_GAIN
+            displacement(&r, &p.posits, &identity) - displaced > MIN_DISPLACEMENT_GAIN
         }
         Some(_) => false,
     };
@@ -120,8 +166,10 @@ pub fn match_atoms(reactant: &[(Element, Vec3)], product: &[(Element, Vec3)]) ->
     };
 
     Some(AtomOrder {
+        edits: bond_changes(&r, &p, &order).collect(),
         order,
         listed_changes,
+        reversed_sites,
         changes,
         proven,
         reorder,
@@ -148,7 +196,7 @@ struct Side {
 }
 
 impl Side {
-    fn new(atoms: &[(Element, Vec3)]) -> Self {
+    fn new(atoms: &[(Element, Vec3)], owners: &[usize]) -> Self {
         let n = atoms.len();
         let posits: Vec<Vec3> = atoms.iter().map(|a| a.1).collect();
         let distance = |i: usize, j: usize| (posits[i] - posits[j]).magnitude_squared();
@@ -156,8 +204,11 @@ impl Side {
         let mut bonds = vec![false; n * n];
         for i in 0..n {
             for j in i + 1..n {
-                let cutoff =
-                    BOND_SCALE * (atoms[i].0.covalent_radius() + atoms[j].0.covalent_radius());
+                if !owners.is_empty() && owners[i] != owners[j] {
+                    continue;
+                }
+
+                let cutoff = neb::bond_cutoff(atoms[i].0, atoms[j].0);
                 if distance(i, j) < cutoff * cutoff {
                     bonds[i * n + j] = true;
                     bonds[j * n + i] = true;
@@ -204,18 +255,20 @@ impl Side {
 }
 
 /// Bonds formed or broken when each reactant atom `i` becomes product atom `map[i]`.
-fn bond_changes(r: &Side, p: &Side, map: &[usize]) -> usize {
+fn bond_changes<'a>(
+    r: &'a Side,
+    p: &'a Side,
+    map: &'a [usize],
+) -> impl Iterator<Item = (usize, usize, bool)> + 'a {
     let n = r.n;
-    let mut changes = 0;
-    for i in 0..n {
-        for j in i + 1..n {
-            if r.bonds[i * n + j] != p.bonds[map[i] * n + map[j]] {
-                changes += 1;
-            }
-        }
-    }
 
-    changes
+    (0..n).flat_map(move |i| {
+        (i + 1..n).filter_map(move |j| {
+            let formed = p.bonds[map[i] * n + map[j]];
+
+            (r.bonds[i * n + j] != formed).then_some((i, j, formed))
+        })
+    })
 }
 
 /// Chooses whether to improve the best atom mapping or collect equally good mappings.
@@ -548,7 +601,7 @@ fn visit_order(r: &Side, candidates: &[Vec<usize>]) -> Vec<usize> {
 
 /// The whole order from a heavy-atom one. Each H goes to an H on its heavy atom's match where it
 /// can, then to the nearest, once the heavy atoms are superposed.
-fn with_hydrogens(r: &Side, p: &Side, heavy_map: &[usize]) -> Vec<usize> {
+fn with_hydrogens(r: &Side, p: &Side, heavy_map: &[usize], aligned: &[Vec3]) -> Vec<usize> {
     let mut map = vec![0; r.n];
     for (a, &q) in heavy_map.iter().enumerate() {
         map[r.heavy[a]] = p.heavy[q];
@@ -560,7 +613,7 @@ fn with_hydrogens(r: &Side, p: &Side, heavy_map: &[usize]) -> Vec<usize> {
     }
 
     let mobile: Vec<Vec3> = r.heavy.iter().map(|&i| r.posits[i]).collect();
-    let target: Vec<Vec3> = heavy_map.iter().map(|&q| p.posits[p.heavy[q]]).collect();
+    let target: Vec<Vec3> = heavy_map.iter().map(|&q| aligned[p.heavy[q]]).collect();
     let fit = Fit::new(&mobile, &target);
 
     let mut cost = vec![0.; k * k];
@@ -573,19 +626,88 @@ fn with_hydrogens(r: &Side, p: &Side, heavy_map: &[usize]) -> Vec<usize> {
             } else {
                 PARENT_MISMATCH
             };
-            cost[i * k + j] = mismatch + (posit - p.posits[g]).magnitude_squared();
+            cost[i * k + j] = mismatch + (posit - aligned[g]).magnitude_squared();
         }
     }
     for (i, j) in assign(&cost, k).into_iter().enumerate() {
         map[r.hydrogens[i]] = p.hydrogens[j];
     }
 
+    // A global superposition can put a CH2 pair on opposite sides of its local plane.
+    // Of the swaps that restore the handedness, take the cheapest in the fitted frame.
+    for (_, hydrogens) in reversed_hydrogens(r, p, &map) {
+        let mut best = f64::INFINITY;
+        let mut swap = None;
+        for (index, &i) in hydrogens.iter().enumerate() {
+            for &j in &hydrogens[..index] {
+                let a = fit.apply(r.posits[i]) - fit.apply(r.posits[j]);
+                let b = aligned[map[i]] - aligned[map[j]];
+                let cost = a.dot(b);
+                if cost < best {
+                    best = cost;
+                    swap = Some((i, j));
+                }
+            }
+        }
+
+        if let Some((i, j)) = swap {
+            map.swap(i, j);
+        }
+    }
+
     map
 }
 
+/// Require the same four neighbors on both sides. Transferred H's, planar sites and
+/// genuine stereocenters with only one H are left alone.
+fn reversed_hydrogens(r: &Side, p: &Side, map: &[usize]) -> Vec<(usize, Vec<usize>)> {
+    let mut groups = Vec::new();
+    for (idx, &center) in r.heavy.iter().enumerate() {
+        if r.h_counts[idx] < 2 {
+            continue;
+        }
+
+        let bonded = |i| r.bonds[center * r.n + i];
+        if (0..r.n).any(|i| bonded(i) != p.bonds[map[center] * p.n + map[i]]) {
+            continue;
+        }
+
+        let neighbors: Vec<_> = (0..r.n).filter(|&i| bonded(i)).collect();
+        let &[a, b, c, d] = neighbors.as_slice() else {
+            continue;
+        };
+
+        let before = neb::orientation(r.posits[center], [a, b, c, d].map(|i| r.posits[i]));
+        let after = neb::orientation(
+            p.posits[map[center]],
+            [a, b, c, d].map(|i| p.posits[map[i]]),
+        );
+        if before.abs() < 0.1 || after.abs() < 0.1 || before.signum() == after.signum() {
+            continue;
+        }
+
+        let hydrogens = r
+            .hydrogens
+            .iter()
+            .copied()
+            .filter(|&i| bonded(i))
+            .collect::<Vec<_>>();
+        if hydrogens.iter().any(|&h| {
+            (0..r.n)
+                .any(|i| i != center && (r.bonds[h * r.n + i] || p.bonds[map[h] * p.n + map[i]]))
+        }) {
+            continue;
+        }
+
+        groups.push((center, hydrogens));
+    }
+
+    groups
+}
+
 /// Summed squared distance between paired atoms once superposed, in Å².
-fn displacement(r: &Side, p: &Side, map: &[usize]) -> f64 {
-    let target: Vec<Vec3> = map.iter().map(|&j| p.posits[j]).collect();
+fn displacement(r: &Side, aligned: &[Vec3], map: &[usize]) -> f64 {
+    let target: Vec<Vec3> = map.iter().map(|&j| aligned[j]).collect();
     let fit = Fit::new(&r.posits, &target);
 
     r.posits

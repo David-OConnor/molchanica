@@ -53,7 +53,7 @@ pub(in crate::ui::popup) struct MolSummary {
 pub(in crate::ui::popup) struct GeometrySources {
     pub active: Option<MolSummary>,
     pub proteins: Vec<String>,
-    pub ligands: Vec<String>,
+    pub ligands: Vec<MolSummary>,
     /// Every molecule selected for MD, together.
     pub md: Option<MolSummary>,
 }
@@ -386,7 +386,7 @@ pub(in crate::ui::popup) fn geometry_buttons(
             for (pi, protein) in sources.proteins.iter().enumerate() {
                 ui.menu_button(protein, |ui| {
                     for (li, ligand) in sources.ligands.iter().enumerate() {
-                        if ui.button(ligand).clicked() {
+                        if ui.button(&ligand.name).clicked() {
                             use_geometry = Some(GeometryFrom::ProteinLigand(pi, li));
                             ui.close();
                         }

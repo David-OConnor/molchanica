@@ -1,3 +1,4 @@
+mod connectivity;
 mod energies;
 mod poses;
 
@@ -54,7 +55,7 @@ impl Window {
     ) -> Option<Request> {
         let r = self.report.as_deref()?;
         let mut request = None;
-        let mut load: Option<(PathBuf, bool, String)> = None;
+        let mut load: Option<(PathBuf, poses::Structure, String)> = None;
         let mut reuse = false;
         let mut pin = false;
 
@@ -130,7 +131,7 @@ impl Window {
                     .on_hover_text("Add copies and focus on the ligands. The TS view retains the reactant bonds.")
                     .clicked()
                 {
-                    load = Some((ts.xyz.clone(), false, stage_name(r, 2)));
+                    load = Some((ts.xyz.clone(), poses::Structure::Stage(2), stage_name(r, 2)));
                 }
                 if ui
                     .button("Save TS project…")
@@ -266,6 +267,10 @@ impl Window {
                 .y_axis_label("kcal/mol")
                 .show(ui, |plot| {
                     plot.line(Line::new("Scan", profile));
+                    plot.vline(
+                        egui_plot::VLine::new("Selected frame", self.frame as f64)
+                            .color(COLOR_ACTION),
+                    );
                     if let Some(ts) = &r.points[2]
                         && r.mode.is_some()
                     {
@@ -289,7 +294,7 @@ impl Window {
                 {
                     load = Some((
                         dir.join(format!("input.{:03}.xyz", self.frame)),
-                        false,
+                        poses::Structure::Frame(self.frame),
                         format!("Scan #{}", self.frame),
                     ));
                 }
@@ -328,6 +333,8 @@ impl Window {
             }
         }
 
+        connectivity::show(ui, r, &mut self.frame);
+
         ui.add_space(ROW_SPACING);
         ui.strong("Structures and ORCA calculations");
         if r.ends().is_some() {
@@ -340,15 +347,14 @@ impl Window {
             .settings
             .changes
             .iter()
-            .map(|c| {
-                let [a, b] = c
-                    .pair
-                    .map(|site| format!("{}·{}", site.ligand + 1, site.serial));
+            .zip(&r.pairs)
+            .map(|(c, &pair)| {
+                let action = if c.forming { "Form" } else { "Break" };
 
-                format!("{} {a}–{b}", if c.forming { "Form" } else { "Break" })
+                format!("{action} {}", r.pair_label(pair))
             })
             .collect::<Vec<_>>();
-        ui.label(format!("Distances in Å   {}", labels.join("   /   ")));
+        ui.label(format!("Scan distances in Å   {}", labels.join("   /   ")));
         Grid::new("pocket_stations").striped(true).show(ui, |ui| {
             ui.strong("Stage");
             ui.strong("kcal/mol");
@@ -381,7 +387,7 @@ impl Window {
                         )
                         .clicked()
                     {
-                        load = Some((point.xyz.clone(), point.product == Some(true), name.clone()));
+                        load = Some((point.xyz.clone(), poses::Structure::Stage(i), name.clone()));
                     }
                     if ui
                         .small_button("Save project…")
@@ -440,10 +446,12 @@ impl Window {
             });
         });
 
-        if let Some((path, product, label)) = load {
-            self.message = match poses::view(state, scene, updates, r, &path, product, &label) {
+        if let Some((path, structure, label)) = load {
+            self.message = match poses::view(state, scene, updates, r, &path, structure, &label) {
                 Ok(()) => {
-                    format!("Added {label} copies to the scene. Check bond orders before reuse.")
+                    format!(
+                        "Added {label} copies. Fragments may be renumbered. Check bond orders before reuse."
+                    )
                 }
                 Err(e) => e.to_string(),
             };
@@ -494,6 +502,12 @@ impl Window {
 
             self.use_scene();
             self.changes = settings.changes.drain(..).map(Into::into).collect();
+            self.changes.extend(
+                settings
+                    .connectivity
+                    .drain(..)
+                    .map(super::ChangeDraft::from),
+            );
             self.settings = settings;
             self.manual_electronic = super::ManualFields {
                 reactants: true,
@@ -507,7 +521,7 @@ impl Window {
 }
 
 // Keep the mapped graph even when the XYZ reader cannot assign a bond order.
-pub(super) fn product_molecules(xyz: Xyz, edges: &[[usize; 2]]) -> Vec<MoleculeSmall> {
+fn connected_molecules(xyz: Xyz, edges: &[[usize; 2]], prefix: &str) -> Vec<MoleculeSmall> {
     let count = xyz.atoms.len();
     let mut groups: Vec<_> = (0..count).collect();
     for &[a, b] in edges {
@@ -549,7 +563,7 @@ pub(super) fn product_molecules(xyz: Xyz, edges: &[[usize; 2]]) -> Vec<MoleculeS
             bonds.push(bond);
         }
 
-        let name = format!("Product {} (ORCA)", products.len() + 1);
+        let name = format!("{prefix} {} (ORCA)", products.len() + 1);
         let mut product = MoleculeSmall::new(
             name.clone(),
             atoms.iter().map(Into::into).collect(),
