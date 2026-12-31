@@ -420,7 +420,9 @@ fn rerun_energy(
         ));
     }
 
-    let saved = crate::project::MdInputs::load(&dir.join(crate::project::MD_INPUTS_FILE))?;
+    let path = crate::project::MdInputs::path(dir)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Missing saved MD inputs"))?;
+    let saved = crate::project::MdInputs::load(&path)?;
     let geometry = bio_files::Xyz::load(&dir.join("geometry.xyz"))?;
     state
         .select_force_field(saved.config.ff_family)

@@ -238,6 +238,7 @@ pub(crate) struct Dialog {
     source: Object,
     source_key: String,
     reference: Option<Target>,
+    restraints: pocket::Restraints,
     panel: Panel,
     before: Option<Panel>,
 }
@@ -248,6 +249,7 @@ impl Dialog {
             source,
             source_key,
             reference,
+            restraints: Default::default(),
             panel: Panel {
                 expanded: true,
                 ..Default::default()
@@ -311,7 +313,7 @@ impl Dialog {
         }
 
         pocket::validate_mobile(m)?;
-        let (positions, new) = field.arrange(m, &old, pocket::Guide::Current)?;
+        let (positions, new) = field.arrange(m, &old, pocket::Guide::Current, &self.restraints)?;
         let mut panel = Panel {
             note: format!(
                 "{} Undo restores the previous pose.",
@@ -465,12 +467,14 @@ pub(super) fn after_move(
     updates: &mut EngineUpdates,
     source: Object,
     target: &Target,
+    restraints: pocket::Restraints,
 ) {
     let Some(mol) = state.active_mol() else {
         return;
     };
 
     let mut dialog = Dialog::new(source, object_key(&mol), Some(target.clone()));
+    dialog.restraints = restraints;
     if let Err(error) = dialog.check(state, scene, redraw, updates, true) {
         dialog.panel.error = error;
     }
@@ -516,6 +520,13 @@ pub(super) fn show(
 
             if let Some(t) = &dialog.reference {
                 ui.label(format!("Excluded fitting reference · {}", t.label));
+            }
+
+            if !dialog.restraints.fixed.is_empty() {
+                ui.label(format!(
+                    "Keeping {} fitted atoms fixed.",
+                    dialog.restraints.fixed.len()
+                ));
             }
 
             let ready = can_edit(state) && dialog.panel.total > 0;

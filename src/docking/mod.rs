@@ -7,7 +7,6 @@ use std::{
     time::Instant,
 };
 
-use bincode::{Decode, Encode};
 use bio_files::md_params::ForceFieldParams;
 use dynamics::{
     ComputationDevice, FfMolType, HydrogenConstraint, MdConfig, MdState, MolDynamics, ParamError,
@@ -29,7 +28,7 @@ use crate::{
 //     pub dihedral_angle: f64,
 // }
 
-#[derive(Debug, Clone, PartialEq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 /// Area IVO the docking site.
 pub struct DockingSite {
     pub site_center: Vec3,

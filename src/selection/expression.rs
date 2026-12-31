@@ -14,7 +14,9 @@ use crate::{
     state::State,
 };
 
-#[derive(Clone, Debug, PartialEq, bincode::Encode, bincode::Decode)]
+#[derive(
+    Clone, Debug, PartialEq, bincode::Encode, bincode::Decode, serde::Serialize, serde::Deserialize,
+)]
 pub struct NamedSelection {
     pub name: String,
     pub expression: String,

@@ -9,7 +9,9 @@ use mol_defs::molecules::MolGenericRef;
 
 use crate::{inspection::AtomRef, selection::expression, state::State};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Encode, Decode)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize,
+)]
 pub enum LabelFormat {
     #[default]
     Residue,
@@ -36,7 +38,7 @@ impl LabelFormat {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub struct SelectionLabel {
     pub atoms: Vec<AtomRef>,
     pub text: String,
@@ -57,7 +59,7 @@ impl SelectionLabel {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub struct Slab {
     pub enabled: bool,
     pub anchor: Vec3,

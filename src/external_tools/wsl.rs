@@ -9,11 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bincode::{Decode, Encode};
-
 use super::{RunControl, Tool, process};
 
-#[derive(Clone, Debug, Default, PartialEq, Encode, Decode)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub(crate) struct Settings {
     pub orca: bool,
     pub distro: String,

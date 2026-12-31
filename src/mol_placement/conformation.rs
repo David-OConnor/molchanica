@@ -22,7 +22,7 @@ fn single(bond: &Bond) -> bool {
 }
 
 /// Flood the moving component without crossing either end of the axis.
-fn branch(adj: &[Vec<usize>], start: usize, axis: [usize; 2]) -> Vec<usize> {
+pub(super) fn branch(adj: &[Vec<usize>], start: usize, axis: [usize; 2]) -> Vec<usize> {
     let mut seen = vec![false; adj.len()];
     seen[axis[0]] = true;
     seen[axis[1]] = true;
@@ -352,7 +352,7 @@ fn relieve_contacts(mol: &MoleculeCommon, positions: &mut Vec<Vec3>, hinges: &[H
     pairs.is_empty()
 }
 
-fn superpose(positions: &mut [Vec3], indices: &[usize], target: &[Vec3]) -> f64 {
+pub(super) fn superpose(positions: &mut [Vec3], indices: &[usize], target: &[Vec3]) -> f64 {
     let mobile = indices.iter().map(|&i| positions[i]).collect::<Vec<_>>();
     let rigid = RigidFit::new(&mobile, target);
     for p in positions.iter_mut() {

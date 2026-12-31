@@ -1,20 +1,31 @@
+//! This module defines the format of the `.mcproj` file format. It uses the same header-and-packet-based
+//! file wrapper as the molchanica state/preferences; those use the `.mca` extension, and are defined in
+//! the `prefs` module. This project module is related to the packets used to store projects: e.g. the set of
+//! molecules, sequences, wave functions, orbitals etc loaded.
+//!
 //! A set of molecules opened, and state associated them. These represent a multiple-molecule
 //! session which can be saved and restored. Retains all molecule conformations, settings, etc.
 
 pub(crate) mod experiment;
+mod format;
+mod frame;
+mod md;
 pub(crate) mod qc;
 
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{self, Read, Write},
+    io::{self, Seek, Write},
     path::{Path, PathBuf},
 };
 
-use bincode::{Decode, Encode, impl_borrow_decode};
+pub(crate) use md::{
+    MD_MOLECULE_SET_FILE, MdInputs, load_md_mol_set, save_md_inputs, save_md_mol_set,
+};
+
+use bincode::{Decode, impl_borrow_decode};
 use bio_files::{BackboneSS, BondType, DensityMap, ResidueEnd, ResidueType, SecondaryStructure};
 use dynamics::{SimBox, params::amber::complete_c_termini, snapshot::Snapshot};
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use graphics::{EngineUpdates, EntityUpdate, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::{
@@ -48,21 +59,6 @@ use crate::{
     util::{RedrawFlags, close_mol},
 };
 
-const MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x02";
-const LEGACY_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x01";
-const VOLUME_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x03";
-const DENSITY_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x04";
-const ORBITAL_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x05";
-/// Adds volume and wavefunction display names.
-const NAMED_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x06";
-/// Adds the project name and sidebar molecule order.
-const META_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x07";
-/// Adds active-site residues.
-const ACTIVE_SITE_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x08";
-const CONFORMER_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x09";
-const TOPOLOGY_PICKER_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x0a";
-const SURFACE_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x0b";
-const EXPERIMENT_MAGIC: &[u8] = b"MOLCHANICA-PROJECT\0\x0c";
 const TOPOLOGY_KIND: u8 = 6;
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -90,8 +86,7 @@ impl Project {
     }
 }
 
-/// Follows the other sections, in `META_MAGIC` and later files.
-#[derive(Encode, Decode)]
+#[derive(Default, Decode, Serialize, Deserialize)]
 struct SavedMeta {
     name: String,
     /// Sidebar order: (kind byte, index within that kind).
@@ -136,10 +131,11 @@ impl Drop for Temporary {
     }
 }
 
-#[derive(Encode, Decode)]
+#[derive(Decode, Serialize, Deserialize)]
 struct SavedAtom {
     serial: u32,
     role: Option<u8>,
+    #[serde(with = "format::coordinate")]
     position: Vec3,
     element: String,
     name: Option<(u8, String)>,
@@ -153,7 +149,7 @@ struct SavedAtom {
     alternate: Option<String>,
 }
 
-// Keep the old tuple layout for bonds without a fractional order.
+#[derive(Serialize, Deserialize)]
 struct SavedBond {
     a: usize,
     b: usize,
@@ -162,20 +158,7 @@ struct SavedBond {
     order: Option<f32>,
 }
 
-impl Encode for SavedBond {
-    fn encode<E: bincode::enc::Encoder>(
-        &self,
-        encoder: &mut E,
-    ) -> Result<(), bincode::error::EncodeError> {
-        (self.a, self.b, self.kind, self.backbone).encode(encoder)?;
-        if self.kind == BondType::NonInteger as u8 {
-            self.order.unwrap_or(1.).encode(encoder)?;
-        }
-
-        Ok(())
-    }
-}
-
+// Legacy bonds only include an order for fractional bonds.
 impl<Context> Decode<Context> for SavedBond {
     fn decode<D: bincode::de::Decoder<Context = Context>>(
         decoder: &mut D,
@@ -199,13 +182,14 @@ impl<Context> Decode<Context> for SavedBond {
 
 impl_borrow_decode!(SavedBond);
 
-#[derive(Encode, Decode)]
+#[derive(Decode, Serialize, Deserialize)]
 struct Common {
     ident: String,
     name: Option<String>,
     path: Option<PathBuf>,
     filename: String,
     atoms: Vec<SavedAtom>,
+    #[serde(with = "format::positions")]
     positions: Vec<Vec3>,
     bonds: Vec<SavedBond>,
     metadata: HashMap<String, String>,
@@ -425,7 +409,7 @@ fn finite(p: Vec3) -> bool {
     p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
 }
 
-#[derive(Encode, Decode, Deserialize, Serialize)]
+#[derive(Decode, Deserialize, Serialize)]
 pub(crate) struct SavedResidue {
     serial: u32,
     name: String,
@@ -494,7 +478,7 @@ impl SavedResidue {
     }
 }
 
-#[derive(Encode, Decode)]
+#[derive(Decode, Serialize, Deserialize)]
 struct SavedChain {
     id: String,
     residues: Vec<usize>,
@@ -502,7 +486,7 @@ struct SavedChain {
     visible: bool,
 }
 
-#[derive(Encode, Decode)]
+#[derive(Decode, Serialize, Deserialize)]
 struct LegacyDensity {
     map: Option<Vec<u8>>,
     points: Option<Vec<(Vec3, f64)>>,
@@ -547,10 +531,11 @@ impl LegacyDensity {
     }
 }
 
-#[derive(Encode, Decode)]
+#[derive(Decode, Serialize, Deserialize)]
 struct SavedDensityMap<Grid> {
     name: String,
     path: Option<PathBuf>,
+    #[serde(with = "serde_bytes")]
     map: Vec<u8>,
     grid: Grid,
     display: DensityDisplay,
@@ -602,7 +587,7 @@ struct RestoredMols {
     pockets: Vec<Pocket>,
 }
 
-#[derive(Encode, Decode)]
+#[derive(Decode, Serialize, Deserialize)]
 struct Molecule {
     pharmacophore: Option<SavedPharmacophore>,
     parameterized: (bool, bool),
@@ -886,7 +871,7 @@ fn kind_from(kind: u8) -> io::Result<MolType> {
     }
 }
 
-#[derive(Encode, Decode)]
+#[derive(Decode, Serialize, Deserialize)]
 struct SavedPharmacophore {
     name: String,
     ident: String,
@@ -895,7 +880,7 @@ struct SavedPharmacophore {
     pocket: Option<Common>,
 }
 
-#[derive(Encode, Decode)]
+#[derive(Decode, Serialize, Deserialize)]
 struct SavedPharmacophoreFeature {
     kind: u8,
     position: Vec3,
@@ -998,7 +983,7 @@ impl SavedPharmacophore {
     }
 }
 
-#[derive(Encode, Decode)]
+#[derive(Decode)]
 struct Frame {
     time: f64,
     positions: Vec<lin_alg::f32::Vec3>,
@@ -1027,13 +1012,19 @@ impl Frame {
             || self
                 .positions
                 .iter()
+                .chain(self.velocities.iter().flatten())
                 .chain(self.water.iter().flatten())
                 .any(|p| !finite((*p).into()))
+            || self
+                .velocities
+                .as_ref()
+                .is_some_and(|v| v.len() != self.positions.len())
             || self.water[0].len() != self.water[1].len()
             || self.water[0].len() != self.water[2].len()
         {
             return Err(invalid("Invalid trajectory frame"));
         }
+
         let [water_o_posits, water_h0_posits, water_h1_posits] = self.water;
 
         Ok(Snapshot {
@@ -1049,7 +1040,7 @@ impl Frame {
     }
 }
 
-#[derive(Encode, Decode)]
+#[derive(Decode, Serialize, Deserialize)]
 struct MolSet {
     name: String,
     mols: Vec<(u8, Common, (usize, usize))>,
@@ -1098,214 +1089,14 @@ impl MolSet {
     }
 }
 
-pub(crate) const MD_MOLECULE_SET_FILE: &str = "molecules.mcmd";
-const MD_MOL_SET_MAGIC: &[u8] = b"MCMS1";
-
-pub(crate) fn save_md_mol_set(path: &Path, set: &ViewerMolSet) -> io::Result<()> {
-    let bytes = bincode::encode_to_vec(MolSet::capture(set), bincode::config::standard())
-        .map_err(invalid)?;
-    let mut file = fs::File::create(path)?;
-    file.write_all(MD_MOL_SET_MAGIC)?;
-    file.write_all(&bytes)
-}
-
-pub(crate) fn load_md_mol_set(path: &Path) -> io::Result<ViewerMolSet> {
-    let bytes = fs::read(path)?;
-    let payload = bytes
-        .strip_prefix(MD_MOL_SET_MAGIC)
-        .ok_or_else(|| invalid("Invalid MD molecule set"))?;
-    let (set, consumed): (MolSet, usize) = bincode::decode_from_slice(
-        payload,
-        bincode::config::standard().with_limit::<{ 256 << 20 }>(),
-    )
-    .map_err(invalid)?;
-    if consumed != payload.len() {
-        return Err(invalid("Unexpected data in MD molecule set"));
-    }
-
-    set.restore()
-}
-
-pub(crate) const MD_INPUTS_FILE: &str = "molchanica-md.bin";
-const MD_INPUTS_MAGIC: &[u8] = b"MCMD1";
-
-#[derive(Encode, Decode)]
-struct SavedMdInputs {
-    config: dynamics::MdConfig,
-    molecules: Vec<Molecule>,
-    viewer: MolSet,
-    parameters: Vec<(String, String)>,
-    peptide_only_near_ligs: bool,
-    peptide_static: bool,
-    alchemical: Option<f64>,
-    gfnff: Option<(Option<f64>, Option<String>)>,
-}
-
-pub(crate) struct MdInputs {
-    pub config: dynamics::MdConfig,
-    pub viewer: ViewerMolSet,
-    mols: RestoredMols,
-    parameters: HashMap<String, bio_files::md_params::ForceFieldParams>,
-    peptide_only_near_ligs: bool,
-    peptide_static: bool,
-    alchemical: Option<f64>,
-    gfnff: Option<(Option<f64>, Option<String>)>,
-}
-
-pub(crate) fn save_md_inputs(
-    state: &State,
-    set: &ViewerMolSet,
-    config: &dynamics::MdConfig,
-    dir: &Path,
-) -> io::Result<()> {
-    let mut molecules = Vec::new();
-    let mut parameters = Vec::new();
-    for (_, _, mol) in expression::objects(state) {
-        let common = mol.common();
-        if common.selected_for_md.is_none() || mol.mol_type() == MolType::Pocket {
-            continue;
-        }
-        if let Some(params) = state.mol_specific_params.get(&common.ident) {
-            let file = Temporary::new("dat");
-            params.save_dat(&file.0, "Molchanica MD parameters")?;
-            parameters.push((common.ident.clone(), fs::read_to_string(&file.0)?));
-        }
-        molecules.push(Molecule::capture(&mol, false));
-    }
-
-    let gfnff = state.selected_force_field().gfnff();
-    if let Some(path) = gfnff.and_then(|set| set.parameter_file.as_ref()) {
-        fs::copy(path, dir.join(".param_gfnff.xtb"))?;
-    }
-    let saved = SavedMdInputs {
-        config: config.clone(),
-        molecules,
-        viewer: MolSet::capture(set),
-        parameters,
-        peptide_only_near_ligs: state.ui.md.peptide_only_near_ligs,
-        peptide_static: state.ui.md.peptide_static,
-        alchemical: state
-            .ui
-            .md
-            .alchemical_enabled
-            .then_some(state.ui.md.alchemical_lambda),
-        gfnff: gfnff.map(|set| (set.total_charge, set.alpb_solvent.clone())),
-    };
-    let bytes = bincode::encode_to_vec(&saved, bincode::config::standard()).map_err(invalid)?;
-    let mut file = fs::File::create(dir.join(MD_INPUTS_FILE))?;
-    file.write_all(MD_INPUTS_MAGIC)?;
-    file.write_all(&bytes)
-}
-
-impl MdInputs {
-    pub(crate) fn load(path: &Path) -> io::Result<Self> {
-        let bytes = fs::read(path)?;
-        let bytes = bytes
-            .strip_prefix(MD_INPUTS_MAGIC)
-            .ok_or_else(|| invalid("Unsupported Molchanica MD input file"))?;
-        let (saved, used): (SavedMdInputs, usize) = bincode::decode_from_slice(
-            bytes,
-            bincode::config::standard().with_limit::<{ 256 << 20 }>(),
-        )
-        .map_err(invalid)?;
-        if used != bytes.len() {
-            return Err(invalid("Unexpected data in Molchanica MD inputs"));
-        }
-
-        let mut mols = RestoredMols::default();
-        for molecule in saved.molecules {
-            molecule.restore(&mut mols, &[])?;
-        }
-        let parameters = saved
-            .parameters
-            .into_iter()
-            .map(|(name, text)| {
-                bio_files::md_params::ForceFieldParams::from_dat(&text).map(|params| (name, params))
-            })
-            .collect::<io::Result<_>>()?;
-
-        Ok(Self {
-            config: saved.config,
-            viewer: saved.viewer.restore()?,
-            mols,
-            parameters,
-            peptide_only_near_ligs: saved.peptide_only_near_ligs,
-            peptide_static: saved.peptide_static,
-            alchemical: saved.alchemical,
-            gfnff: saved.gfnff,
-        })
-    }
-
-    pub(crate) fn apply(self, state: &mut State, dir: &Path) {
-        fn select<T>(
-            current: &mut Vec<T>,
-            saved: Vec<T>,
-            common: impl Fn(&mut T) -> &mut MoleculeCommon,
-        ) {
-            for mol in current.iter_mut() {
-                common(mol).selected_for_md = None;
-            }
-            for mut mol in saved {
-                let reference = common(&mut mol);
-                let existing = current.iter_mut().map(&common).find(|existing| {
-                    existing.selected_for_md.is_none()
-                        && existing.ident == reference.ident
-                        && existing.atom_posits == reference.atom_posits
-                        && existing
-                            .atoms
-                            .iter()
-                            .map(|a| a.element)
-                            .eq(reference.atoms.iter().map(|a| a.element))
-                });
-                if let Some(existing) = existing {
-                    existing.selected_for_md = reference.selected_for_md;
-                } else {
-                    current.push(mol);
-                }
-            }
-        }
-
-        select(&mut state.peptides, self.mols.peptides, |mol| {
-            &mut mol.common
-        });
-        select(&mut state.ligands, self.mols.ligands, |mol| &mut mol.common);
-        select(&mut state.lipids, self.mols.lipids, |mol| &mut mol.common);
-        select(&mut state.nucleic_acids, self.mols.nucleic_acids, |mol| {
-            &mut mol.common
-        });
-        state.mol_specific_params.extend(self.parameters);
-        state.ui.md.peptide_only_near_ligs = self.peptide_only_near_ligs;
-        state.ui.md.peptide_static = self.peptide_static;
-        state.ui.md.alchemical_enabled = self.alchemical.is_some();
-        if let Some(lambda) = self.alchemical {
-            state.ui.md.alchemical_lambda = lambda;
-            state.ui.md.alchemical_lambda_input = lambda.to_string();
-        }
-        if let Some((charge, solvent)) = self.gfnff
-            && let Some(set) = state
-                .force_fields
-                .params
-                .as_mut()
-                .and_then(|p| p.gfnff_mut())
-        {
-            set.total_charge = charge;
-            set.alpb_solvent = solvent;
-            let path = dir.join(".param_gfnff.xtb");
-            set.parameter_file = path.is_file().then_some(path);
-        }
-        state.force_fields.invalidate();
-        state.refresh_force_fields();
-    }
-}
-
-#[derive(Encode, Decode)]
+#[derive(Decode, Serialize, Deserialize)]
 enum SequenceResidues {
     Protein(Vec<na_seq::AminoAcid>),
     Dna(Vec<Nucleotide>),
     Rna(Vec<Nucleotide>),
 }
 
-#[derive(Encode, Decode)]
+#[derive(Decode, Serialize, Deserialize)]
 struct Feature {
     kind: String,
     label: String,
@@ -1315,7 +1106,7 @@ struct Feature {
     qualifiers: Vec<(String, String)>,
 }
 
-#[derive(Encode, Decode)]
+#[derive(Decode, Serialize, Deserialize)]
 struct SavedSequence {
     data: SequenceResidues,
     name: String,
@@ -1400,21 +1191,21 @@ impl SavedSequence {
     }
 }
 
-/// The main on-disk section. See `Project` for the open project in memory.
-#[derive(Encode, Decode)]
-struct SavedProject {
+/// Scene data shared by the packet writer and legacy reader.
+#[derive(Decode)]
+struct SavedProject<Frames = Vec<Frame>> {
     sequences: Vec<SavedSequence>,
     parameters: Vec<(String, String)>,
     molecules: Vec<Molecule>,
     camera: CamSnapshot,
     appearance: SceneState,
     scenes: Vec<CamSnapshot>,
-    frames: Vec<Frame>,
+    frames: Frames,
     mol_sets: Vec<MolSet>,
     active: Option<(u8, usize)>,
 }
 
-impl SavedProject {
+impl<Frames> SavedProject<Frames> {
     /// Selections and annotations use the molecule path as an object key.
     fn remap_objects(&mut self, paths: &HashMap<String, String>) {
         let key = |s: &mut String| {
@@ -1501,33 +1292,18 @@ pub fn save(state: &mut State, scene: &Scene, path: &Path) -> io::Result<()> {
 
 /// Write a project without switching scenes or changing recent files.
 pub(crate) fn write_snapshot(state: &State, scene: &Scene, path: &Path) -> io::Result<Project> {
-    let temporary = path.with_file_name(format!(".molchanica-{:016x}.tmp", rand::random::<u64>()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
-    let result = (|| {
-        let name = encode_snapshot(state, scene, &mut file, None)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)?;
+    let name = crate::packets::atomic_save(path, |file| encode_snapshot(state, scene, file, None))?;
 
-        Ok(Project {
-            name,
-            path: path.to_owned(),
-        })
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-
-    result
+    Ok(Project {
+        name,
+        path: path.to_owned(),
+    })
 }
 
 fn encode_snapshot(
     state: &State,
     scene: &Scene,
-    mut file: impl Write,
+    file: impl Write + Seek,
     portable: Option<&[experiment::Run]>,
 ) -> io::Result<String> {
     if state.volatile.operating_mode != OperatingMode::Primary {
@@ -1541,6 +1317,7 @@ fn encode_snapshot(
         params.save_dat(&file.0, "Molchanica project parameters")?;
         parameters.push((name.clone(), fs::read_to_string(&file.0)?));
     }
+
     let objects = expression::objects(state);
     // Per molecule saved: indices of its active-site residues.
     let active_sites: Vec<Vec<usize>> = objects.iter().map(|(_, _, m)| active_site(m)).collect();
@@ -1555,7 +1332,7 @@ fn encode_snapshot(
         camera: CamSnapshot::from_cam(&scene.camera, "Current view".into()),
         appearance: SceneState::capture(state, scene),
         scenes: state.cam_snapshots.clone(),
-        frames: viewer.snapshots.iter().map(|s| Frame::capture(s)).collect(),
+        frames: viewer.snapshots.iter().map(|s| Frame::capture(s)),
         mol_sets: viewer.mol_sets.iter().map(MolSet::capture).collect(),
         active: state.volatile.active_mol.map(|(k, i)| (kind_byte(k), i)),
     };
@@ -1595,9 +1372,6 @@ fn encode_snapshot(
         }
     }
     let runs = portable.unwrap_or(&state.experiment.runs);
-    let has_experiment = portable.is_some() || !runs.is_empty() || !originals.is_empty();
-    let cfg = bincode::config::standard();
-    let mut bytes = bincode::encode_to_vec(project, cfg).map_err(invalid)?;
     let mut volumes: Vec<_> = state.volumes.saved().collect();
     let names = (
         state.volumes.names(),
@@ -1667,52 +1441,38 @@ fn encode_snapshot(
             .collect(),
     };
 
-    bytes.extend(bincode::encode_to_vec((volumes, state.volumes.active), cfg).map_err(invalid)?);
-    bytes.extend(bincode::encode_to_vec((maps, state.density_maps.active), cfg).map_err(invalid)?);
-    bytes.extend(bincode::encode_to_vec(orbitals, cfg).map_err(invalid)?);
-    bytes.extend(bincode::encode_to_vec(names, cfg).map_err(invalid)?);
-    bytes.extend(bincode::encode_to_vec(&meta, cfg).map_err(invalid)?);
-    bytes.extend(bincode::encode_to_vec(&active_sites, cfg).map_err(invalid)?);
-
     let mut sets = Vec::new();
     for topology in &state.small_mol_topologies {
         let mut data = Vec::new();
         topology.to_mol2_set()?.write_to(&mut data)?;
         sets.push(String::from_utf8(data).map_err(invalid)?);
     }
+
     let surfaces = state.volumes.surfaces(&state.wavefunctions);
-    let magic = if !has_experiment && sets.is_empty() && surfaces.is_empty() {
-        ACTIVE_SITE_MAGIC
-    } else {
-        bytes.extend(bincode::encode_to_vec(sets, cfg).map_err(invalid)?);
-        bytes
-            .extend(bincode::encode_to_vec(&state.ui.mol_picker.topologies, cfg).map_err(invalid)?);
-        if !has_experiment && surfaces.is_empty() {
-            TOPOLOGY_PICKER_MAGIC
-        } else {
-            bytes.extend(bincode::encode_to_vec(surfaces, cfg).map_err(invalid)?);
-            if has_experiment {
-                bytes.extend(
-                    bincode::encode_to_vec((portable.is_some(), originals, runs), cfg)
-                        .map_err(invalid)?,
-                );
-                EXPERIMENT_MAGIC
-            } else {
-                SURFACE_MAGIC
-            }
-        }
-    };
+    let name = meta.name.clone();
 
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(invalid("Project exceeds 1 GiB"));
+    format::Data {
+        project,
+        meta,
+        active_sites,
+        volumes,
+        active_volume: state.volumes.active,
+        maps,
+        active_map: state.density_maps.active,
+        orbitals,
+        names,
+        sets,
+        topology_picker: state.ui.mol_picker.topologies.clone(),
+        surfaces,
+        portable: portable.is_some(),
+        experiment: experiment::Experiment {
+            originals,
+            runs: runs.to_vec(),
+        },
     }
+    .write(file)?;
 
-    file.write_all(magic)?;
-    let mut encoder = GzEncoder::new(file, Compression::default());
-    encoder.write_all(&bytes)?;
-    encoder.finish()?;
-
-    Ok(meta.name)
+    Ok(name)
 }
 
 /// Adds the project to recent files, to reopen at startup. Items it holds or replaced won't also
@@ -1784,232 +1544,88 @@ impl Loaded {
 
 /// Reads and validates a project, without touching state.
 pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
-    let mut file = fs::File::open(path)?;
-    let mut magic = vec![0; MAGIC.len()];
-    file.read_exact(&mut magic)?;
-    if ![
-        MAGIC,
-        LEGACY_MAGIC,
-        VOLUME_MAGIC,
-        DENSITY_MAGIC,
-        ORBITAL_MAGIC,
-        NAMED_MAGIC,
-        META_MAGIC,
-        ACTIVE_SITE_MAGIC,
-        CONFORMER_MAGIC,
-        TOPOLOGY_PICKER_MAGIC,
-        SURFACE_MAGIC,
-        EXPERIMENT_MAGIC,
-    ]
-    .contains(&magic.as_slice())
-    {
-        return Err(invalid("Unsupported Molchanica project version"));
-    }
-    let mut bytes = Vec::new();
-    GzDecoder::new(file)
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(invalid("Project exceeds 1 GiB"));
-    }
-    let (mut project, read): (SavedProject, usize) = bincode::decode_from_slice(
-        &bytes,
-        bincode::config::standard().with_limit::<1073741824>(),
-    )
-    .map_err(invalid)?;
-    let has_surfaces = magic == SURFACE_MAGIC || magic == EXPERIMENT_MAGIC;
-    let has_picker = magic == TOPOLOGY_PICKER_MAGIC || has_surfaces;
-    let has_conformers = magic == CONFORMER_MAGIC || has_picker;
-    let has_active_site = magic == ACTIVE_SITE_MAGIC || has_conformers;
-    let has_meta = magic == META_MAGIC || has_active_site;
-    let named = magic == NAMED_MAGIC || has_meta;
-    let has_orbitals = magic == ORBITAL_MAGIC || named;
-    let has_density = magic == DENSITY_MAGIC || has_orbitals;
+    let format::Data {
+        mut project,
+        meta,
+        active_sites,
+        mut volumes,
+        active_volume,
+        maps,
+        active_map,
+        orbitals,
+        names: (volume_names, wavefunction_names),
+        sets,
+        topology_picker,
+        surfaces,
+        portable,
+        mut experiment,
+    } = format::read(fs::File::open(path)?)?;
 
-    let ((mut volumes, active_volume), volume_bytes): (
-        (Vec<crate::volume::SavedVolume>, Option<usize>),
-        _,
-    ) = if magic == VOLUME_MAGIC || has_density {
-        bincode::decode_from_slice(
-            &bytes[read..],
-            bincode::config::standard().with_limit::<1073741824>(),
-        )
-        .map_err(invalid)?
-    } else {
-        ((Vec::new(), None), 0)
-    };
     let mut density_maps = crate::reflection::DensityMaps::default();
-    let density_bytes = if has_density {
-        let ((maps, active), consumed): (
-            (Vec<SavedDensityMap<DensityGrid>>, Option<usize>),
-            usize,
-        ) = bincode::decode_from_slice(
-            &bytes[read + volume_bytes..],
-            bincode::config::standard().with_limit::<1073741824>(),
-        )
-        .map_err(invalid)?;
-        for map in maps {
-            density_maps.push(map.restore()?);
-        }
-        density_maps.active = active.filter(|&i| i < density_maps.items.len());
-
-        consumed
-    } else {
-        0
-    };
-    let offset = read + volume_bytes + density_bytes;
-    let (mut wavefunctions, orbital_bytes) = if has_orbitals {
-        let (saved, consumed): (Vec<(std::path::PathBuf, String)>, usize) =
-            bincode::decode_from_slice(
-                &bytes[offset..],
-                bincode::config::standard().with_limit::<1073741824>(),
-            )
-            .map_err(invalid)?;
-        let items: Vec<_> = saved
-            .into_iter()
-            .map(|(path, source)| crate::wavefunction::Item::new(path, source))
-            .collect::<io::Result<_>>()?;
-        (items, consumed)
-    } else {
-        (Vec::new(), 0)
-    };
-    let offset = offset + orbital_bytes;
-
-    type Names = Vec<Option<String>>;
-    let ((volume_names, wavefunction_names), name_bytes): ((Names, Names), _) = if named {
-        bincode::decode_from_slice(
-            &bytes[offset..],
-            bincode::config::standard().with_limit::<1073741824>(),
-        )
-        .map_err(invalid)?
-    } else {
-        Default::default()
-    };
-    let offset = offset + name_bytes;
-
-    let (meta, meta_bytes): (Option<SavedMeta>, _) = if has_meta {
-        let (meta, consumed) = bincode::decode_from_slice(
-            &bytes[offset..],
-            bincode::config::standard().with_limit::<1073741824>(),
-        )
-        .map_err(invalid)?;
-        (Some(meta), consumed)
-    } else {
-        (None, 0)
-    };
-    let offset = offset + meta_bytes;
-
-    // Per molecule: indices of its active-site residues.
-    let (active_sites, active_site_bytes): (Vec<Vec<usize>>, _) = if has_active_site {
-        bincode::decode_from_slice(
-            &bytes[offset..],
-            bincode::config::standard().with_limit::<1073741824>(),
-        )
-        .map_err(invalid)?
-    } else {
-        (vec![Vec::new(); project.molecules.len()], 0)
-    };
-    let offset = offset + active_site_bytes;
-    let mut conformer_sets = Vec::new();
-    let set_bytes = if has_conformers {
-        let (files, consumed): (Vec<String>, _) = bincode::decode_from_slice(
-            &bytes[offset..],
-            bincode::config::standard().with_limit::<1073741824>(),
-        )
-        .map_err(invalid)?;
-        for file in files {
-            conformer_sets.push(bio_files::Mol2ConformerSet::new(&file)?.try_into()?);
-        }
-
-        consumed
-    } else {
-        0
-    };
-    let offset = offset + set_bytes;
-    let (topology_picker, picker_bytes): (TopologyPicker, _) = if has_picker {
-        bincode::decode_from_slice(
-            &bytes[offset..],
-            bincode::config::standard().with_limit::<1073741824>(),
-        )
-        .map_err(invalid)?
-    } else {
-        Default::default()
-    };
-    let offset = offset + picker_bytes;
-    let (surfaces, surface_bytes): (Vec<crate::volume::SavedSurface>, _) = if has_surfaces {
-        bincode::decode_from_slice(
-            &bytes[offset..],
-            bincode::config::standard().with_limit::<1073741824>(),
-        )
-        .map_err(invalid)?
-    } else {
-        Default::default()
-    };
-
-    let offset = offset + surface_bytes;
-    let (experiment, used) = if magic == EXPERIMENT_MAGIC {
-        let ((portable, mut data), used): ((bool, experiment::Experiment), _) =
-            bincode::decode_from_slice(
-                &bytes[offset..],
-                bincode::config::standard().with_limit::<1073741824>(),
-            )
-            .map_err(invalid)?;
-        if portable {
-            let root = std::path::absolute(path)?
-                .parent()
-                .ok_or_else(|| invalid("Missing experiment folder"))?
-                .to_owned();
-            for run in &mut data.runs {
-                run.directory = experiment::resolve(&root, &run.directory)?;
-            }
-            for volume in &mut volumes {
-                if volume.path.starts_with("results") {
-                    volume.path = experiment::resolve(&root, &volume.path)?;
-                }
-            }
-            for item in &mut wavefunctions {
-                item.path = experiment::resolve(&root, &item.path)?;
-            }
-
-            let mut paths = HashMap::new();
-            for molecule in &mut project.molecules {
-                if let Some(input) = &mut molecule.common.path {
-                    let full = experiment::resolve(&root, input)?;
-                    paths.insert(
-                        input.to_string_lossy().into_owned(),
-                        full.to_string_lossy().into_owned(),
-                    );
-                    let source = data
-                        .originals
-                        .remove(input)
-                        .ok_or_else(|| invalid("Missing experiment input"))?;
-                    data.originals.insert(full.clone(), source);
-                    *input = full;
-                }
-            }
-            project.remap_objects(&paths);
-        }
-
-        (data, used)
-    } else {
-        Default::default()
-    };
-
-    if offset + used != bytes.len() {
-        return Err(invalid("Trailing project data"));
+    for map in maps {
+        density_maps.push(map.restore()?);
     }
+    density_maps.active = active_map.filter(|&i| i < density_maps.items.len());
+
+    let mut wavefunctions = orbitals
+        .into_iter()
+        .map(|(path, source)| crate::wavefunction::Item::new(path, source))
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut conformer_sets = Vec::new();
+    for file in sets {
+        conformer_sets.push(bio_files::Mol2ConformerSet::new(&file)?.try_into()?);
+    }
+
+    if portable {
+        let root = std::path::absolute(path)?
+            .parent()
+            .ok_or_else(|| invalid("Missing experiment folder"))?
+            .to_owned();
+        for run in &mut experiment.runs {
+            run.directory = experiment::resolve(&root, &run.directory)?;
+        }
+        for volume in &mut volumes {
+            if volume.path.starts_with("results") {
+                volume.path = experiment::resolve(&root, &volume.path)?;
+            }
+        }
+        for item in &mut wavefunctions {
+            item.path = experiment::resolve(&root, &item.path)?;
+        }
+
+        let mut paths = HashMap::new();
+        for molecule in &mut project.molecules {
+            if let Some(input) = &mut molecule.common.path {
+                let full = experiment::resolve(&root, input)?;
+                paths.insert(
+                    input.to_string_lossy().into_owned(),
+                    full.to_string_lossy().into_owned(),
+                );
+                let source = experiment
+                    .originals
+                    .remove(input)
+                    .ok_or_else(|| invalid("Missing experiment input"))?;
+                experiment.originals.insert(full.clone(), source);
+                *input = full;
+            }
+        }
+
+        project.remap_objects(&paths);
+    }
+
     if active_sites.len() != project.molecules.len() {
         return Err(invalid("Invalid active-site residues"));
     }
 
     let mut volumes = crate::volume::Volumes::restore(volumes, volume_names, active_volume)?;
-    if magic == SURFACE_MAGIC || !surfaces.is_empty() {
+    if !surfaces.is_empty() {
         volumes.restore_surfaces(surfaces, &mut wavefunctions)?;
     }
 
     for (item, name) in wavefunctions.iter_mut().zip(wavefunction_names) {
         item.name = name;
     }
+
     project.appearance.validate().map_err(invalid)?;
     for snapshot in &project.scenes {
         if let Some(appearance) = &snapshot.scene {
@@ -2088,12 +1704,6 @@ pub(crate) fn read(path: &Path) -> io::Result<Loaded> {
     {
         return Err(invalid("Invalid project camera"));
     }
-
-    // Empty for older projects; the sidebar fills in the default order.
-    let meta = meta.unwrap_or(SavedMeta {
-        name: String::new(),
-        mol_order: Vec::new(),
-    });
 
     Ok(Loaded {
         experiment,

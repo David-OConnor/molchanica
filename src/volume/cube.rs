@@ -13,7 +13,9 @@ const BOHR_TO_ANGSTROM: f32 = 0.529_177_2;
 /// may not classify reliably.
 const KIND_MARKER: &str = "Molchanica: ";
 
-#[derive(Clone, Copy, Debug, Decode, Encode, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Decode, Encode, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) enum Kind {
     Density,
     Orbital,
@@ -34,20 +36,21 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Decode, Encode)]
+#[derive(Clone, Decode, Encode, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Atom {
     pub number: u8,
     pub position: Vec3,
 }
 
-#[derive(Clone, Decode, Encode)]
+#[derive(Clone, Decode, Encode, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Dataset {
     pub label: String,
     /// X varies fastest, as required by marching cubes.
+    #[serde(with = "crate::packets::floats")]
     pub values: Vec<f32>,
 }
 
-#[derive(Clone, Decode, Encode)]
+#[derive(Clone, Decode, Encode, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Cube {
     pub kind: Kind,
     pub dims: [usize; 3],

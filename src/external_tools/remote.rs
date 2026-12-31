@@ -28,7 +28,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_POLL_FAILURES: u32 = 12;
 
 /// Where to run a tool.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ComputeTarget {
     #[default]
     Local,

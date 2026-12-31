@@ -514,7 +514,7 @@ pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, u
             Grid::new("hartree_details_grid").show(ui, |ui| {
                 let mut row = |label: &str, value: String| {
                     ui.label(label);
-                    ui.label(RichText::new(value).color(Color32::WHITE));
+                    ui.label(value);
                     ui.end_row();
                 };
                 let energy = |key: &str| details[key].as_f64().map(|e| format!("{e:.10} E_h"));
@@ -575,6 +575,4 @@ pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, u
         });
 
     orbital_energies_ui(details, "hartree_orbitals", lists, ui);
-
-    ui.separator();
 }

@@ -17,7 +17,7 @@ use super::paths::{data_root, managed_venv_dir};
 ///
 /// Adding a variant plus its [`REGISTRY`] entry is all that is needed for it to appear in the
 /// status panel and be resolvable through [`find_executable`](super::find_executable).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Tool {
     RdKit,
     OpenDde,

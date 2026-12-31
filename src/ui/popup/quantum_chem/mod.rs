@@ -1495,7 +1495,7 @@ fn optimization_ui(details: &Value, is_ts: bool, ui: &mut Ui) -> Option<QcReques
                 .is_some_and(|s| s.starts_with("QM/MM") || s.starts_with("QM/SURFF")));
     let mut request = None;
 
-    ui.colored_label(Color32::WHITE, geometry_energy_change(details));
+    ui.label(geometry_energy_change(details));
     ui.horizontal_wrapped(|ui| {
         if qmmm {
             let hover = if count.is_some() {
@@ -2427,7 +2427,7 @@ pub(super) fn output_name(path: &Path) -> Option<&'static str> {
 }
 
 /// Show the highest-energy scan geometry and return its path when the user wants to save it.
-pub(in crate::ui::popup) fn scan_peak_ui(
+fn scan_peak_ui(
     peak: &Value,
     directory: &Path,
     lists: &mut PageLists,
@@ -2439,9 +2439,8 @@ pub(in crate::ui::popup) fn scan_peak_ui(
     let relative = peak["relative_to_first_hartree"].as_f64()? * KCAL_PER_HARTREE;
     let filename = peak["filename"].as_str()?;
 
-    ui.strong("Highest scan energy");
     ui.label(format!(
-        "{energy:.10} E_h · {relative:+.2} kcal/mol from step 1 · Step {step} of {points}"
+        "Highest scan energy   {energy:.10} E_h · {relative:+.2} kcal/mol from step 1 · Step {step} of {points}"
     ));
     if step == 1 || step == points {
         ui.colored_label(COLOR_AMBER, "The highest energy is at a scan endpoint.");
@@ -2468,16 +2467,13 @@ pub(in crate::ui::popup) fn scan_peak_ui(
             format!("Geometry file unavailable ({filename})"),
         );
     }
-    ui.separator();
 
     save
 }
 
 fn pyscf_summary_ui(details: &Value, lists: &mut PageLists, ui: &mut Ui) {
-    ui.strong("PySCF calculation");
     if let Some(energy) = details["energy_hartree"].as_f64() {
-        let device = details["device"].as_str().unwrap_or("").to_uppercase();
-        ui.label(format!("Total energy  {energy:.12} E_h   {device}"));
+        ui.label(format!("Total energy   {energy:.12} E_h"));
     }
     if let Some(modes) = details["frequencies_cm1"].as_array() {
         CollapsingHeader::new("Harmonic frequencies (cm^-1)").show(ui, |ui| {
@@ -2495,31 +2491,11 @@ fn pyscf_summary_ui(details: &Value, lists: &mut PageLists, ui: &mut Ui) {
             });
         });
     }
-    ui.separator();
 }
 
 fn psi4_summary_ui(details: &Value, lists: &mut PageLists, ui: &mut Ui) {
-    ui.strong("Psi4 calculation");
-    ui.horizontal_wrapped(|ui| {
-        match details["input_format"].as_str() {
-            Some("psithon") => ui.label("Psithon input"),
-            Some("psiapi") => ui.label("PsiAPI input"),
-            _ => return,
-        };
-        if let Some(threads) = details["threads"].as_u64() {
-            ui.label(format!(
-                "{threads} CPU thread{}",
-                if threads == 1 { "" } else { "s" }
-            ));
-        }
-        if let Some(memory) = details["memory_mib"].as_f64() {
-            ui.label(format!("{memory} MiB"));
-        }
-    });
-
     if let Some(energy) = details["energy_hartree"].as_f64() {
-        ui.label(format!("Current energy"));
-        ui.label(RichText::new(format!("{energy:.12} E_h")).color(Color32::WHITE));
+        ui.label(format!("Current energy   {energy:.12} E_h"));
     }
 
     if let Some(modes) = details["vibrational_modes"].as_array() {
@@ -2579,9 +2555,7 @@ fn psi4_summary_ui(details: &Value, lists: &mut PageLists, ui: &mut Ui) {
                         Grid::new(key).striped(true).show(ui, |ui| {
                             for (name, value) in variables {
                                 ui.label(name);
-                                ui.monospace(
-                                    RichText::new(format_value(value)).color(Color32::WHITE),
-                                );
+                                ui.monospace(format_value(value));
                                 ui.end_row();
                             }
                         });
@@ -2589,8 +2563,6 @@ fn psi4_summary_ui(details: &Value, lists: &mut PageLists, ui: &mut Ui) {
                 });
         }
     }
-
-    ui.separator();
 }
 
 fn number(value: &Value, precision: usize) -> String {

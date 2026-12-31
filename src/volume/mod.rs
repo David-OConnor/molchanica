@@ -51,7 +51,7 @@ pub(crate) const TYPE_COLOR: Color32 = Color32::from_rgb(85, 200, 208);
 /// Marks the entities of the volume drawn apart, to update them in place.
 const ID_APART: u32 = 1;
 
-#[derive(Clone, Decode, Encode)]
+#[derive(Clone, Decode, Encode, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SavedVolume {
     pub(crate) path: PathBuf,
     // Shared so meshing threads can take cheap snapshots.
@@ -221,7 +221,7 @@ fn default_contour(kind: Kind, peak: f32) -> f32 {
     recommended
 }
 
-#[derive(Clone, Copy, Decode, Encode, PartialEq)]
+#[derive(Clone, Copy, Decode, Encode, PartialEq, serde::Serialize, serde::Deserialize)]
 struct SurfaceStyle {
     visible: bool,
     positive: [u8; 3],
@@ -232,7 +232,7 @@ struct SurfaceStyle {
     width: f32,
 }
 
-#[derive(Decode, Encode)]
+#[derive(Decode, Encode, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SavedSurface {
     style: SurfaceStyle,
     preview: Option<(wavefunction::Request, Quaternion, Vec3)>,

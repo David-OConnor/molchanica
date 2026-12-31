@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use egui::{CollapsingHeader, Color32, ComboBox, DragValue, Grid, RichText, ScrollArea, Ui};
+use egui::{CollapsingHeader, ComboBox, DragValue, Grid, RichText, ScrollArea, Ui};
 use na_seq::Element;
 use serde_json::Value;
 
@@ -451,7 +451,7 @@ pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, u
             Grid::new("axtb_details_grid").show(ui, |ui| {
                 let mut row = |label: &str, value: String| {
                     ui.label(label);
-                    ui.label(RichText::new(value).color(Color32::WHITE));
+                    ui.label(value);
                     ui.end_row();
                 };
 
@@ -486,6 +486,4 @@ pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, u
         });
 
     orbital_energies_ui(details, "axtb_orbitals", lists, ui);
-
-    ui.separator();
 }

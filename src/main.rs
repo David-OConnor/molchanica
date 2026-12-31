@@ -24,6 +24,7 @@ mod edit_history;
 mod file_io;
 mod inputs;
 mod inspection;
+mod packets;
 mod pocket_render;
 mod prefs;
 mod project;

@@ -154,10 +154,10 @@ impl Window {
                 self.check_clashes(state, true);
             }
 
-            let ready = sterics::can_edit(state);
+            let ready = sterics::can_edit(state) && self.placement.pairs.ready();
             if ui.add_enabled(ready, Button::new(RichText::new("Arrange in pocket").color(COLOR_ACTION)))
                 .on_hover_text("Fit the selected ligand using the chosen reference, nearby excluded templates, or the current pocket. Adjust its pose and flexible bonds. The protein and other reactants stay fixed. Undo restores the pose.")
-                .on_disabled_hover_text("Pause MD and return to the main molecular view.")
+                .on_disabled_hover_text("Complete any atom pairs, pause MD and return to the main molecular view.")
                 .clicked()
             {
                 mol_manip::end_transform(state, scene, false, redraw, updates);
@@ -189,7 +189,7 @@ impl Window {
             if m.is_2d || !m.atom_posits.iter().copied().all(usable) {
                 return Err("Choose a 3D reference in the pocket.".into());
             }
-            let fit = mol_placement::place(ligand, m, None)?;
+            let fit = self.placement.pairs.place(ligand, m, None)?;
 
             return Ok((fit.positions, t.label.clone(), false));
         }
@@ -220,6 +220,14 @@ impl Window {
                 "The bound reference is still in QM/MM. Omit it first if the ligand replaces it."
                     .into(),
             );
+        }
+
+        if self.placement.pairs.enabled {
+            let t = target.ok_or("Choose a reference for the atom pairs.")?;
+            let (m, subset) = t.resolve(state)?;
+            let fit = self.placement.pairs.place(ligand, m.common(), subset)?;
+
+            return Ok((fit.positions, t.label.clone(), false));
         }
 
         let focus = if nearby {
@@ -349,7 +357,7 @@ impl Window {
             positions: &guide,
             explore,
         };
-        let (positions, new) = field.arrange(m, &old, guide)?;
+        let (positions, new) = field.arrange(m, &old, guide, &self.placement.pairs.restraints())?;
         sterics::apply_pose(
             state,
             scene,
@@ -361,6 +369,7 @@ impl Window {
         )?;
 
         self.placement.placed = true;
+        self.placement.pairs.dismiss_preview();
         self.seed = None;
         self.use_reference = false;
         self.comparison = None;

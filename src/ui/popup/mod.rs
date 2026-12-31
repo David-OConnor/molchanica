@@ -1,4 +1,5 @@
 pub mod about;
+mod atom_pairs;
 pub mod binding;
 pub mod command_files;
 pub mod external_tools;
@@ -514,7 +515,7 @@ fn compute_selector(ui: &mut Ui, target: &mut ComputeTarget, local_help: &str) {
 fn remote_token_ui(ui: &mut Ui, token: &mut String) {
     ui.horizontal(|ui| {
         let help = "Optional. Runs without a token are anonymous, and limited per day. Make \
-            one on your athanortools.com dashboard.";
+            one on your athanortools.com dashboard. The token is kept only for this session.";
 
         ui.label("athanortools.com API token").on_hover_text(help);
         ui.add(

@@ -8,6 +8,7 @@ use na_seq::Element;
 
 use crate::superposition::fit_rotation;
 
+pub(crate) mod anchors;
 mod conformation;
 pub(crate) mod neb;
 pub(crate) mod pocket;
@@ -124,6 +125,7 @@ fn same_topology(a: &[Site], b: &[Site]) -> bool {
         .all(|(a, b)| neighbors(a, &ia) == neighbors(b, &ib))
 }
 
+#[derive(Debug)]
 pub(crate) struct Placement {
     pub positions: Vec<Vec3>,
     pub matched: usize,

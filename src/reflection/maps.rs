@@ -24,11 +24,12 @@ use crate::{
     util::clear_mol_entity_indices,
 };
 
-#[derive(Decode, Encode)]
+#[derive(Decode, Encode, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DensityGrid {
     pub origin: Vec3F64,
     pub step: [f64; 3],
     pub dims: [usize; 3],
+    #[serde(with = "crate::packets::floats")]
     pub values: Vec<f32>,
 }
 
@@ -83,7 +84,7 @@ impl DensityGrid {
     }
 }
 
-#[derive(Clone, Copy, Decode, Encode)]
+#[derive(Clone, Copy, Decode, Encode, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DensityDisplay {
     pub surface: bool,
     pub dots: bool,

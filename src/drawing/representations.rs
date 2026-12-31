@@ -32,7 +32,9 @@ use crate::{
     util::clear_mol_entity_indices,
 };
 
-#[derive(Clone, Debug, PartialEq, bincode::Encode, bincode::Decode)]
+#[derive(
+    Clone, Debug, PartialEq, bincode::Encode, bincode::Decode, serde::Serialize, serde::Deserialize,
+)]
 pub struct Representation {
     pub name: String,
     pub expression: String,
@@ -46,6 +48,14 @@ pub struct Representation {
 }
 
 impl Representation {
+    pub(crate) fn valid(&self) -> bool {
+        (0.0..=1.0).contains(&self.opacity)
+            && (0.1..=3.0).contains(&self.size)
+            && self
+                .color
+                .is_none_or(|c| c.iter().all(|v| (0.0..=1.0).contains(v)))
+    }
+
     pub fn new(expression: String, view: MoleculeView) -> Self {
         Self {
             name: format!("{view}: {expression}"),
@@ -75,6 +85,8 @@ pub(crate) struct MovePreview {
     mesh: usize,
     atoms: Vec<(Vec3, f32)>,
     bonds: Vec<[Vec3; 2]>,
+    fit_atoms: Vec<Vec3>,
+    fit_bonds: Vec<[Vec3; 2]>,
 }
 
 impl MovePreview {
@@ -124,7 +136,25 @@ impl MovePreview {
             None => (0..mol.atoms.len()).for_each(add_atom),
         }
 
-        Self { mesh, atoms, bonds }
+        Self {
+            mesh,
+            atoms,
+            bonds,
+            fit_atoms: Vec::new(),
+            fit_bonds: Vec::new(),
+        }
+    }
+
+    pub(crate) fn add_fit(&mut self, mol: &MoleculeCommon, positions: &[lin_alg::f64::Vec3]) {
+        self.fit_atoms = positions.iter().map(|&p| p.into()).collect();
+        for bond in &mol.bonds {
+            if let (Some(&a), Some(&b)) = (
+                self.fit_atoms.get(bond.atom_0),
+                self.fit_atoms.get(bond.atom_1),
+            ) {
+                self.fit_bonds.push([a, b]);
+            }
+        }
     }
 }
 
@@ -1065,6 +1095,21 @@ fn update_highlight(
             for entity in &mut scene.entities[start..] {
                 entity.outline = Some(Outline {
                     color: COLOR_MOVE_TARGET,
+                    thickness: 2.,
+                });
+            }
+
+            const FIT: Color = (0.0, 0.95, 1.0);
+            let start = scene.entities.len();
+            for &p in &preview.fit_atoms {
+                highlight_atom(scene, MESH_BALL_STICK_SPHERE, p, 0.41, FIT);
+            }
+            for &bond in &preview.fit_bonds {
+                highlight_bond(scene, bond, FIT);
+            }
+            for entity in &mut scene.entities[start..] {
+                entity.outline = Some(Outline {
+                    color: FIT,
                     thickness: 2.,
                 });
             }

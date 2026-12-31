@@ -656,7 +656,8 @@ pub enum DbSel {
 
 /// Holds data related to filters, selections, etc used to help with amino acid-specific
 /// visualizations.
-#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct AaSelection {
     pub enabled: bool,
     pub amino_acids: HashSet<AminoAcid>,
@@ -811,7 +812,7 @@ pub struct MolPickerState {
     pub topologies: TopologyPicker,
 }
 
-#[derive(Default, Encode, Decode)]
+#[derive(Clone, Default, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub struct TopologyPicker {
     pub active: Option<usize>,
     pub collapsed: HashSet<usize>,
@@ -951,7 +952,7 @@ impl Default for AaSeqDisplayCache {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Encode, Decode)]
+#[derive(Debug, Clone, Copy, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub enum ResidueLabel {
     OneLetter,
     /// Full labels on all residues.
@@ -960,7 +961,8 @@ pub enum ResidueLabel {
     ActiveSite,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct LabelVis {
     pub residue: Option<ResidueLabel>,
     pub mol: bool,
@@ -1076,7 +1078,8 @@ pub const LABEL_MAX_DIST_MAX: f32 = 500.;
 
 /// Font sizes of the text labels drawn over the 3D render. (`TextOverlay` has no separate stroke
 /// weight; the size is also what controls thickness.)
-#[derive(Debug, Clone, PartialEq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct LabelSizes {
     /// Small molecule, lipid, and nucleic acid names.
     pub mol: f32,
@@ -1107,7 +1110,8 @@ impl Default for LabelSizes {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Visibility {
     pub hide_sidechains: bool,
     pub hide_water: bool,
@@ -1248,7 +1252,7 @@ pub struct PopupState {
     pub updater: software_manager::Updater,
 }
 
-#[derive(Clone, PartialEq, Encode, Decode)]
+#[derive(Clone, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub struct LipidUi {
     /// For the combo box. Stays at 0 if none loaded.
     pub lipid_to_add: usize,
@@ -1266,7 +1270,7 @@ impl Default for LipidUi {
     }
 }
 
-#[derive(Clone, PartialEq, Encode, Decode)]
+#[derive(Clone, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub struct NucleicAcidUi {
     pub seq_to_create: String,
     pub na_type: NucleicAcidType,
@@ -1415,7 +1419,9 @@ pub enum OperatingMode {
 }
 
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Default, Encode, Decode)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Default, Encode, Decode, serde::Serialize, serde::Deserialize,
+)]
 pub enum MsaaSetting {
     None = 1,
     // Two = 2, // todo: Not supported on this depth texture, but we could switch to a different one.
@@ -1435,7 +1441,9 @@ impl MsaaSetting {
 }
 
 /// Hides protein atoms based on their distance to something.
-#[derive(Clone, Copy, PartialEq, Default, Debug, Encode, Decode)]
+#[derive(
+    Clone, Copy, PartialEq, Default, Debug, Encode, Decode, serde::Serialize, serde::Deserialize,
+)]
 pub enum DistFilter {
     #[default]
     None,
@@ -1447,7 +1455,9 @@ pub enum DistFilter {
     NearSfc,
 }
 
-#[derive(Clone, Copy, PartialEq, Default, Debug, Encode, Decode)]
+#[derive(
+    Clone, Copy, PartialEq, Default, Debug, Encode, Decode, serde::Serialize, serde::Deserialize,
+)]
 pub enum ResColoring {
     /// A unique color per amino acid, to quickly differentiate them.
     AminoAcid,
@@ -1475,8 +1485,9 @@ impl Display for ResColoring {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
 /// For showing and hiding UI sections.
+#[serde(default)]
 pub struct UiVisibility {
     pub aa_seq: bool,
     pub selfies: bool,
@@ -1532,7 +1543,7 @@ impl PrimaryModeCam {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub struct CamSnapshot {
     // We don't use camera directly, so we don't have to store the projection matrix, and so we can impl
     // Encode/Decode

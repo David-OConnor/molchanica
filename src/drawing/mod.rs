@@ -431,7 +431,9 @@ fn mod_color_for_ligand(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug, Default, Encode, Decode)]
+#[derive(
+    Clone, Copy, PartialEq, Debug, Default, Encode, Decode, serde::Serialize, serde::Deserialize,
+)]
 pub enum MoleculeView {
     Backbone,
     Sticks,
@@ -617,7 +619,7 @@ impl Display for MoleculeView {
 }
 
 /// How active-site residues are drawn. See `Residue::active_site`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum ActiveSiteView {
     SameAsPeptide,
     Sticks,

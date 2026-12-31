@@ -21,7 +21,7 @@ use crate::{
     state::{LabelSizes, ResColoring, State, Visibility},
 };
 
-#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub struct AtomRef {
     pub object: String,
     pub serial: u32,
@@ -65,7 +65,9 @@ impl AtomRef {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Encode, Decode)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize,
+)]
 pub enum MeasureKind {
     #[default]
     Distance,
@@ -91,7 +93,9 @@ impl MeasureKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode, serde::Serialize, serde::Deserialize,
+)]
 pub enum AngleUnit {
     #[default]
     Degrees,
@@ -125,7 +129,7 @@ impl AngleUnit {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub struct Measurement {
     pub name: String,
     pub kind: MeasureKind,
@@ -185,7 +189,9 @@ impl Measurement {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Encode, Decode)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize,
+)]
 pub enum Palette {
     #[default]
     Viridis,
@@ -235,7 +241,7 @@ impl Palette {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub struct ScalarColor {
     pub object: String,
     pub title: String,
@@ -265,7 +271,8 @@ impl ScalarColor {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Inspection {
     pub measurements: Vec<Measurement>,
     pub colors: Vec<ScalarColor>,
@@ -349,6 +356,10 @@ impl<Context> Decode<Context> for Inspection {
 bincode::impl_borrow_decode!(Inspection);
 
 impl Inspection {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self
             .labels
@@ -1138,14 +1149,14 @@ fn pick_atom(state: &mut State, scene: &Scene, cursor: (f32, f32)) {
 }
 
 // The first two variants match the legacy Option<Vec3> encoding under bincode's standard config.
-#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
+#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
 enum OrbitState {
     Free,
     Arc(lin_alg::f32::Vec3),
     ArcLocked(lin_alg::f32::Vec3),
 }
 
-#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub struct SceneState {
     pub graphics: GraphicsState,
     pub aa_selection: crate::state::AaSelection,
@@ -1170,9 +1181,13 @@ pub struct SceneState {
     pub peptide_view: MoleculeView,
     pub residue_color: ResColoring,
     pub atom_charge: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<Representation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selections: Vec<NamedSelection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_defaults: Vec<String>,
+    #[serde(default, skip_serializing_if = "Inspection::is_default")]
     pub inspection: Inspection,
     /// (Object key, visibility per `project::vis_to_byte`, chain visibility)
     pub objects: Vec<(String, u8, Vec<bool>)>,
@@ -1195,14 +1210,7 @@ impl SceneState {
         {
             return Err("Invalid scene camera or density level".into());
         }
-        if self.layers.iter().any(|l| {
-            !l.opacity.is_finite()
-                || !(0.0..=1.0).contains(&l.opacity)
-                || !l.size.is_finite()
-                || !(0.1..=3.0).contains(&l.size)
-                || l.color
-                    .is_some_and(|c| c.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)))
-        }) {
+        if self.layers.iter().any(|l| !l.valid()) {
             return Err("Invalid scene representation".into());
         }
         if [
@@ -1415,7 +1423,7 @@ impl SceneState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub struct GraphicsState {
     msaa: crate::state::MsaaSetting,
     ao: u8,
@@ -1456,7 +1464,7 @@ impl GraphicsState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub struct LightState {
     kind: u8,
     direction: lin_alg::f32::Vec3,

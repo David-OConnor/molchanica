@@ -1464,7 +1464,7 @@ pub(crate) struct ToolWindow {
     /// Runs' output files, and the molecules the runs were for.
     run_names: Vec<(Vec<PathBuf>, String)>,
     selected_result: usize,
-    result_label: String,
+    result_labels: runs::ResultLabels,
     selected_file: Option<PathBuf>,
     preview: Option<String>,
     dialog: FileDialog,
@@ -1517,7 +1517,7 @@ impl ToolWindow {
         self.results.clear();
         self.run_names.clear();
         self.selected_result = 0;
-        self.result_label.clear();
+        self.result_labels = Default::default();
         self.results_heading = None;
         self.selected_file = None;
         self.preview = None;
@@ -1553,7 +1553,7 @@ impl ToolWindow {
             job_name: None,
             run_names: Vec::new(),
             selected_result: 0,
-            result_label: String::new(),
+            result_labels: Default::default(),
             selected_file: None,
             preview: None,
             dialog: FileDialog::new(),
@@ -1946,9 +1946,9 @@ impl ToolWindow {
                 }
 
                 let message = if remote_results_url(&result).is_some() {
-                    "Downloaded from athanortools.com. All raw results are retained on disk."
+                    "Downloaded from athanortools.com."
                 } else {
-                    "All raw results are retained on disk."
+                    ""
                 };
 
                 self.results_heading =
@@ -2946,7 +2946,7 @@ impl ToolWindow {
         self.preview = self.selected_file.as_ref().map(|path| preview_text(path));
         self.irc_check = None;
         if self.kind == ToolWindowKind::QuantumChemistry {
-            self.result_label = runs::result_label(result);
+            self.result_labels = runs::result_labels(*tool, result);
         }
     }
 
@@ -2985,11 +2985,12 @@ impl ToolWindow {
             self.back_to_setup_btn(ui);
             if self.kind == ToolWindowKind::QuantumChemistry {
                 quantum_chem::job_heading(ui, true);
-                if !self.result_label.is_empty() {
+                let title = &self.result_labels.title;
+                if !title.is_empty() {
                     let width = (ui.max_rect().width() * 0.32).min(400.);
                     ui.allocate_ui(egui::vec2(width, ui.spacing().interact_size.y), |ui| {
-                        ui.add(egui::Label::new(&self.result_label).truncate())
-                            .on_hover_text(&self.result_label);
+                        ui.add(egui::Label::new(title).truncate())
+                            .on_hover_text(title);
                     });
                 }
             }
@@ -3533,7 +3534,12 @@ impl ToolWindow {
 
             let (tool, result, elapsed) = &self.results[self.selected_result];
             if let Some(elapsed) = *elapsed {
-                ui.label(format!("Run time {}", duration_label(elapsed)));
+                let text = format!("Run time {}", duration_label(elapsed));
+                if quantum {
+                    ui.colored_label(quantum_chem::results::COLOR_RESULT, text);
+                } else {
+                    ui.label(text);
+                }
             }
 
             if quantum && let Some(path) = wavefunction_file(*tool, result) {
@@ -3559,44 +3565,25 @@ impl ToolWindow {
         }
 
         let (tool, result, _) = &self.results[self.selected_result];
-        let mut export =
-            quantum_chem::scan_peak_ui(&result.details["scan_peak"], &result.directory, lists, ui);
-
-        let is_ts = self
-            .irc_check
-            .as_ref()
-            .and_then(|check| check.status.get())
-            .is_some_and(|status| matches!(status, Ok(source) if source.final_geometry_is_ts));
-        if let Some(request) =
-            quantum_chem::results::summary_ui(&result.details, *tool, is_ts, lists, ui)
-        {
-            self.request = Some(request);
-        }
-
-        if *tool == Tool::Orca
-            && let Some(request) = quantum_chem::orca::details_ui(&result.details, lists, ui)
-        {
-            self.request = Some(request);
-        }
-
-        let bond_orders = match tool {
-            Tool::Psi4 => quantum_chem::bond_orders::psi4_ui(result, ui),
-            Tool::Orca | Tool::Hartree => quantum_chem::bond_orders::mayer_ui(result, ui),
-            Tool::Xtb | Tool::Gxtb | Tool::Axtb => quantum_chem::bond_orders::wiberg_ui(result, ui),
-            _ => None,
-        };
-        if let Some(request) = bond_orders {
-            self.request = Some(request);
-        }
-
-        match tool {
-            Tool::Axtb => quantum_chem::axtb::details_ui(&result.details, lists, ui),
-            Tool::Hartree => quantum_chem::hartree::details_ui(&result.details, lists, ui),
-            #[cfg(feature = "rustiq")]
-            Tool::RustIq => quantum_chem::rustiq::details_ui(&result.details, lists, ui),
-            #[cfg(cuest)]
-            Tool::Cuest => quantum_chem::cuest::details_ui(&result.details, lists, ui),
-            _ => {}
+        let mut export = None;
+        if quantum {
+            let is_ts = self
+                .irc_check
+                .as_ref()
+                .and_then(|check| check.status.get())
+                .is_some_and(|status| matches!(status, Ok(source) if source.final_geometry_is_ts));
+            let (save, request) = quantum_chem::results::show(
+                result,
+                *tool,
+                &self.result_labels.calculation,
+                is_ts,
+                lists,
+                ui,
+            );
+            export = save;
+            if request.is_some() {
+                self.request = request;
+            }
         }
 
         if *tool == Tool::Boltz2 {
@@ -3657,6 +3644,7 @@ impl ToolWindow {
             }
         });
 
+        let mut preview_clicked = false;
         lists.show(ui, "tool_result_files", 180.0, |ui| {
             let mut show_file = |ui: &mut Ui, path: &PathBuf| {
                 let selected = self.selected_file.as_ref() == Some(path);
@@ -3669,6 +3657,7 @@ impl ToolWindow {
                     Some(OutputClick::Preview) => {
                         self.selected_file = Some(path.clone());
                         self.preview = Some(preview_text(path));
+                        preview_clicked = true;
                     }
                     Some(OutputClick::Structure) => {
                         match structure_for_loading(path, &result.directory) {
@@ -3712,19 +3701,36 @@ impl ToolWindow {
             {
                 sequence_results_ui(text, lists, ui);
             }
-            ui.horizontal(|ui| {
-                ui.label("Selected output");
+
+            let copy_text = |ui: &mut Ui| {
                 if ui.button("Copy text").clicked() {
                     ui.ctx().copy_text(text.clone());
                 }
-            });
-            lists.show(ui, "tool_output_preview", 220.0, |ui| {
-                ui.add(
-                    TextEdit::multiline(&mut text.as_str())
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(f32::INFINITY),
-                );
-            });
+            };
+            let mut show_preview = |ui: &mut Ui| {
+                lists.show(ui, "tool_output_preview", 220.0, |ui| {
+                    ui.add(
+                        TextEdit::multiline(&mut text.as_str())
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+            };
+
+            if quantum {
+                CollapsingHeader::new("Selected output")
+                    .open(preview_clicked.then_some(true))
+                    .show(ui, |ui| {
+                        copy_text(ui);
+                        show_preview(ui);
+                    });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label("Selected output");
+                    copy_text(ui);
+                });
+                show_preview(ui);
+            }
         }
 
         CollapsingHeader::new("Run details and diagnostics").show(ui, |ui| {

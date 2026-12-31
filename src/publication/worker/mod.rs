@@ -1,9 +1,11 @@
 //! Export owns a separate process, not just a separate thread. A blocked GPU/driver call
 //! cannot hold the viewport's wgpu locks, and the parent can cancel or time out the worker.
 
+mod mesh;
+
 use std::{
     fs,
-    io::{BufReader, BufWriter, Read},
+    io::{self, BufWriter, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -14,14 +16,18 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use bincode::{Decode, Encode};
 use graphics::{Camera, Entity, Handedness, Mesh, Scene, TextOverlay};
 use lin_alg::f32::{Quaternion, Vec3};
+use serde::{Deserialize, Serialize};
 
 use super::{Figure, Measurement, RenderEvent, Settings, renderer};
+use crate::packets::{FIGURE, Reader, Tag, Writer};
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
+const MAX_JOB_BYTES: u64 = 512 << 20;
+const JOB: Tag = Tag(1, 1);
+const MESH: Tag = Tag(2, 1);
 const PRIMITIVE_MESHES: [usize; 6] = [
     crate::render::MESH_SPHERE_HIGHRES,
     crate::render::MESH_SPHERE_LOWRES,
@@ -92,7 +98,7 @@ pub(super) fn snapshot(scene: &Scene) -> Result<Scene, String> {
     })
 }
 
-#[derive(Encode, Decode)]
+#[derive(Serialize, Deserialize)]
 struct Label {
     text: String,
     size: f32,
@@ -101,7 +107,7 @@ struct Label {
     bold: bool,
 }
 
-#[derive(Encode, Decode)]
+#[derive(Serialize, Deserialize)]
 struct Instance {
     mesh: usize,
     position: Vec3,
@@ -114,11 +120,12 @@ struct Instance {
     label: Option<Label>,
 }
 
-#[derive(Encode, Decode)]
+#[derive(Serialize, Deserialize)]
 struct Job {
     settings: Settings,
     measurements: Vec<Measurement>,
     labels: Vec<super::Annotation>,
+    #[serde(skip)]
     meshes: Vec<Mesh>,
     entities: Vec<Instance>,
     camera_position: Vec3,
@@ -171,6 +178,44 @@ impl Job {
         }
     }
 
+    fn write(&self, path: &Path) -> io::Result<()> {
+        let file = BufWriter::new(fs::File::create(path)?);
+        let mut out = Writer::new(file, FIGURE, MAX_JOB_BYTES)?;
+
+        // Both ends run the same binary. Omit repeated field names for large scenes.
+        let job = rmp_serde::to_vec(&(self.meshes.len(), self)).map_err(io::Error::other)?;
+        out.bytes(JOB, &job)?;
+        drop(job);
+
+        for mesh in &self.meshes {
+            out.bytes(MESH, &mesh::encode(mesh)?)?;
+        }
+
+        out.finish()
+    }
+
+    fn read(path: &Path) -> io::Result<Self> {
+        let mut input = Reader::new(fs::File::open(path)?, FIGURE, MAX_JOB_BYTES)?;
+        let mut job: Option<(usize, Self)> = None;
+        let mut meshes = Vec::new();
+        while let Some(packet) = input.next()? {
+            match packet.tag {
+                JOB => packet.decode_once(&mut job)?,
+                MESH => meshes.push(mesh::decode(&packet.bytes()?)?),
+                _ => packet.skip()?,
+            }
+        }
+
+        let (count, mut job) = job.ok_or_else(|| invalid("Missing render job"))?;
+        if count != meshes.len() || job.entities.iter().any(|e| e.mesh >= count) {
+            return Err(invalid("Invalid figure mesh references"));
+        }
+
+        job.meshes = meshes;
+
+        Ok(job)
+    }
+
     fn scene(&mut self) -> Scene {
         Scene {
             meshes: std::mem::take(&mut self.meshes),
@@ -216,6 +261,10 @@ impl Job {
             ..Default::default()
         }
     }
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 struct Workspace(PathBuf);
@@ -264,15 +313,12 @@ pub(super) fn run(
     if cancel.load(Ordering::Relaxed) {
         return Err("Render cancelled.".into());
     }
+
     let job = Job::new(scene, settings.clone(), measurements, labels);
-    let mut input =
-        BufWriter::new(fs::File::create(workspace.0.join("scene.bin")).map_err(|e| e.to_string())?);
-    bincode::encode_into_std_write(&job, &mut input, bincode::config::standard())
+    job.write(&workspace.0.join("scene.bin"))
         .map_err(|e| e.to_string())?;
-    use std::io::Write;
-    input.flush().map_err(|e| e.to_string())?;
-    drop(input);
     drop(job);
+
     if cancel.load(Ordering::Relaxed) {
         return Err("Render cancelled.".into());
     }
@@ -350,14 +396,9 @@ fn wait_for_worker(
 }
 
 fn render_job(root: &Path) -> Result<(), String> {
-    let mut input =
-        BufReader::new(fs::File::open(root.join("scene.bin")).map_err(|e| e.to_string())?);
-    let mut job: Job = bincode::decode_from_std_read(
-        &mut input,
-        bincode::config::standard().with_limit::<536_870_912>(),
-    )
-    .map_err(|e| e.to_string())?;
+    let mut job = Job::read(&root.join("scene.bin")).map_err(|e| e.to_string())?;
     job.settings.validate()?;
+
     let mut scene = job.scene();
     fs::write(root.join("progress.txt"), "Preparing smooth geometry…")
         .map_err(|e| e.to_string())?;

@@ -682,7 +682,6 @@ pub(in crate::ui::popup) fn form_ui(
     let had_force_field_model = form.params.task == OrcaTask::Qmmm && !form.params.qm_surff();
 
     ui.horizontal_wrapped(|ui| {
-        ui.label("Input mode");
         selector_box().show(ui, |ui| {
             for mode in InputMode::ALL {
                 if selector_option(ui, form.mode == mode, mode.label()).clicked()

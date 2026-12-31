@@ -59,7 +59,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     result.map_err(|e| e.to_string())
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, bincode::Encode, bincode::Decode)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Settings {
     width: u32,
@@ -143,7 +143,7 @@ impl Settings {
     }
 }
 
-#[derive(Clone, bincode::Encode, bincode::Decode)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Measurement {
     a: Vec3,
     b: Vec3,
@@ -152,7 +152,7 @@ pub(super) struct Measurement {
     color: Option<[u8; 3]>,
 }
 
-#[derive(Clone, bincode::Encode, bincode::Decode)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Annotation {
     position: Vec3,
     text: String,

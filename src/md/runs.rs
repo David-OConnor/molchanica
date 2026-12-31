@@ -34,7 +34,7 @@ use super::{
 };
 use crate::{
     cam::{VIEW_DIR_FRONT, reset_camera},
-    project::{MD_INPUTS_FILE, MD_MOLECULE_SET_FILE, MdInputs, load_md_mol_set},
+    project::{MD_MOLECULE_SET_FILE, MdInputs, load_md_mol_set},
     state::State,
     util::{handle_err, handle_success},
 };
@@ -343,7 +343,7 @@ fn load(dir: &Path, legacy: Option<&str>, max_gb: f32) -> io::Result<LoadedRun> 
             },
         )
     } else {
-        let is_dynamics = dir.join(MD_INPUTS_FILE).is_file()
+        let is_dynamics = MdInputs::file_name(dir).is_some()
             || dir
                 .file_name()
                 .unwrap_or_default()
@@ -454,7 +454,7 @@ fn load_binary_run(
         .or_else(|| files(dir).into_iter().find(|path| extension(path, "top")));
 
     let mut native_inputs = if !legacy && backend == MdBackend::Dynamics {
-        named(dir, &[MD_INPUTS_FILE]).and_then(|path| match MdInputs::load(&path) {
+        MdInputs::path(dir).and_then(|path| match MdInputs::load(&path) {
             Ok(saved) => Some(saved),
             Err(error) => {
                 eprintln!("Could not restore {}: {error}", path.display());
@@ -646,7 +646,7 @@ pub(super) fn restore_gro_mol_set(path: &Path, gro: &Gro) -> Option<ViewerMolSet
         && matches_run_gro(path, gro, &["confout.gro"])
     {
         saved = load_md_mol_set(&sidecar).ok();
-    } else if let Some(sidecar) = named(dir, &[MD_INPUTS_FILE])
+    } else if let Some(sidecar) = MdInputs::path(dir)
         && matches_run_gro(path, gro, &["confout.gro", "conf.gro"])
     {
         saved = MdInputs::load(&sidecar).ok().map(|inputs| inputs.viewer);

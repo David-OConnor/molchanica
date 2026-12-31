@@ -6,6 +6,7 @@ use mol_defs::molecules::{MolGenericRef, MolType, Residue, common::MoleculeCommo
 use na_seq::Element;
 
 use super::{
+    atom_pairs::Editor,
     protein_res_management::{ChainAction, chain_buttons},
     sterics,
 };
@@ -13,7 +14,6 @@ use crate::{
     cam,
     drawing::{MoleculeView, representations::MovePreview},
     mol_manip,
-    mol_placement::place,
     selection::{
         SelAtom, Selection,
         expression::{object_key, objects},
@@ -115,6 +115,7 @@ pub(crate) struct MoveTo {
     search: String,
     chains_excluded: HashSet<Option<String>>,
     resolve_clashes: bool,
+    pairs: Editor,
 }
 
 impl MoveTo {
@@ -197,7 +198,7 @@ impl MoveTo {
             .unwrap_or(0);
 
         let row_height = ui.spacing().interact_size.y;
-        let list_height = 280.;
+        let list_height = if self.pairs.enabled { 145. } else { 280. };
         let mut list = ScrollArea::vertical().max_height(list_height);
         if changed || self.selected.is_none() {
             let stride = row_height + ui.spacing().item_spacing.y;
@@ -346,6 +347,7 @@ pub(in crate::ui) fn buttons(state: &mut State, ui: &mut Ui) {
             search: String::new(),
             chains_excluded: HashSet::new(),
             resolve_clashes: true,
+            pairs: Editor::default(),
         });
     }
 
@@ -364,11 +366,16 @@ pub(super) fn show(
     };
 
     let source = dialog.source;
-    let Some(mobile) = state.active_mol() else {
+    let Some(mobile) = state.get_mol(source.0, source.1) else {
         return;
     };
 
-    if state.volatile.active_mol != Some(source)
+    let picking_reference = dialog.pairs.enabled
+        && dialog
+            .selected
+            .as_ref()
+            .is_some_and(|t| state.volatile.active_mol == Some(t.object));
+    if (state.volatile.active_mol != Some(source) && !picking_reference)
         || object_key(&mobile) != dialog.source_key
         || state.volatile.operating_mode != OperatingMode::Primary
     {
@@ -379,21 +386,26 @@ pub(super) fn show(
     let heading = format!("Move {} · {heavy} heavy atoms", mobile.name());
     let mut apply = false;
     let open = super::show_popup(
-        super::popup("Move to").default_width(530.),
+        super::popup("Move to").default_width(530.).vscroll(true),
         ui.ctx(),
         |ui| {
             ui.label(heading);
             dialog.target_list(state, scene, ui, updates, heavy);
             ui.separator();
 
-            let ready = can_move(state, heavy, dialog.selected.as_ref());
+            let complete = dialog
+                .pairs
+                .show(state, source, dialog.selected.as_ref(), ui);
+            let ready = complete && can_move(state, heavy, dialog.selected.as_ref());
             apply = ui
                 .add_enabled(
                     ready,
                     Button::new(RichText::new("Move").color(COLOR_ACTION)),
                 )
-                .on_hover_text("Rotate bonds to fit the target while preserving bond lengths.")
-                .on_disabled_hover_text("Choose a target with heavy atoms and pause MD.")
+                .on_hover_text(
+                    "Fit this molecule to the reference. Undo restores the previous pose.",
+                )
+                .on_disabled_hover_text("Choose a reference, complete any atom pairs and pause MD.")
                 .clicked();
         },
     );
@@ -411,11 +423,23 @@ pub(super) fn show(
         return;
     };
 
-    if let Err(e) = move_to(state, scene, redraw, updates, source, target) {
+    if let Err(e) = move_to(state, scene, redraw, updates, source, target, &dialog.pairs) {
         handle_err(&mut state.ui, e);
         state.ui.popup.move_to = Some(dialog);
-    } else if dialog.resolve_clashes {
-        sterics::after_move(state, scene, redraw, updates, source, target);
+        return;
+    }
+
+    state.volatile.active_mol = Some(source);
+    if dialog.resolve_clashes {
+        sterics::after_move(
+            state,
+            scene,
+            redraw,
+            updates,
+            source,
+            target,
+            dialog.pairs.restraints(),
+        );
     }
 }
 
@@ -427,15 +451,15 @@ pub(in crate::ui) fn preview(state: &mut State) -> Option<MovePreview> {
         return None;
     }
 
-    let target = if let Some(dialog) = &state.ui.popup.move_to {
-        dialog.selected.clone()?
+    let (target, overlay) = if let Some(dialog) = &state.ui.popup.move_to {
+        (dialog.selected.clone()?, dialog.pairs.overlay())
     } else if state.ui.popup.quantum_chem {
         let qc = state.ui.tool_windows.quantum_chem();
         if qc.busy() {
             return None;
         }
 
-        qc.pocket.move_target()?.clone()
+        (qc.pocket.move_target()?.clone(), qc.pocket.move_overlay())
     } else {
         return None;
     };
@@ -450,11 +474,14 @@ pub(in crate::ui) fn preview(state: &mut State) -> Option<MovePreview> {
         _ => state.ui.mol_view,
     };
 
-    Some(MovePreview::new(
-        mol.common(),
-        subset,
-        view == MoleculeView::SpaceFill,
-    ))
+    let mut preview = MovePreview::new(mol.common(), subset, view == MoleculeView::SpaceFill);
+    if let Some(((kind, index), xyz)) = overlay
+        && let Some(mobile) = state.get_mol(kind, index)
+    {
+        preview.add_fit(mobile.common(), &xyz);
+    }
+
+    Some(preview)
 }
 
 pub(super) fn can_move(state: &State, heavy: usize, target: Option<&Target>) -> bool {
@@ -468,6 +495,7 @@ pub(super) fn move_to(
     updates: &mut EngineUpdates,
     source: Object,
     target: &Target,
+    pairs: &Editor,
 ) -> Result<(), String> {
     let mobile = state
         .get_mol(source.0, source.1)
@@ -480,7 +508,7 @@ pub(super) fn move_to(
     }
 
     let (fixed, subset) = target.resolve(state)?;
-    let placement = place(mobile.common(), fixed.common(), subset)?;
+    let placement = pairs.place(mobile.common(), fixed.common(), subset)?;
 
     mol_manip::end_transform(state, scene, false, redraw, updates);
     sterics::apply_pose(
@@ -493,7 +521,9 @@ pub(super) fn move_to(
         "Move to",
     )?;
 
-    let detail = if placement.matched == 0 {
+    let detail = if pairs.enabled {
+        format!("Anchor RMSD {:.3} Å", placement.rmsd)
+    } else if placement.matched == 0 {
         "aligned heavy-atom centers".into()
     } else {
         format!(

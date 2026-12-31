@@ -1796,7 +1796,7 @@ fn validate_gfnff_positions(
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Default, Encode, Decode)]
+#[derive(Clone, Copy, PartialEq, Default, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub enum MdBackend {
     #[default]
     Dynamics,

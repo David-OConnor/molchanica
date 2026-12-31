@@ -245,7 +245,6 @@ pub(in crate::ui::popup) fn form_ui(
     let mut event = FormEvent::default();
 
     ui.horizontal_wrapped(|ui| {
-        ui.label("Input mode");
         selector_box().show(ui, |ui| {
             for mode in InputMode::ALL {
                 if selector_option(ui, form.mode == mode, mode.label()).clicked()
@@ -620,7 +619,7 @@ pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, u
             Grid::new("rustiq_scf_grid").show(ui, |ui| {
                 let mut row = |label: &str, value: String| {
                     ui.label(label);
-                    ui.label(RichText::new(value).color(Color32::WHITE));
+                    ui.label(value);
                     ui.end_row();
                 };
 
@@ -658,6 +657,4 @@ pub(in crate::ui::popup) fn details_ui(details: &Value, lists: &mut PageLists, u
         });
 
     orbital_energies_ui(details, "rustiq_orbitals", lists, ui);
-
-    ui.separator();
 }

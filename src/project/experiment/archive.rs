@@ -175,9 +175,9 @@ impl Bundle {
                     "{folder} lacks result.json. Some results may be unavailable when reopened."
                 ));
             }
-            if run.backend == "dynamics"
-                && !source.directory.join(project::MD_INPUTS_FILE).is_file()
-            {
+
+            let md_inputs = project::MdInputs::file_name(&source.directory);
+            if run.backend == "dynamics" && md_inputs.is_none() {
                 warnings.push(format!("{folder} lacks the native MD input snapshot."));
             }
 
@@ -193,7 +193,6 @@ impl Bundle {
                 "submitted-form.json",
                 "input.inp",
                 "calculation.toml",
-                project::MD_INPUTS_FILE,
                 "result.json",
                 "energy.json",
                 "logp.json",
@@ -201,6 +200,7 @@ impl Bundle {
             ]
             .into_iter()
             .filter(|f| source.directory.join(f).is_file())
+            .chain(md_inputs)
             .collect::<Vec<_>>();
             if !records.is_empty() {
                 notes.push_str(&format!(

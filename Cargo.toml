@@ -7,7 +7,7 @@ edition = "2024"
 
 
 [dependencies]
-graphics = { version = "0.6.9", features = ["app_utils"] }
+graphics = "0.6.9"
 egui = "0.37.0"
 # Offscreen publication rendering, using the same GPU stack as the interactive engine.
 wgpu = "30.0.1"
@@ -25,15 +25,15 @@ egui_plot = "0.38.0"  # For Rama plots
 
 # My own libraries here, many of which were designed specilfically for use
 # with Molchanica.
-lin_alg = { version = "1.4.3", features = ["encode"] }
-na_seq = "0.3.16"
+lin_alg = { version = "1.4.3", features = ["serde", "encode"] }
+na_seq = { version = "0.3.16", features = ["serde"] }
 bio_apis = { version = "0.3.1", features = ["encode"] }
-bio_files = { version = "0.5.5", features = ["encode", "axtb"] }
+bio_files = { version = "0.5.5", features = ["serde", "encode", "axtb"] }
 bio_tools = "0.1.6"
 mcubes = "0.1.7"
-dynamics = { version = "0.2.7", features = ["encode"] }
+dynamics = { version = "0.2.7", features = ["serde", "encode"] }
 ewald = { version = "0.2.0" }
-mol_defs = { version = "0.1.1", features = ["render"] }
+mol_defs = { version = "0.1.1", features = ["serde", "render"] }
 chematic = { version = "1.3.16", default-features = false, features = ["chem", "smarts", "fp", "rxn", "depict"] }
 
 # ADME and synthesis are private, unpublished crates. Cargo requires path deps to exist even when
@@ -60,14 +60,16 @@ bytesize = { version = "2.9", optional = true }
 # Shared updater for the About popup, without the optional `gui` feature.
 software_manager = "0.1.2"
 
-# For loading and saving config
+# Legacy projects, run files and render jobs
 bincode = "2.0.1"  # todo: Replace
 rayon = "1.12"
 
 rand = "0.10"
 regex = "1.13"
-chrono = "0.4"
-serde = { version = "1.0", features = ["derive"] }
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
+rmp-serde = "1.3"
+serde_bytes = "0.11"
 
 # For structure prediction (Boltz-2, Chai-1, ESMFold 2, OpenDDE, Protenix)
 # and external tools (ProteinMPNN),

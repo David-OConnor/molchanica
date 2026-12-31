@@ -1,84 +1,113 @@
 //! Shared quantum chemistry results.
 
+use std::path::PathBuf;
+
 use egui::{
-    CollapsingHeader, Color32, Grid, Label, RichText, Sense, Ui,
+    CollapsingHeader, Color32, Grid, Label, RichText, Sense, TextStyle, Ui, WidgetText,
     collapsing_header::{CollapsingState, paint_default_icon},
 };
 use hartree::core::units::HARTREE_TO_EV;
 use na_seq::Element;
 use serde_json::Value;
 
-use super::{QcApply, QcRequest};
+use super::{QcApply, QcRequest, bond_orders};
 use crate::{
-    external_tools::Tool,
+    external_tools::{Tool, shared_adapter::AdapterResult},
     quantum_chem::{KCAL_PER_HARTREE, runs::MolTarget},
-    ui::{COLOR_ACTION, COLOR_AMBER, popup::flex_lists::PageLists},
+    ui::{COL_SPACING, COLOR_ACTION, COLOR_AMBER, popup::flex_lists::PageLists},
 };
 
-pub(in crate::ui::popup) fn summary_ui(
-    details: &Value,
+pub(in crate::ui::popup) const COLOR_RESULT: Color32 = Color32::LIGHT_GRAY;
+
+pub(in crate::ui::popup) fn show(
+    result: &AdapterResult,
     tool: Tool,
+    calculation: &str,
     is_ts: bool,
     lists: &mut PageLists,
     ui: &mut Ui,
-) -> Option<QcRequest> {
+) -> (Option<PathBuf>, Option<QcRequest>) {
+    let details = &result.details;
     let target = MolTarget::from_json(&details["molecule"]);
-    let title = match tool {
-        Tool::Psi4 => {
-            super::psi4_summary_ui(details, lists, ui);
-            return charges_ui(details, target.as_ref(), lists, ui);
-        }
-        Tool::PyScf => {
-            super::pyscf_summary_ui(details, lists, ui);
-            return charges_ui(details, target.as_ref(), lists, ui);
-        }
-        Tool::Orca => "ORCA calculation",
-        Tool::Xtb => "xTB calculation",
-        Tool::Gxtb => "g-xTB calculation",
-        Tool::Axtb => "axtb calculation",
-        Tool::Hartree => "Hartree calculation",
-        #[cfg(feature = "rustiq")]
-        Tool::RustIq => "RustiQ calculation",
-        #[cfg(cuest)]
-        Tool::Cuest => "cuEST calculation",
-        _ => return None,
-    };
+    header_ui(details, calculation, target.as_ref(), ui);
 
-    ui.strong(title);
-    let warnings = details["warnings"].as_array().into_iter().flatten();
-    for warning in [
-        &details["irc_warning"],
-        &details["orbital_warning"],
-        &details["plot_warning"],
-        &details["gpu_warning"],
-    ]
-    .into_iter()
-    .chain(warnings)
-    .filter_map(Value::as_str)
-    {
-        ui.colored_label(COLOR_AMBER, warning);
-    }
+    ui.scope(|ui| {
+        ui.visuals_mut().widgets.noninteractive.fg_stroke.color = COLOR_RESULT;
 
+        let mut request = None;
+        match tool {
+            Tool::Psi4 => super::psi4_summary_ui(details, lists, ui),
+            Tool::PyScf => super::pyscf_summary_ui(details, lists, ui),
+            _ => {
+                request = super::optimization_ui(details, is_ts, ui);
+                properties_ui(details, ui);
+                indices_and_modes_ui(details, lists, ui);
+            }
+        }
+
+        let charges = charges_ui(details, target.as_ref(), lists, ui);
+        let orders = match tool {
+            Tool::Psi4 => bond_orders::psi4_ui(result, ui),
+            Tool::Orca | Tool::Hartree => bond_orders::mayer_ui(result, ui),
+            Tool::Xtb | Tool::Gxtb | Tool::Axtb => bond_orders::wiberg_ui(result, ui),
+            _ => None,
+        };
+
+        let save = super::scan_peak_ui(&details["scan_peak"], &result.directory, lists, ui);
+        match tool {
+            Tool::Orca => request = super::orca::details_ui(details, lists, ui).or(request),
+            Tool::Axtb => super::axtb::details_ui(details, lists, ui),
+            Tool::Hartree => super::hartree::details_ui(details, lists, ui),
+            #[cfg(feature = "rustiq")]
+            Tool::RustIq => super::rustiq::details_ui(details, lists, ui),
+            #[cfg(cuest)]
+            Tool::Cuest => super::cuest::details_ui(details, lists, ui),
+            _ => {}
+        }
+
+        ui.separator();
+
+        (save, orders.or(charges).or(request))
+    })
+    .inner
+}
+
+fn header_ui(details: &Value, calculation: &str, target: Option<&MolTarget>, ui: &mut Ui) {
     let summary = &details["summary"];
     ui.horizontal_wrapped(|ui| {
-        if let Some(task) = summary["task"].as_str() {
-            ui.label(task);
-        } else if let Some(solvent) = details["cosmors_solvent"].as_str() {
-            ui.label(format!("COSMO-RS ({solvent})"));
-        }
-        if let Some(method) = summary["method"].as_str() {
-            match summary["basis"].as_str().filter(|basis| !basis.is_empty()) {
-                Some(basis) => ui.label(format!("{method}/{basis}")),
-                None => ui.label(method),
-            };
-        }
+        ui.colored_label(Color32::WHITE, calculation);
         if let (Some(charge), Some(mult)) =
             (summary["charge"].as_i64(), summary["multiplicity"].as_u64())
         {
-            ui.label(format!("charge {charge}, multiplicity {mult}"));
+            ui.add(Label::new(format!("charge {charge}, multiplicity {mult}")).extend());
         }
         if let Some(solvation) = summary["solvation"].as_str() {
             ui.label(solvation);
+        }
+        if let Some(target) = target {
+            ui.label(format!("on {}", target.ident));
+        }
+
+        let input = match details["input_format"].as_str() {
+            Some("psithon") => Some("Psithon input"),
+            Some("psiapi") => Some("PsiAPI input"),
+            _ => None,
+        };
+        if let Some(input) = input {
+            ui.label(input);
+            if let Some(threads) = details["threads"].as_u64() {
+                ui.label(format!(
+                    "{threads} CPU thread{}",
+                    if threads == 1 { "" } else { "s" }
+                ));
+            }
+            if let Some(memory) = details["memory_mib"].as_f64() {
+                ui.label(format!("{memory} MiB"));
+            }
+        }
+
+        if let Some(device) = details["device"].as_str() {
+            ui.label(device.to_uppercase());
         }
         if details["execution"] == "wsl" {
             ui.label("WSL 2");
@@ -93,70 +122,88 @@ pub(in crate::ui::popup) fn summary_ui(
         } else if details["gpu_setup"] == true {
             ui.label("GPU RI-JK");
         }
-        if let Some(target) = &target {
-            ui.label(format!("on {}", target.ident));
-        }
     });
 
-    let mut request = super::optimization_ui(details, is_ts, ui);
-    let show_energy = !super::has_optimized_geometry(details);
-    Grid::new("qc_summary").show(ui, |ui| {
-        let mut row = |label: &str, value: String| {
-            ui.label(label);
-            ui.label(RichText::new(value).color(Color32::WHITE));
-            ui.end_row();
-        };
+    let warnings = details["warnings"].as_array().into_iter().flatten();
+    for warning in [
+        &details["irc_warning"],
+        &details["orbital_warning"],
+        &details["plot_warning"],
+        &details["gpu_warning"],
+    ]
+    .into_iter()
+    .chain(warnings)
+    .filter_map(Value::as_str)
+    {
+        ui.colored_label(COLOR_AMBER, warning);
+    }
+}
 
-        if show_energy && let Some(energy) = details["energy_hartree"].as_f64() {
-            row("Final energy", format!("{energy:.10} E_h"));
-        }
-        if let Some(h) = details["enthalpy_hartree"].as_f64() {
-            row("Enthalpy", format!("{h:.10} E_h"));
-        }
-        if let Some(g) = details["gibbs_hartree"].as_f64() {
-            row("Gibbs free energy", format!("{g:.10} E_h"));
-        }
-        if let Some(g) = details["solvation_hartree"].as_f64() {
-            if details["tool_slug"] == "orca" {
-                let kcal = details["solvation_kcal_mol"]
-                    .as_f64()
-                    .unwrap_or(g * KCAL_PER_HARTREE);
-                row(
-                    "Solvation free energy (ΔGsolv)",
-                    format!("{g:.12} E_h · {kcal:.6} kcal/mol"),
-                );
-            } else {
-                row(
-                    "Solvation free energy",
-                    format!("{g:.6} E_h · {:.2} kcal/mol", g * KCAL_PER_HARTREE),
-                );
-            }
-        }
-        if let (Some(homo), Some(lumo)) = (details["homo_ev"].as_f64(), details["lumo_ev"].as_f64())
-        {
-            row(
-                "HOMO / LUMO",
-                format!("{homo:.3} / {lumo:.3} eV · gap {:.3} eV", lumo - homo),
-            );
-        }
-        if let Some(dipole) = details["dipole_debye"].as_f64() {
-            row("Dipole moment", format!("{dipole:.4} D"));
-        }
-        if let Some(ip) = details["ip_ev"].as_f64() {
-            row("Vertical ionization potential", format!("{ip:.4} eV"));
-        }
-        if let Some(ea) = details["ea_ev"].as_f64() {
-            row("Vertical electron affinity", format!("{ea:.4} eV"));
-        }
-        if let Some(omega) = details["electrophilicity_ev"].as_f64() {
-            row("Global electrophilicity index", format!("{omega:.4} eV"));
-        }
-    });
+fn properties_ui(details: &Value, ui: &mut Ui) {
+    let mut properties = Vec::new();
 
-    if let Some(action) = charges_ui(details, target.as_ref(), lists, ui) {
-        request = Some(action);
+    if !super::has_optimized_geometry(details)
+        && let Some(energy) = details["energy_hartree"].as_f64()
+    {
+        properties.push(format!("Final energy   {energy:.10} E_h"));
+    }
+    if let Some(dipole) = details["dipole_debye"].as_f64() {
+        properties.push(format!("Dipole moment   {dipole:.4} D"));
     }
 
+    if let Some(h) = details["enthalpy_hartree"].as_f64() {
+        properties.push(format!("Enthalpy   {h:.10} E_h"));
+    }
+    if let Some(g) = details["gibbs_hartree"].as_f64() {
+        properties.push(format!("Gibbs free energy   {g:.10} E_h"));
+    }
+    if let Some(g) = details["solvation_hartree"].as_f64() {
+        if details["tool_slug"] == "orca" {
+            let kcal = details["solvation_kcal_mol"]
+                .as_f64()
+                .unwrap_or(g * KCAL_PER_HARTREE);
+            properties.push(format!(
+                "Solvation free energy (ΔGsolv)   {g:.12} E_h · {kcal:.6} kcal/mol"
+            ));
+        } else {
+            properties.push(format!(
+                "Solvation free energy   {g:.6} E_h · {:.2} kcal/mol",
+                g * KCAL_PER_HARTREE
+            ));
+        }
+    }
+
+    if let (Some(homo), Some(lumo)) = (details["homo_ev"].as_f64(), details["lumo_ev"].as_f64()) {
+        properties.push(format!(
+            "HOMO / LUMO   {homo:.3} / {lumo:.3} eV · gap {:.3} eV",
+            lumo - homo
+        ));
+    }
+    if let Some(ip) = details["ip_ev"].as_f64() {
+        properties.push(format!("Vertical ionization potential   {ip:.4} eV"));
+    }
+    if let Some(ea) = details["ea_ev"].as_f64() {
+        properties.push(format!("Vertical electron affinity   {ea:.4} eV"));
+    }
+    if let Some(omega) = details["electrophilicity_ev"].as_f64() {
+        properties.push(format!("Global electrophilicity index   {omega:.4} eV"));
+    }
+
+    if properties.is_empty() {
+        return;
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = COL_SPACING;
+        for property in properties {
+            // Wrap between properties unless one is wider than the whole row.
+            let text = WidgetText::from(property);
+            ui.label(text.into_galley(ui, None, ui.available_width(), TextStyle::Body));
+        }
+    });
+}
+
+fn indices_and_modes_ui(details: &Value, lists: &mut PageLists, ui: &mut Ui) {
     if let Some(fukui) = details["fukui"].as_object() {
         let columns = ["f_plus", "f_minus", "f_zero"].map(|key| {
             fukui[key]
@@ -236,10 +283,6 @@ pub(in crate::ui::popup) fn summary_ui(
                 });
             });
     }
-
-    ui.separator();
-
-    request
 }
 
 pub(super) fn table_section(

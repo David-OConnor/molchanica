@@ -12,7 +12,7 @@ use crate::{
     state::State,
 };
 
-#[derive(Clone, Debug, PartialEq, bincode::Encode, bincode::Decode)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CommandMacro {
     pub name: String,
     pub body: String,

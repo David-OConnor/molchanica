@@ -36,7 +36,7 @@ use crate::{
     },
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Copy, PartialEq, Eq, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Field {
     Density,
     Spin,
@@ -53,7 +53,7 @@ impl Field {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Encode, Decode)]
+#[derive(Clone, Copy, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Region {
     pub low: [f64; 3],
     pub high: [f64; 3],
@@ -292,7 +292,7 @@ impl SpinSet {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Encode, Decode)]
+#[derive(Clone, Copy, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Request {
     pub region: Region,
     pub field: Field,

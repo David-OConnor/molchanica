@@ -5,22 +5,30 @@ pub(crate) mod files;
 use std::{
     collections::HashSet,
     fs::File,
-    io::{self, Read, Write},
+    io::{self, Read},
     path::Path,
     sync::Arc,
 };
 
-use bincode::{Decode, Encode};
+use bincode::Decode;
 use bio_files::md_params::ForceFieldParams;
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use flate2::read::GzDecoder;
 use mol_defs::molecules::{MolGenericRef, MoleculeGeneric, common::PartialChargeType};
+use serde::{Deserialize, Serialize};
 
-use super::{Molecule, active_site, invalid};
+use super::{
+    Molecule, active_site,
+    format::{MAX_SIDECAR, legacy_sidecar},
+    invalid,
+};
+use crate::packets::{self, QC, Reader, Tag, Writer};
 
 pub(crate) const FILE: &str = "molecules.mcqc";
-const MAGIC: &[u8] = b"MOLCHANICA-QC\0\x01";
+const LEGACY_MAGIC: &[u8] = b"MOLCHANICA-QC\0\x01";
+const COUNT: Tag = Tag(1, 1);
+const MOLECULE: Tag = Tag(2, 1);
 
-#[derive(Encode, Decode)]
+#[derive(Decode, Serialize, Deserialize)]
 struct Input {
     molecule: Molecule,
     /// Atom index for each exported row, in order.
@@ -209,37 +217,52 @@ pub(crate) fn save(dir: &Path, geometry: &str, sources: &[Source]) -> io::Result
     }
 
     files::write(&dir.join(files::DIR), geometry, sources)?;
-    let inputs: Vec<_> = sources.iter().map(Input::capture).collect();
-    let mut file = File::create(dir.join(FILE))?;
-    file.write_all(MAGIC)?;
-    let mut encoder = GzEncoder::new(file, Compression::fast());
-    bincode::encode_into_std_write(inputs, &mut encoder, bincode::config::standard())
-        .map_err(invalid)?;
-    encoder.finish()?;
 
-    Ok(())
+    packets::atomic_save(&dir.join(FILE), |file| {
+        let mut out = Writer::new(file, QC, MAX_SIDECAR)?;
+        out.write(COUNT, &sources.len())?;
+
+        for source in sources {
+            out.write(MOLECULE, &Input::capture(source))?;
+        }
+
+        out.finish()
+    })
+}
+
+fn read(mut file: File) -> io::Result<Vec<Source>> {
+    let mut header = [0; LEGACY_MAGIC.len()];
+    file.read_exact(&mut header)?;
+    if header == LEGACY_MAGIC {
+        let inputs: Vec<Input> = legacy_sidecar(GzDecoder::new(file))?;
+
+        return inputs.into_iter().map(Input::restore).collect();
+    }
+
+    let mut input = Reader::new(file, QC, MAX_SIDECAR)?;
+    let mut count = None;
+    let mut sources = Vec::new();
+    while let Some(packet) = input.next()? {
+        match packet.tag {
+            COUNT => packet.decode_once(&mut count)?,
+            MOLECULE => sources.push(packet.decode::<Input>()?.restore()?),
+            _ => packet.skip()?,
+        }
+    }
+
+    if count != Some(sources.len()) {
+        return Err(invalid("QC molecule count mismatch"));
+    }
+
+    Ok(sources)
 }
 
 pub(crate) fn load(dir: &Path) -> io::Result<Vec<Source>> {
-    let mut file = File::open(dir.join(FILE))?;
-    let mut header = [0; MAGIC.len()];
-    file.read_exact(&mut header)?;
-    if header != MAGIC {
-        return Err(invalid("Unsupported QC molecule file"));
-    }
-
-    let mut decoder = GzDecoder::new(file);
-    let config = bincode::config::standard().with_limit::<{ 256 << 20 }>();
-    let inputs: Vec<Input> =
-        bincode::decode_from_std_read(&mut decoder, config).map_err(invalid)?;
-    if inputs.is_empty() || decoder.read(&mut [0])? != 0 {
+    let mut sources = read(File::open(dir.join(FILE))?)?;
+    if sources.is_empty() {
         return Err(invalid("Invalid QC molecule file"));
     }
 
-    let mut sources = inputs
-        .into_iter()
-        .map(Input::restore)
-        .collect::<io::Result<Vec<_>>>()?;
     for (i, source) in sources.iter_mut().enumerate() {
         source.molecule.common_mut().path = files::original_path(&dir.join(files::DIR), i);
     }

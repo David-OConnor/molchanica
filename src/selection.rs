@@ -6,7 +6,6 @@ pub mod pick;
 
 use std::{collections::HashSet, fmt, fmt::Display, str::FromStr};
 
-use bincode::{Decode, Encode};
 use bio_files::ResidueType;
 use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::{
@@ -30,14 +29,14 @@ use crate::{
 const SEL_NEAR_PAD: f32 = 4.;
 
 /// One molecule's portion of a selection, evaluated against the currently loaded objects.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MoleculeAtoms {
     pub mol_type: MolType,
     pub mol_i: usize,
     pub atoms: Vec<usize>,
 }
 
-#[derive(Clone, PartialEq, Debug, Default)]
+#[derive(Clone, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum Selection {
     #[default]
     None,
@@ -1366,7 +1365,7 @@ fn multi_sel_helper(
 }
 
 /// Choose individual atoms/bonds or whole residues for selection and coloring.
-#[derive(Clone, Copy, PartialEq, Debug, Default, Encode, Decode)]
+#[derive(Clone, Copy, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum ViewSelLevel {
     #[default]
     AtomBond,

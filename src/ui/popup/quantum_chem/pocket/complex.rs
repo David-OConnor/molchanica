@@ -13,7 +13,7 @@ use crate::{
     ui::{
         COLOR_ACTION, COLOR_ACTIVE, COLOR_AMBER,
         popup::{
-            binding,
+            atom_pairs, binding,
             move_to::{self, Target},
             protein_res_management,
         },
@@ -94,6 +94,7 @@ pub(super) struct Placement {
     pub(super) slot: usize,
     pub(super) target: Option<Target>,
     pub(super) placed: bool,
+    pub(super) pairs: atom_pairs::Editor,
     search: String,
 }
 
@@ -102,6 +103,10 @@ fn ligand_name(state: &State, i: usize) -> String {
 }
 
 impl Window {
+    pub(in crate::ui::popup) fn move_overlay(&self) -> Option<atom_pairs::Overlay> {
+        self.placement.pairs.overlay()
+    }
+
     pub(in crate::ui::popup) fn move_target(&self) -> Option<&Target> {
         if !self.visible
             || self.settings.water
@@ -358,8 +363,7 @@ impl Window {
 
         let visible = has_visible_protein(p);
         if !visible {
-            self.placement.target = None;
-            self.placement.search.clear();
+            self.placement.clear_target();
             ui.colored_label(COLOR_AMBER, "Show at least one protein chain.");
         } else if !self.ligands.is_empty() {
             self.placement.show(
@@ -396,6 +400,7 @@ impl Window {
 
 impl Placement {
     pub(super) fn clear_target(&mut self) {
+        self.pairs = Default::default();
         self.target = None;
         self.search.clear();
     }
@@ -455,7 +460,7 @@ impl Placement {
             .response
             .on_hover_text(format!(
                 "Fit to a separate ligand or a hetero residue within {REFERENCE_DISTANCE} Å \
-                 of a visible amino acid. Uses heavy atoms on both sides."
+                 of a visible amino acid. Automatic alignment uses heavy atoms."
             ));
 
         pick
@@ -506,10 +511,7 @@ impl Placement {
                 return;
             }
 
-            let source = (MolType::Ligand, ligands[self.slot]);
-            let mobile = &state.ligands[source.1].common;
-            let heavy = move_to::heavy_count(mobile);
-            let is_2d = mobile.is_2d;
+            let heavy = move_to::heavy_count(&state.ligands[ligands[self.slot]].common);
             let pick = self.reference_picker(&state.peptides[protein], choices, heavy, ui);
 
             if let Some(target) = pick {
@@ -526,27 +528,39 @@ impl Placement {
             {
                 target.focus(state, scene, updates);
             }
-
-            let ready = !is_2d && move_to::can_move(state, heavy, self.target.as_ref());
-            if ui
-                .add_enabled(
-                    ready,
-                    Button::new(RichText::new("Move").color(COLOR_ACTION)),
-                )
-                .on_hover_text(
-                    "Fit the selected ligand to the reference. Undo restores its previous pose.",
-                )
-                .on_disabled_hover_text(
-                    "Choose a 3D ligand and a reference with heavy atoms. Pause MD before moving.",
-                )
-                .clicked()
-                && let Some(target) = &self.target
-            {
-                match move_to::move_to(state, scene, redraw, updates, source, target) {
-                    Ok(()) => self.placed = true,
-                    Err(error) => handle_err(&mut state.ui, error),
-                }
-            }
         });
+
+        let source = (MolType::Ligand, ligands[self.slot]);
+        let complete = self.pairs.show(state, source, self.target.as_ref(), ui);
+        let Some(target) = &self.target else { return };
+        if self.pairs.has_preview() {
+            self.placed = false;
+        }
+
+        let mobile = &state.ligands[source.1].common;
+        let ready = complete
+            && !mobile.is_2d
+            && move_to::can_move(state, move_to::heavy_count(mobile), self.target.as_ref());
+        if ui
+            .add_enabled(
+                ready,
+                Button::new(RichText::new("Move").color(COLOR_ACTION)),
+            )
+            .on_hover_text(
+                "Fit the selected ligand to the reference. Undo restores its previous pose.",
+            )
+            .on_disabled_hover_text(
+                "Choose a 3D ligand and a reference with heavy atoms. Pause MD before moving.",
+            )
+            .clicked()
+        {
+            match move_to::move_to(state, scene, redraw, updates, source, target, &self.pairs) {
+                Ok(()) => {
+                    self.pairs.dismiss_preview();
+                    self.placed = true;
+                }
+                Err(error) => handle_err(&mut state.ui, error),
+            }
+        }
     }
 }

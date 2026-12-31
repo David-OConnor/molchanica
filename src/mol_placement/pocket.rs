@@ -68,6 +68,12 @@ pub(crate) struct Environment {
     max_radius: f64,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct Restraints {
+    pub fixed: Vec<usize>,
+    pub rigid: bool,
+}
+
 pub(crate) enum Guide<'a> {
     Current,
     Pocket {
@@ -182,6 +188,7 @@ impl Environment {
         mol: &MoleculeCommon,
         old: &Report,
         guide: Guide<'_>,
+        restraints: &Restraints,
     ) -> Result<(Vec<Vec3>, Report), String> {
         let require_contact = matches!(guide, Guide::Pocket { .. });
         let (positions, explore) = match guide {
@@ -190,7 +197,7 @@ impl Environment {
                 (positions, explore && (!old.in_contact || old.total >= 4))
             }
         };
-        let positions = search(mol, self, positions, explore)?;
+        let positions = search(mol, self, positions, explore, restraints)?;
         let new = self.check(mol, &positions);
         if require_contact && !new.in_contact {
             return Err("The proposed pose is outside the pocket. Choose a closer reference. Pose unchanged.".into());
@@ -321,14 +328,37 @@ fn search(
     field: &Environment,
     guide: &[Vec3],
     explore: bool,
+    restraints: &Restraints,
 ) -> Result<Vec<Vec3>, String> {
-    if guide.len() != mol.atoms.len() || !guide.iter().copied().all(usable) {
+    let fixed = &restraints.fixed;
+    if guide.len() != mol.atoms.len()
+        || !guide.iter().copied().all(usable)
+        || fixed.iter().any(|&i| i >= guide.len())
+    {
         return Err("Invalid placement coordinates. Choose a different reference.".into());
     }
 
     let origin = center(mol, guide);
+    let explore = explore && fixed.is_empty();
     let mut hinges = conformation::hinges(mol);
-    hinges.retain(|h| !h.ring);
+    hinges.retain_mut(|h| {
+        if h.ring || restraints.rigid {
+            return false;
+        }
+
+        // Turn the opposite branch if the smaller one contains an anchor.
+        let moves = |&i: &usize| !h.axis.contains(&i) && h.moving.binary_search(&i).is_ok();
+        if fixed.iter().any(moves) {
+            if fixed.iter().any(|i| !h.axis.contains(i) && !moves(i)) {
+                return false;
+            }
+            let [a, b] = h.axis;
+            let start = if h.moving.contains(&a) { b } else { a };
+            h.moving = conformation::branch(&mol.adjacency_list, start, h.axis);
+        }
+
+        true
+    });
     let internal = internal_limits(mol, &hinges);
     let score = |pose: &[Vec3]| {
         if (center(mol, pose) - origin).magnitude_squared() > 2.5 * 2.5 {
@@ -421,11 +451,35 @@ fn search(
                     }
                 }
 
+                if let &[a, b] = fixed.as_slice() {
+                    let pivot = best[a];
+                    let axis = best[b] - pivot;
+                    if axis.magnitude_squared() > 1e-12 {
+                        for sign in [-1., 1.] {
+                            attempt(
+                                &mut best,
+                                &mut cost,
+                                pivot,
+                                axis.to_normalized(),
+                                sign * step,
+                                None,
+                            );
+                        }
+                    }
+                }
                 for axis in axes {
-                    let pivot = center(mol, &best);
+                    if fixed.len() >= 2 {
+                        break;
+                    }
+                    let pivot = fixed
+                        .first()
+                        .map_or_else(|| center(mol, &best), |&i| best[i]);
                     for sign in [-1., 1.] {
                         attempt(&mut best, &mut cost, pivot, axis, sign * step, None);
 
+                        if !fixed.is_empty() {
+                            continue;
+                        }
                         let shift = axis * (sign * step.min(0.5));
                         let moved: Vec<_> = best.iter().map(|&p| p + shift).collect();
                         let value = score(&moved);
@@ -480,6 +534,13 @@ fn search(
             "The search introduced an internal overlap. Try another reference. Pose unchanged."
                 .into(),
         );
+    }
+
+    if fixed
+        .iter()
+        .any(|&i| (best[i] - guide[i]).magnitude_squared() > 1e-12)
+    {
+        return Err("The proposed pose moved an anchor. Pose unchanged.".into());
     }
 
     if !cost.is_finite() || !best.iter().all(|p| p.magnitude_squared().is_finite()) {

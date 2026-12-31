@@ -1,13 +1,11 @@
-//! Code related to saving user *preferences*. e.g. opened molecules, view configuration etc.
-//!
-//! todo: Get away from bincode. Divide into packets, so perhaps there is some breaking for
-//! todo individual packet changes, but teh whole thing can't get broken by a small change to
-//! todo the format.
+//! Local preferences. Of interest, see the `file_format` module for our binary, packet
+//! based format used to manage both `.mca` (Local state, e.g. this `prefs` module) data, and project
+//! data as defined in the `project` module. The `project` module depends on this one for its
+//! file structure, but provides its own packets.
 
 use std::{
     collections::HashMap,
     fmt::Display,
-    io,
     path::{Path, PathBuf},
 };
 
@@ -19,8 +17,6 @@ use chrono::{DateTime, Utc};
 use dynamics::MdConfig;
 use graphics::{AmbientOcclusion, ControlScheme, GraphicsSettings};
 use lin_alg::f64::{Quaternion, Vec3};
-
-mod file_format;
 
 use mol_defs::{
     molecules::{MolIdent, MolType, common::MoleculeCommon, peptide::MoleculePeptide},
@@ -40,6 +36,8 @@ use crate::{
     },
 };
 
+mod file_format;
+
 pub const DEFAULT_PREFS_FILE: &str = "molchanica_prefs.mca";
 pub const DEFAULT_FLOOR_GRID_SPACING: u8 = 5;
 
@@ -47,18 +45,8 @@ pub const DEFAULT_FLOOR_GRID_SPACING: u8 = 5;
 // state updates set ToSave::save_flag instead of cloning and comparing the full state.
 pub const PREFS_SAVE_INTERVAL: u64 = 20; // seconds
 
-#[macro_export]
-macro_rules! parse_le {
-    ($bytes:expr, $t:ty, $range:expr) => {{ <$t>::from_le_bytes($bytes[$range].try_into().unwrap()) }};
-}
-
-#[macro_export]
-macro_rules! copy_le {
-    ($dest:expr, $src:expr, $range:expr) => {{ $dest[$range].copy_from_slice(&$src.to_le_bytes()) }};
-}
-
 /// Used to sequence how we handle each file type.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum OpenType {
     Peptide,
     Ligand,
@@ -125,7 +113,7 @@ impl From<MolType> for OpenType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OpenHistory {
     pub timestamp: DateTime<Utc>,
     pub path: PathBuf,
@@ -167,7 +155,7 @@ fn mol_orientation(mol: &MoleculeCommon) -> Option<Quaternion> {
     crate::superposition::fit_rotation(&mol.atom_posits, &local).ok()
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ControlSchemeType {
     Free,
     Arc,
@@ -183,12 +171,15 @@ impl ControlSchemeType {
         }
     }
 }
-#[derive(Clone, PartialEq)]
+
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Graphics {
     pub msaa: MsaaSetting,
     /// Set once the user picks an MSAA setting. Until then, `msaa` follows the GPU: none on
     /// integrated GPUs, whose render targets live in system RAM. See `render::apply_msaa_gpu_default`.
     pub msaa_user_set: bool,
+    #[serde(with = "file_format::Ao")]
     pub ambient_occlusion: AmbientOcclusion,
     /// World-space radius of the ambient-occlusion sample hemisphere, in Å. Larger values
     /// shade broader hollows; smaller ones pick out only tight crevices.
@@ -242,7 +233,8 @@ impl Graphics {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ControlSettings {
     /// Direct conversion from engine standard
     pub movement_speed: u8,
@@ -261,8 +253,10 @@ impl Default for ControlSettings {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct MdPrefs {
+    #[serde(skip)]
     pub config: MdConfig,
     pub num_steps: u32,
     pub dt: f32,
@@ -291,8 +285,10 @@ impl Default for MdPrefs {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct UiPrefs {
+    #[serde(skip_serializing_if = "file_format::transient")]
     pub selection: Selection,
     pub cam_snapshots: Vec<CamSnapshot>,
     pub mol_view: MoleculeView,
@@ -384,7 +380,7 @@ pub struct ToSave {
     pub external_executables: HashMap<crate::external_tools::Tool, PathBuf>,
     #[cfg(windows)]
     pub quantum_wsl: crate::external_tools::wsl::Settings,
-    /// For remote runs. Empty runs them anonymously.
+    /// Session only. Never serialized.
     pub athanor_api_token: String,
 }
 
@@ -450,7 +446,7 @@ impl ToSave {
 
 /// Camera clipping and distance fading. Manual distances are in tenths of an Å
 /// for the near plane and Å for the far fade center.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DepthMode {
     #[default]
     Disabled,
@@ -459,7 +455,7 @@ pub enum DepthMode {
 }
 
 /// Generally, data here only applies if a protein is present.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PerMolToSave {
     chain_vis: Vec<bool>,
     pub docking_site: DockingSite,
@@ -513,148 +509,6 @@ impl PerMolToSave {
             docking_site_posit: lig_posit,
             lig_atom_positions,
         }
-    }
-
-    // Hand-rolled (de)serialization, inline with the `copy_le!` / `parse_le!` macros. Defined here,
-    // rather than in `prefs_file_format`, so it can access this struct's private fields. The
-    // deeply-nested external types (`PdbDataResults`, `FilesAvailable`, `Vec3`) are stored as
-    // length-prefixed bincode blobs; everything else is hand-rolled.
-    pub(crate) fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-
-        out.extend_from_slice(&(self.chain_vis.len() as u32).to_le_bytes());
-        for v in &self.chain_vis {
-            out.push(*v as u8);
-        }
-
-        // Removed field; slot kept so existing files parse.
-        out.push(0);
-
-        let ds = self.docking_site.to_bytes();
-        out.extend_from_slice(&(ds.len() as u32).to_le_bytes());
-        out.extend_from_slice(&ds);
-
-        out.push(self.show_docking_tools as u8);
-        out.push(self.res_coloring.to_u8());
-        out.push(self.aatom_color_by_charge as u8);
-        out.push(self.show_aa_seq as u8);
-
-        match &self.rcsb_data {
-            Some(x) => {
-                out.push(1);
-                let b = bincode::encode_to_vec(x, bincode::config::standard()).unwrap_or_default();
-                out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-                out.extend_from_slice(&b);
-            }
-            None => out.push(0),
-        }
-        match &self.rcsb_files_avail {
-            Some(x) => {
-                out.push(1);
-                let b = bincode::encode_to_vec(x, bincode::config::standard()).unwrap_or_default();
-                out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-                out.extend_from_slice(&b);
-            }
-            None => out.push(0),
-        }
-
-        let c = bincode::encode_to_vec(&self.docking_site_posit, bincode::config::standard())
-            .unwrap_or_default();
-        out.extend_from_slice(&(c.len() as u32).to_le_bytes());
-        out.extend_from_slice(&c);
-        let l = bincode::encode_to_vec(&self.lig_atom_positions, bincode::config::standard())
-            .unwrap_or_default();
-        out.extend_from_slice(&(l.len() as u32).to_le_bytes());
-        out.extend_from_slice(&l);
-
-        out
-    }
-
-    #[allow(unused_assignments)]
-    pub(crate) fn from_bytes(data: &[u8]) -> io::Result<Self> {
-        let mut i = 0;
-
-        let n = parse_le!(data, u32, i..i + 4) as usize;
-        i += 4;
-        let mut chain_vis = Vec::with_capacity(n);
-        for _ in 0..n {
-            chain_vis.push(data[i] != 0);
-            i += 1;
-        }
-
-        // Removed field: A flag, then a u64 if set.
-        if data[i] != 0 {
-            i += 8;
-        }
-        i += 1;
-
-        let len = parse_le!(data, u32, i..i + 4) as usize;
-        i += 4;
-        let docking_site = DockingSite::from_bytes(&data[i..i + len])?;
-        i += len;
-
-        let show_docking_tools = data[i] != 0;
-        i += 1;
-        let res_coloring = ResColoring::from_u8(data[i]);
-        i += 1;
-        let aatom_color_by_charge = data[i] != 0;
-        i += 1;
-        let show_aa_seq = data[i] != 0;
-        i += 1;
-
-        let has = data[i] != 0;
-        i += 1;
-        let rcsb_data = if has {
-            let len = parse_le!(data, u32, i..i + 4) as usize;
-            i += 4;
-            let v = bincode::decode_from_slice(&data[i..i + len], bincode::config::standard())
-                .unwrap()
-                .0;
-            i += len;
-            Some(v)
-        } else {
-            None
-        };
-        let has = data[i] != 0;
-        i += 1;
-        let rcsb_files_avail = if has {
-            let len = parse_le!(data, u32, i..i + 4) as usize;
-            i += 4;
-            let v = bincode::decode_from_slice(&data[i..i + len], bincode::config::standard())
-                .unwrap()
-                .0;
-            i += len;
-            Some(v)
-        } else {
-            None
-        };
-
-        let len = parse_le!(data, u32, i..i + 4) as usize;
-        i += 4;
-        let docking_site_posit =
-            bincode::decode_from_slice(&data[i..i + len], bincode::config::standard())
-                .unwrap()
-                .0;
-        i += len;
-        let len = parse_le!(data, u32, i..i + 4) as usize;
-        i += 4;
-        let lig_atom_positions =
-            bincode::decode_from_slice(&data[i..i + len], bincode::config::standard())
-                .unwrap()
-                .0;
-
-        Ok(Self {
-            chain_vis,
-            docking_site,
-            show_docking_tools,
-            res_coloring,
-            aatom_color_by_charge,
-            show_aa_seq,
-            rcsb_data,
-            rcsb_files_avail,
-            docking_site_posit,
-            lig_atom_positions,
-        })
     }
 }
 

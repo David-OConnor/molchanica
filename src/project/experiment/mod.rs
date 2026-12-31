@@ -10,9 +10,9 @@ use std::{
     sync::Arc,
 };
 
-use bincode::{Decode, Encode};
+use bincode::Decode;
 use dynamics::{MdConfig, MolDynamics, snapshot::SnapshotEnergyData};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
@@ -34,7 +34,7 @@ pub(crate) fn resolve(root: &Path, relative: &Path) -> std::io::Result<PathBuf> 
     Ok(root.join(relative))
 }
 
-#[derive(Default, Encode, Decode)]
+#[derive(Default, Decode)]
 pub(crate) struct Experiment {
     pub originals: HashMap<PathBuf, Arc<[u8]>>,
     pub runs: Vec<Run>,
@@ -77,7 +77,7 @@ impl Experiment {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Encode, Decode, Serialize)]
+#[derive(Clone, Copy, PartialEq, Decode, Serialize, Deserialize)]
 pub(crate) enum Kind {
     Quantum,
     Dynamics,
@@ -102,7 +102,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Encode, Decode, Serialize)]
+#[derive(Clone, Decode, Serialize, Deserialize)]
 pub(crate) struct Run {
     pub kind: Kind,
     pub directory: PathBuf,

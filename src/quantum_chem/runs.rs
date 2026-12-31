@@ -241,9 +241,17 @@ fn start_label(stamp: u64) -> String {
     started.format("%b %-d %H:%M").to_string()
 }
 
+#[derive(Default)]
+pub struct ResultLabels {
+    pub title: String,
+    pub calculation: String,
+}
+
 /// Copies may have been renamed. Use the original run directory for the start time.
-pub fn result_label(result: &AdapterResult) -> String {
+pub fn result_labels(tool: Tool, result: &AdapterResult) -> ResultLabels {
     let details = &result.details;
+    let summary = &details["summary"];
+    let submitted = read_json(&result.directory.join(SUBMITTED_FILE)).unwrap_or_default();
     let stamp = details["run_log_dir"]
         .as_str()
         .and_then(|dir| dir.rsplit(['/', '\\']).next())
@@ -252,19 +260,41 @@ pub fn result_label(result: &AdapterResult) -> String {
     let title = read_json(&result.directory.join(FORM_FILE))
         .and_then(|form| text(&form["title"]))
         .or_else(|| text(&details["molecule"]["ident"]))
-        .or_else(|| {
-            let submitted = read_json(&result.directory.join(SUBMITTED_FILE))?;
+        .or_else(|| text(&submitted["molecule_name"]))
+        .or_else(|| text(&submitted["calculation"]))
+        .or_else(|| text(&summary["task"]));
 
-            text(&submitted["molecule_name"]).or_else(|| text(&submitted["calculation"]))
-        })
-        .or_else(|| text(&details["summary"]["task"]));
-
-    stamp
+    let title = stamp
         .into_iter()
         .map(start_label)
         .chain(title)
         .collect::<Vec<_>>()
-        .join(" · ")
+        .join(" · ");
+
+    let backend = match tool {
+        Tool::Axtb => "axtb",
+        #[cfg(cuest)]
+        Tool::Cuest => "cuEST",
+        _ => tool.spec().name(),
+    };
+    let task = text(&summary["task"])
+        .or_else(|| text(&details["cosmors_solvent"]).map(|s| format!("COSMO-RS ({s})")))
+        .or_else(|| text(&submitted["calculation"]));
+    let mut method = text(&summary["method"]).or_else(|| text(&submitted["method"]));
+    if let Some(method) = &mut method
+        && let Some(basis) = text(&summary["basis"]).or_else(|| text(&submitted["basis"]))
+    {
+        method.push('/');
+        method.push_str(&basis);
+    }
+
+    let calculation = [Some(backend.to_owned()), task, method]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+
+    ResultLabels { title, calculation }
 }
 
 fn entry(stamp: u64, tool: Tool, directory: PathBuf) -> Option<RecentRun> {
