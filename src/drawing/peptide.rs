@@ -528,7 +528,8 @@ pub fn draw_peptide(state: &mut State, scene: &mut Scene, updates: &mut EngineUp
             )
             && effective_mol_view_peptide(state, mol_i) == MoleculeView::Ribbon
     });
-    if has_other_ribbons {
+
+    if has_other_ribbons && !state.ui.visibility.hide_protein {
         draw_secondary_structure(
             &mut state.volatile.flags.update_ss_mesh,
             state.volatile.flags.ss_mesh_created,
@@ -594,8 +595,9 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
     // Dots and solvent-surface views still use shared mesh slots. Ribbons for other peptides
     // are collected into a second mesh by the scene flag handler.
     let mol_view = effective_mol_view_peptide(state, mol_i);
+    let show_ribbon = mol_view == MoleculeView::Ribbon && !ui.visibility.hide_protein;
 
-    if selected_peptide && mol_view == MoleculeView::Ribbon {
+    if selected_peptide && show_ribbon {
         let transform =
             if state.volatile.flags.ss_mesh_created && !state.volatile.flags.update_ss_mesh {
                 state.volatile.mol_manip.ribbon_mesh_transform
@@ -611,7 +613,8 @@ fn draw_peptide_one(state: &mut State, scene: &mut Scene, mol_i: usize) {
             scene,
         );
     }
-    if mol_view == MoleculeView::Ribbon {
+
+    if show_ribbon {
         entities.extend(ribbon_text_overlay_entities(mol, mol_active, ui));
     }
 
