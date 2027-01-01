@@ -114,10 +114,12 @@ pub(super) fn set_name(set: &MoleculeSmallTopology) -> &str {
         .unwrap_or("Unnamed")
 }
 
+pub(super) fn topology_text(text: impl Into<String>) -> RichText {
+    RichText::new(text).color(COLOR_SET)
+}
+
 fn set_label(ui: &mut Ui, set: &mut MoleculeSmallTopology) -> Response {
-    let title = RichText::new(format!("Topo - {}", set_name(set)))
-        .strong()
-        .color(COLOR_SET);
+    let title = topology_text(format!("Topo - {}", set_name(set))).strong();
     let label = Label::new(title)
         .truncate()
         .selectable(false)
@@ -254,7 +256,7 @@ fn pose_row(state: &State, i: usize, j: usize, ui: &mut Ui, action: &mut Option<
 
                 button.context_menu(|ui| {
                     if ui
-                        .button("Remove from topology")
+                        .button(topology_text("Remove from topology"))
                         .on_hover_text("Keep this conformer as an independent molecule.")
                         .clicked()
                     {
@@ -332,7 +334,15 @@ fn apply_action(
         }
         Action::Tool(i, j, tool) => {
             let k = state.conformer_ligand(i, j, MolVisibility::Visible, scene, updates)?;
-            mol_menu::open(state, scene, ui, redraw, (MolType::Ligand, k), tool);
+            mol_menu::open(
+                state,
+                scene,
+                ui,
+                redraw,
+                updates,
+                (MolType::Ligand, k),
+                tool,
+            );
         }
         Action::Move { set, from, to } => state.move_conformer(set, from, to)?,
         Action::Detach(i, j) => {

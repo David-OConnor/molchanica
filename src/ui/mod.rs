@@ -132,9 +132,6 @@ const _COLOR_OUT_SUCCESS: Color32 = Color32::LIGHT_GREEN; // Unused for now
 
 pub const _COLOR_POPUP: Color32 = Color32::from_rgb(20, 20, 30);
 
-// Number of characters to display. E.g. the molecular description. Often long.
-const MAX_TITLE_LEN: usize = 40;
-
 /// Below this much room left on its row, the selected atom or residue's data starts a new one.
 const SEL_DATA_WIDTH_MIN: f32 = 250.;
 

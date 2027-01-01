@@ -1,6 +1,6 @@
 #[cfg(feature = "adme")]
 use adme::{Adme, Toxicity};
-use egui::{Color32, ScrollArea, Ui};
+use egui::{Color32, Ui};
 use lin_alg::f64::Vec3;
 use mol_defs::{
     molecules::{MolIdent, small::MoleculeSmall},
@@ -426,30 +426,26 @@ pub(in crate::ui) fn mol_char_disp(
         return;
     };
 
-    ScrollArea::vertical()
-        .min_scrolled_height(400.0)
-        .show(ui, |ui| {
-            ui.add_space(ROW_SPACING);
-            ui.separator();
-            ui.add_space(ROW_SPACING);
+    ui.add_space(ROW_SPACING);
+    ui.separator();
+    ui.add_space(ROW_SPACING);
 
-            char_basics(char, ui, log_p_running, calculate_log_p, new_crystal_mol);
+    char_basics(char, ui, log_p_running, calculate_log_p, new_crystal_mol);
 
-            ui.separator();
-            ui.add_space(ROW_SPACING);
+    ui.separator();
+    ui.add_space(ROW_SPACING);
 
-            #[cfg(feature = "adme")]
-            if let Some(ther) = &mol.therapeutic_props {
-                ui.add_space(ROW_SPACING);
-                ui.separator();
-                label!(ui, "Therapeutic data", Color32::LIGHT_BLUE);
+    #[cfg(feature = "adme")]
+    if let Some(ther) = &mol.therapeutic_props {
+        ui.add_space(ROW_SPACING);
+        ui.separator();
+        label!(ui, "Therapeutic data", Color32::LIGHT_BLUE);
 
-                adme_disp(&ther.adme, ui);
-                tox_disp(&ther.toxicity, ui);
-            } else if !adme::embedded_models_available() {
-                ui.label("ADME predictions unavailable: no trained models are bundled.");
-            }
-        });
+        adme_disp(&ther.adme, ui);
+        tox_disp(&ther.toxicity, ui);
+    } else if !adme::embedded_models_available() {
+        ui.label("ADME predictions unavailable: no trained models are bundled.");
+    }
 }
 
 #[cfg(feature = "adme")]

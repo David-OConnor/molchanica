@@ -10,11 +10,11 @@ use std::{
     thread,
 };
 
-use bio_apis::{amber_geostd, chebi, pubchem::find_cids_from_search, uniprot};
+use bio_apis::{amber_geostd, bmrb, chebi, drugbank, emdb, lmsd, pdbe, pubchem, rcsb, uniprot};
 use bio_files::MmCif;
 use egui::{
-    Button, Color32, FontId, Resize, RichText, TextEdit, TextFormat, TextWrapMode, Ui,
-    text::LayoutJob,
+    Button, Color32, FontId, OpenUrl, Resize, RichText, TextEdit, TextFormat, TextWrapMode, Ui,
+    WidgetText, text::LayoutJob,
 };
 use graphics::{EngineUpdates, Scene};
 use mol_defs::{
@@ -255,25 +255,16 @@ pub(in crate::ui) struct IdentEdits {
     pub notes: Option<String>,
 }
 
-/// A molecule's identifiers, for display: small molecules and proteins each have their own kind.
 #[derive(Clone, Copy)]
 pub(in crate::ui) enum Idents<'a> {
-    Small(&'a Vec<MolIdent>),
-    Peptide(&'a Vec<PeptideIdent>),
+    Small(&'a [MolIdent]),
+    Peptide(&'a [PeptideIdent]),
+    Lmsd(&'a str),
 }
 
-impl<'a> Idents<'a> {
-    /// E.g. for `MoleculeCommon::name`, which draws on small-molecule identifiers.
-    pub fn small(self) -> Option<&'a Vec<MolIdent>> {
-        match self {
-            Self::Small(idents) => Some(idents),
-            Self::Peptide(_) => None,
-        }
-    }
-}
+const OPEN_ENTRY: &str = "Open the database entry in your browser.";
 
-/// Display a molecule's identifiers and, when supplied, an editable name and notes above them.
-/// `description`, e.g. a protein's structure title, is shown in full below these.
+/// Molecule details and database links.
 pub(in crate::ui) fn list_idents(
     name: Option<&Option<String>>,
     notes: Option<&str>,
@@ -288,8 +279,11 @@ pub(in crate::ui) fn list_idents(
         notes: notes.and_then(|notes| edit_mol_notes(notes, ui)),
     };
 
-    if let Some(descrip) = description {
-        ident_row("Description", descrip.to_owned(), false, ui);
+    if let Some(description) = description.map(str::trim).filter(|s| !s.is_empty()) {
+        ui.horizontal_wrapped(|ui| {
+            crate::label!(ui, "Description:", Color32::GRAY);
+            ui.colored_label(Color32::WHITE, description);
+        });
     }
 
     if let Some(p) = path {
@@ -325,44 +319,120 @@ pub(in crate::ui) fn list_idents(
     }
 
     match idents {
-        None => (),
         Some(Idents::Small(idents)) => {
-            for ident in idents {
-                if let MolIdent::Smiles(smiles) = ident {
-                    draw_smiles(smiles, ui);
-                    continue;
-                }
+            let cid = idents.iter().find_map(|ident| match ident {
+                MolIdent::PubChem(cid) if *cid > 0 => Some(*cid),
+                _ => None,
+            });
 
-                let long = matches!(
-                    ident,
-                    MolIdent::InchIKey(_) | MolIdent::InchI(_) | MolIdent::IupacName(_)
-                );
-                ident_row(ident.ident_type(), ident.ident_inner(), long, ui);
+            for ident in idents {
+                small_ident_button(ident, cid, ui);
             }
         }
         Some(Idents::Peptide(idents)) => {
             for ident in idents {
-                ident_row(ident.ident_type(), ident.ident_inner(), false, ui);
+                if !ident_button(ident.ident_type(), ident.ident_inner(), OPEN_ENTRY, ui) {
+                    continue;
+                }
+
+                match ident {
+                    PeptideIdent::Rcsb(id) => rcsb::open_overview(id),
+                    PeptideIdent::Pdbe(id) => pdbe::open_entry(id),
+                    PeptideIdent::Uniprot(id) => uniprot::open_overview(id),
+                    PeptideIdent::AlphaFoldDb(id) => uniprot::open_alphafold_view(id),
+                    PeptideIdent::Emdb(id) => emdb::open_overview(id),
+                    PeptideIdent::Bmrb(id) => bmrb::open_overview(id),
+                }
             }
         }
+        Some(Idents::Lmsd(id)) => {
+            if ident_button("LMSD", id, OPEN_ENTRY, ui) {
+                lmsd::open_overview(id);
+            }
+        }
+        None => {}
     }
 
     edits
 }
 
-/// One identifier, labeled with its type. `long` ones, e.g. InChI, are drawn in a smaller font.
-fn ident_row(ident_type: impl Display, ident: String, long: bool, ui: &mut Ui) {
-    // Wrap long identifiers instead of expanding the containing panel.
-    ui.horizontal_wrapped(|ui| {
-        crate::label!(ui, format!("{ident_type}:"), Color32::GRAY);
+fn ident_button(
+    label: impl Display,
+    value: impl Into<WidgetText>,
+    help: &str,
+    ui: &mut Ui,
+) -> bool {
+    let value = value.into().color(Color32::WHITE);
+    if value.text().trim().is_empty() {
+        return false;
+    }
 
-        let mut ident_text = RichText::new(ident).color(Color32::WHITE);
-        if long {
-            ident_text = ident_text.font(FontId::proportional(LONG_IDENT_FONT_SIZE));
+    let response = ui
+        .horizontal_wrapped(|ui| {
+            crate::label!(ui, format!("{label}:"), Color32::GRAY);
+
+            ui.add(Button::new(value.clone()).wrap())
+        })
+        .inner;
+
+    if response.secondary_clicked() {
+        ui.ctx().copy_text(value.text().to_owned());
+    }
+
+    response
+        .on_hover_text(format!("{help}\nRight-click to copy."))
+        .clicked()
+}
+
+fn small_ident_button(ident: &MolIdent, cid: Option<u32>, ui: &mut Ui) {
+    let pubchem_help = if cid.is_some() {
+        "Open this compound in PubChem."
+    } else {
+        "Search PubChem for this identifier."
+    };
+    let (value, help): (WidgetText, _) = match ident {
+        MolIdent::Smiles(smiles) => (smiles_text(smiles, ui).into(), pubchem_help),
+        MolIdent::InchIKey(_) | MolIdent::InchI(_) | MolIdent::IupacName(_) => {
+            let text = RichText::new(ident.ident_inner()).size(LONG_IDENT_FONT_SIZE);
+
+            (text.into(), pubchem_help)
         }
+        MolIdent::PubchemTitle(title) => (title.into(), pubchem_help),
+        _ => (ident.ident_inner().into(), OPEN_ENTRY),
+    };
 
-        ui.label(ident_text);
-    });
+    if !ident_button(ident.ident_type(), value, help, ui) {
+        return;
+    }
+
+    match ident {
+        MolIdent::DrugBank(id) => drugbank::open_overview(id),
+        MolIdent::PubChem(cid) => pubchem::open_overview(*cid),
+        MolIdent::Chebi(id) => chebi::open_overview(*id),
+        MolIdent::PdbeAmber(id) => pdbe::open_overview(id),
+        MolIdent::Hmdb(_) => ui.ctx().open_url(OpenUrl::new_tab(format!(
+            "https://hmdb.ca/metabolites/{}",
+            ident.ident_inner()
+        ))),
+        MolIdent::Kegg(id) => ui.ctx().open_url(OpenUrl::new_tab(format!(
+            "https://www.kegg.jp/entry/{}",
+            urlencoding::encode(id)
+        ))),
+        MolIdent::Smiles(text)
+        | MolIdent::InchI(text)
+        | MolIdent::InchIKey(text)
+        | MolIdent::IupacName(text)
+        | MolIdent::PubchemTitle(text) => {
+            if let Some(cid) = cid {
+                pubchem::open_overview(cid);
+            } else {
+                ui.ctx().open_url(OpenUrl::new_tab(format!(
+                    "https://pubchem.ncbi.nlm.nih.gov/#query={}",
+                    urlencoding::encode(text)
+                )));
+            }
+        }
+    }
 }
 
 pub(super) fn element_text_color(element: Element) -> Color32 {
@@ -373,45 +443,38 @@ pub(super) fn element_text_color(element: Element) -> Color32 {
     color_egui_from_f32(element.color())
 }
 
-/// A SMILES identifier row, color-coded per character for readability.
-fn draw_smiles(v: &str, ui: &mut Ui) {
-    // Wrap long identifiers instead of expanding the containing panel.
-    ui.horizontal_wrapped(|ui| {
-        crate::label!(ui, "SMILES:", Color32::GRAY);
+fn smiles_text(v: &str, ui: &Ui) -> LayoutJob {
+    let font_id = FontId::proportional(LONG_IDENT_FONT_SIZE);
+    let valign = ui.text_valign();
 
-        let font_id = FontId::proportional(LONG_IDENT_FONT_SIZE);
-        let valign = ui.text_valign();
+    let mut job = LayoutJob::default();
+    for ch in v.chars() {
+        let mut encoded = [0; 4];
+        let ch_text = ch.encode_utf8(&mut encoded);
+        let mut color = match Element::from_letter(ch_text) {
+            Ok(element) => element_text_color(element),
+            _ => Color32::GRAY,
+        };
 
-        let mut job = LayoutJob::default();
-        for ch in v.chars() {
-            let mut encoded = [0; 4];
-            let ch_text = ch.encode_utf8(&mut encoded);
-            let mut color = match Element::from_letter(ch_text) {
-                Ok(element) => element_text_color(element),
-                _ => Color32::GRAY,
-            };
-
-            if ch.is_ascii_digit() {
-                color = Color32::from_rgb(255, 180, 50);
-            } else if ch == '@' {
-                color = Color32::from_rgb(150, 170, 255);
-            }
-
-            job.append(
-                ch_text,
-                0.0,
-                TextFormat {
-                    font_id: font_id.clone(),
-                    color,
-                    valign,
-                    ..Default::default()
-                },
-            );
+        if ch.is_ascii_digit() {
+            color = Color32::from_rgb(255, 180, 50);
+        } else if ch == '@' {
+            color = Color32::from_rgb(150, 170, 255);
         }
 
-        // A job, not a pre-built galley: `Label` only wraps the former.
-        ui.label(job);
-    });
+        job.append(
+            ch_text,
+            0.0,
+            TextFormat {
+                font_id: font_id.clone(),
+                color,
+                valign,
+                ..Default::default()
+            },
+        );
+    }
+
+    job
 }
 
 /// Run this each frame, after all UI elements that affect it are rendered.
@@ -1222,7 +1285,7 @@ fn run_query(request: QueryRequest) -> QueryResult {
         QueryRequest::PubchemCid(cid) => pubchem_query(cid, cid.to_string(), None),
         QueryRequest::PubchemSearch(input) => {
             // PubChem reports a name it doesn't know as an error.
-            let cids = find_cids_from_search(&input, false).unwrap_or_default();
+            let cids = pubchem::find_cids_from_search(&input, false).unwrap_or_default();
 
             let Some(&cid) = cids.first() else {
                 // Proteins are mostly absent from PubChem's compound database, e.g. IL-10. So,

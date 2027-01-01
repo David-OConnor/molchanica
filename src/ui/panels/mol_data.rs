@@ -2,7 +2,7 @@
 
 use std::io::Cursor;
 
-use bio_apis::{bmrb, chebi, drugbank, emdb, lmsd, pdbe, pubchem, rcsb, uniprot};
+use bio_apis::rcsb;
 use bio_files::{
     DensityMap, ResidueType, density_from_2fo_fc_rcsb_gemmi,
     md_params::{BondStretchingParams, ForceFieldParams},
@@ -12,8 +12,7 @@ use egui::{Color32, RichText, Ui};
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::{
-    Atom, Bond, MolGenericRef, MolGenericRefMut, MolIdent, MolType, PeptideIdent, Residue,
-    aa_color,
+    Atom, Bond, MolGenericRef, MolIdent, MolType, PeptideIdent, Residue, aa_color,
     common::PartialChargeType,
     nucleic_acid::NucleicAcidType,
     pocket::{POCKET_DIST_THRESH_DEFAULT, Pocket},
@@ -34,10 +33,7 @@ use crate::{
     selection::{SelAtom, Selection},
     split_join::split_lig_at_bonds,
     state::{MetadataTarget, State},
-    ui::{
-        COL_SPACING, COLOR_ACTION, COLOR_HIGHLIGHT, MAX_TITLE_LEN, load_all_idents_button, popup,
-        popup::MetadataSource, util::Idents,
-    },
+    ui::{COL_SPACING, COLOR_ACTION, COLOR_HIGHLIGHT, popup, popup::MetadataSource, util::Idents},
     util,
     util::{
         RedrawFlags, handle_err, handle_success, make_egui_color, make_lig_3d, make_lig_from_res,
@@ -96,7 +92,6 @@ fn disp_atom_data(
         label!(ui, res_txt, res_color);
     }
 
-    // No empty label when there's no role; see `mol_descrip`.
     if show_role && let Some(r) = atom.role {
         label!(ui, format!("Role: {r}"), Color32::LIGHT_GRAY);
     }
@@ -656,8 +651,7 @@ pub(in crate::ui) fn selected_data(state: &State, selection: &Selection, ui: &mu
     });
 }
 
-/// Actions that are specific to the active protein. The common molecule description is rendered
-/// by [`display_mol_data`], alongside the corresponding actions for every other molecule type.
+/// Actions for the active protein.
 fn display_peptide_actions(
     state: &mut State,
     peptide_i: usize,
@@ -672,40 +666,8 @@ fn display_peptide_actions(
     let mut res_to_remove = None;
     let mut move_lig_to_sel = None;
     let mut move_cam = false;
+
     if let Some(pep) = state.peptides.get(peptide_i) {
-        // if ui.button(RichText::new("Close").color(Color32::LIGHT_RED)).clicked() {
-        //     *close = true;
-        // }
-
-        for ident in &pep.idents {
-            // EMDB and AlphaFold DB accessions carry their own prefixes, so need no label.
-            let (text, db) = match ident {
-                PeptideIdent::Rcsb(id) => (format!("RCSB: {id}"), "RCSB PDB"),
-                PeptideIdent::Pdbe(id) => (format!("PDBe: {id}"), "PDBe"),
-                PeptideIdent::Uniprot(id) => (format!("UniProt: {id}"), "UniProt"),
-                PeptideIdent::AlphaFoldDb(id) => (id.clone(), "AlphaFold DB"),
-                PeptideIdent::Emdb(id) => (id.clone(), "EMDB"),
-                PeptideIdent::Bmrb(id) => (format!("BMRB: {id}"), "BMRB"),
-            };
-
-            if ui
-                .button(text)
-                .on_hover_text(format!(
-                    "Open a web browser to the {db} page for this entry."
-                ))
-                .clicked()
-            {
-                match ident {
-                    PeptideIdent::Rcsb(id) => rcsb::open_overview(id),
-                    PeptideIdent::Pdbe(id) => pdbe::open_entry(id),
-                    PeptideIdent::Uniprot(id) => uniprot::open_overview(id),
-                    PeptideIdent::AlphaFoldDb(id) => uniprot::open_alphafold_view(id),
-                    PeptideIdent::Emdb(id) => emdb::open_overview(id),
-                    PeptideIdent::Bmrb(id) => bmrb::open_overview(id),
-                }
-            }
-        }
-
         if let Selection::Residue(i) = state.ui.selection
             && i >= pep.residues.len()
         {
@@ -894,7 +856,9 @@ pub(in crate::ui) fn display_mol_data(
         };
 
         if let Some(mol) = state.active_mol() {
-            mol_descrip(&mol, ui);
+            let common = mol.common();
+            let name = common.name.as_deref().unwrap_or(&common.ident);
+            ui.heading(RichText::new(name).color(Color32::GOLD));
         }
 
         if active_mol_type == MolType::Peptide {
@@ -906,22 +870,13 @@ pub(in crate::ui) fn display_mol_data(
             popup::join_mols::button(state, active_mol_i, ui, redraw_lig);
         }
 
-        let mut update_cid = None; // to avoid a borrow error.
-
         let mut split_at: Option<Vec<usize>> = None;
         let mut make_3d = false;
         let mut quick_run = None;
-        let mut load_all_idents = false;
-
-        let loading_idents = state.volatile.thread_receivers.all_idents_avail.is_some();
 
         if let Some(mol) = state.active_mol() {
             match mol {
-                MolGenericRef::Peptide(_) => {}
                 MolGenericRef::Small(m) => {
-                    // Copied now so `m` (and its borrow of `state`) ends before `state.ui` is mutated.
-                    let is_2d = m.common.is_2d;
-
                     ui.add_space(COL_SPACING);
                     if !m.ff_params_loaded {
                         ui.label(RichText::new("FF/q").color(Color32::LIGHT_RED))
@@ -937,68 +892,6 @@ pub(in crate::ui) fn display_mol_data(
                                 "Green if molecule-specific Amber force field parameters are \
                 loaded for this ligand. Required for ligand molecular dynamics and docking.",
                             );
-                    }
-
-                    let mut pubchem_cid = None;
-                    for ident in &m.idents {
-                        match ident {
-                            MolIdent::DrugBank(id) => {
-                                if ui.button(format!("DB: {id}")).clicked() {
-                                    drugbank::open_overview(id);
-                                }
-                            }
-                            MolIdent::PubChem(cid) => {
-                                if ui.button(format!("PubChem: {cid}")).clicked() {
-                                    pubchem::open_overview(*cid);
-                                }
-                                pubchem_cid = Some(*cid);
-                            }
-                            MolIdent::Chebi(id) => {
-                                if ui.button(format!("CHEBI:{id}")).clicked() {
-                                    chebi::open_overview(*id);
-                                }
-                            }
-                            MolIdent::PdbeAmber(id) => {
-                                if ui.button(format!("PDBe: {id}")).clicked() {
-                                    pdbe::open_overview(id);
-                                }
-                            }
-                            _ => (),
-                        }
-                    }
-
-                    // If we have a PDBE ID, but no PubChem ID, try to find one using
-                    // an intermediate SMILES representation, upon clicking the button.
-                    if pubchem_cid.is_none() && ui.button("PubChem").clicked() {
-                        // If we already have SMILES, this saves an API call.
-                        for ident in &m.idents {
-                            if let MolIdent::Smiles(smiles) = ident {
-                                // todo: Don't block ?
-                                let cids = pubchem::find_cids_from_search(smiles, true)
-                                    .unwrap_or_default();
-
-                                if !cids.is_empty() {
-                                    let cid = cids[0];
-                                    update_cid = Some(cid);
-                                    pubchem::open_overview(cid);
-                                }
-
-                                break;
-                            }
-                        }
-
-                        // This runs if we have neither CID, nor SMILES.
-                        if let Ok((cid, _smiles)) =
-                            pubchem::get_cid_from_pdbe_id(&mol.common().ident)
-                        {
-                            update_cid = Some(cid);
-                            pubchem::open_overview(cid);
-                        }
-                    }
-
-                    if load_all_idents_button(ui, loading_idents) {
-                        // Deferred; starting the lookup needs `state` mutably.
-                        load_all_idents = true;
                     }
 
                     // Only the active molecule's own bonds can split it.
@@ -1025,7 +918,7 @@ pub(in crate::ui) fn display_mol_data(
                         split_at = Some(bond_indexes);
                     }
 
-                    if is_2d
+                    if m.common.is_2d
                         && button!(
                             ui,
                             "Make 3D",
@@ -1040,47 +933,15 @@ pub(in crate::ui) fn display_mol_data(
                         make_3d = true;
                     }
                 }
-                MolGenericRef::Lipid(l) => {
-                    if ui.button("View on LMSD").clicked() {
-                        lmsd::open_overview(&l.lmsd_id);
-                    }
-
-                    quick_run = popup::quantum_chem::quick_buttons(ui);
-                }
-                MolGenericRef::NucleicAcid(_) => {
+                MolGenericRef::Lipid(_) | MolGenericRef::NucleicAcid(_) => {
                     quick_run = popup::quantum_chem::quick_buttons(ui);
                 }
                 _ => (),
             }
         }
 
-        ui.add_space(COL_SPACING);
-
-        if let Some(mol) = state.active_mol_mut()
-            && let Some(cid) = update_cid
-            && let MolGenericRefMut::Small(m) = mol
-        {
-            m.idents.push(MolIdent::PubChem(cid));
-        }
-
         if let Some(run) = quick_run {
             popup::quantum_chem::start_quick(state, ui, run);
-        }
-
-        if load_all_idents
-            && active_mol_type == MolType::Ligand
-            && let Some(mol) = state.ligands.get(active_mol_i)
-        {
-            crate::threads::start_all_idents_lookup(
-                &mut state.volatile.thread_receivers,
-                active_mol_i,
-                mol.common.ident.clone(),
-                mol.idents.clone(),
-            );
-            handle_success(
-                &mut state.ui,
-                "Loading molecule identifiers from PubChem and ChEBI...".to_owned(),
-            );
         }
 
         if let Some(bond_indexes) = split_at {
@@ -1132,9 +993,9 @@ pub(in crate::ui) fn metadata(
         &mut state.ui.metadata_edit.rows,
         MetadataSource::from_mol(&common, &display_name),
         idents
-            .as_ref()
+            .as_deref()
             .map(Idents::Small)
-            .or(peptide_idents.as_ref().map(Idents::Peptide)),
+            .or(peptide_idents.as_deref().map(Idents::Peptide)),
         loading_idents,
         &prefs_dir,
         ui,
@@ -1270,41 +1131,5 @@ pub(in crate::ui) fn seq_metadata(i: usize, state: &mut State, ui: &mut Ui) {
     // A sequence's name isn't an override of a generated one; clearing it leaves it empty.
     if let Some(name) = result.name {
         seq.name = name.unwrap_or_default();
-    }
-}
-
-pub(in crate::ui) fn mol_descrip(mol: &MolGenericRef, ui: &mut Ui) {
-    let name = mol.common().name.as_deref().unwrap_or(&mol.common().ident);
-    ui.heading(RichText::new(name).color(Color32::GOLD));
-
-    ui.label(format!("{} atoms", mol.common().atoms.len()));
-
-    if let MolGenericRef::Peptide(m) = mol
-        && let Some(method) = m.experimental_method
-    {
-        ui.label(method.to_str_short());
-    }
-
-    // Skip an empty title: in a wrapping row, egui places an empty label at the row's left edge,
-    // so everything after it draws over the text before it.
-    if let Some(title) = mol
-        .common()
-        .metadata
-        .get("_struct.title")
-        .map(|t| t.trim())
-        .filter(|t| !t.is_empty())
-    {
-        // Limit size to prevent UI problems.
-        let mut title_abbrev: String = title.chars().take(MAX_TITLE_LEN).collect();
-
-        if title_abbrev.len() != title.len() {
-            title_abbrev += "...";
-
-            // Allow hovering to see the full title.
-            ui.label(RichText::new(title_abbrev).color(Color32::WHITE).size(12.))
-                .on_hover_text(title);
-        } else {
-            ui.label(RichText::new(title_abbrev).color(Color32::WHITE).size(12.));
-        }
     }
 }

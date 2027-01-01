@@ -470,11 +470,7 @@ fn mol_picker_one(
                     redraw.set(mol_type);
                 }
 
-                let help = if mol_type == MolType::Pocket {
-                    "Click to select. Middle click to close."
-                } else {
-                    "Click to select. Right-click for actions. Middle click to close."
-                };
+                let help = "Click to select. Right-click for actions. Middle click to close.";
                 let sel_btn = name_button(ui, &mol.name(idents), help, active);
 
                 if sel_btn.clicked() {
@@ -548,34 +544,32 @@ fn mol_picker_one(
         name.inner
     });
 
-    if mol_type != MolType::Pocket {
-        row.inner.context_menu(|ui| {
-            let can_align = match mol_type {
-                MolType::Ligand => {
-                    if let Some(target) = mol_menu::topology(ui, state, i_mol) {
-                        actions.move_to_topology = Some(target);
-                        ui.close();
-                        return;
-                    }
-
-                    ui.separator();
-
-                    state.ligands.len() >= 2
+    row.inner.context_menu(|ui| {
+        let can_align = match mol_type {
+            MolType::Ligand => {
+                if let Some(target) = mol_menu::topology(ui, state, i_mol) {
+                    actions.move_to_topology = Some(target);
+                    ui.close();
+                    return;
                 }
-                MolType::Peptide => {
-                    mol_menu::trajectories(ui, state, i_mol);
 
-                    state.peptides.len() >= 2
-                }
-                _ => false,
-            };
+                ui.separator();
 
-            if let Some(tool) = mol_menu::tools(ui, state, mol_type, can_align) {
-                actions.tool = Some(((mol_type, i_mol), tool));
-                ui.close();
+                state.ligands.len() >= 2
             }
-        });
-    }
+            MolType::Peptide => {
+                mol_menu::trajectories(ui, state, i_mol);
+
+                state.peptides.len() >= 2
+            }
+            _ => false,
+        };
+
+        if let Some(tool) = mol_menu::tools(ui, state, mol_type, can_align) {
+            actions.tool = Some(((mol_type, i_mol), tool));
+            ui.close();
+        }
+    });
 
     Some(row.response)
 }
@@ -773,8 +767,6 @@ fn project_row(
 
 /// Search, molecule type filters, and sorting, above the molecule rows.
 fn mol_picker_toolbar(p: &mut MolPickerState, present: &[PickerKind], ui: &mut Ui) {
-    // Left-to-right, so the sort stays on the search row when there's room, and wraps otherwise.
-    // (A nested right-to-left layout here claims the full row width.)
     ui.horizontal_wrapped(|ui| {
         ui.add(
             TextEdit::singleline(&mut p.search)
@@ -812,10 +804,10 @@ fn mol_picker_toolbar(p: &mut MolPickerState, present: &[PickerKind], ui: &mut U
                     }
                 }
             }
-
-            ui.add_space(COL_SPACING / 2.);
         }
+    });
 
+    ui.horizontal(|ui| {
         let sort_label = SORTS
             .iter()
             .find(|(s, _)| *s == p.sort)
@@ -845,6 +837,8 @@ fn mol_picker_toolbar(p: &mut MolPickerState, present: &[PickerKind], ui: &mut U
                 p.sort_descending = !p.sort_descending;
             }
         }
+
+        ui.add(egui::Label::new("Right click a mol button for actions").wrap());
     });
 }
 
@@ -1242,7 +1236,7 @@ pub fn mol_picker(
     }
 
     if let Some((id, tool)) = actions.tool {
-        mol_menu::open(state, scene, ui, redraw, id, tool);
+        mol_menu::open(state, scene, ui, redraw, updates, id, tool);
     }
 
     #[cfg(feature = "sonification")]

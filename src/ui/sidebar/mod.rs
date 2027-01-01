@@ -3,16 +3,13 @@ use std::path::PathBuf;
 use bio_apis::pubchem;
 use bio_files::md_params::ForceFieldParams;
 use dynamics::merge_params;
-use egui::{CollapsingHeader, Color32, Label, RichText, TextEdit, Ui};
+use egui::{CollapsingHeader, Color32, Label, RichText, ScrollArea, TextEdit, Ui};
 use graphics::{EngineUpdates, Scene};
-use lin_alg::f64::Vec3;
-use mol_defs::molecules::{
-    MolGenericRef, MolGenericRefMut, MolIdent, MolType, small::MoleculeSmall,
-};
+use mol_defs::molecules::{MolGenericRef, MolGenericRefMut, MolType, small::MoleculeSmall};
 
 use crate::{
     button,
-    cam::{VIEW_DIR_FRONT, in_front_of_cam, move_mol_to_cam, reset_camera},
+    cam::{VIEW_DIR_FRONT, in_front_of_cam, reset_camera},
     compute_caps,
     file_io::{managed_mols, save_mol, sequence::save_seq_dialog},
     label,
@@ -25,11 +22,10 @@ use crate::{
     },
     mol_editor,
     mol_manip::{self, ManipMode, ManipTarget, active_target, set_manip},
-    pocket_render::PocketRender,
     project,
     properties::logp::LogPJob,
     state::{MetadataTarget, OperatingMode, State},
-    threads::start_safety_data_lookup,
+    threads::{molecule_cid, start_safety_data_lookup},
     ui::{
         COL_SPACING, COLOR_ACTION, COLOR_ACTIVE, COLOR_HIGHLIGHT, COLOR_INACTIVE, COLOR_REMOVE,
         ROW_SPACING, highlighted_box, load_all_idents_button,
@@ -37,7 +33,7 @@ use crate::{
         num_field,
         panels::md_viewer,
         safety,
-        util::{IdentEdits, Idents, list_idents},
+        util::{Idents, list_idents},
     },
     util::{RedrawFlags, handle_err, handle_success},
 };
@@ -339,150 +335,50 @@ fn manip_toolbar(
             }
         }
 
-        // The rest are for molecules only.
-        let (active_mol_type, active_mol_i) = match target {
-            ManipTarget::Mol(mol_type, i) => (mol_type, i),
-            ManipTarget::Volume(i) => {
-                if button!(
-                    ui,
-                    "Move to cam",
-                    COLOR_HIGHLIGHT,
-                    "Move the volume map to be a short distance in front of the camera."
-                ).clicked() {
-                    state.volumes.move_to(i, in_front_of_cam(&scene.camera));
-                }
-
-                return;
-            }
-        };
-
-        let mut pocket_mesh_stale = false;
-        let mut add_copy = false;
-        if let Some(mol) = &mut state.active_mol_mut() {
-            if ui
-                .button(RichText::new("Move to cam").color(COLOR_HIGHLIGHT))
-                .on_hover_text("Move the molecule to be a short distance in front of the camera.")
-                .clicked()
-            {
-                move_mol_to_cam(mol.common_mut(), &scene.camera);
-                if active_mol_type == MolType::Pocket {
-                    pocket_mesh_stale = true;
-                }
-                redraw.set(active_mol_type);
-            }
-
+        if let ManipTarget::Volume(i) = target {
             if button!(
                 ui,
-                "Add copy",
+                "Move to cam",
                 COLOR_HIGHLIGHT,
-                "Load an additional copy of this molecule"
+                "Move the volume map to be a short distance in front of the camera."
             ).clicked() {
-                // Defer the push until the `mol` borrow of `state` is released below.
-                add_copy = true;
+                state.volumes.move_to(i, in_front_of_cam(&scene.camera));
             }
 
+            return;
+        }
+
+        {
+            let color = if state.ui.ui_vis.mol_picker_details {
+                COLOR_ACTIVE
+            } else {
+                COLOR_INACTIVE
+            };
             if button!(
                 ui,
-                "Reset pos",
-                COLOR_HIGHLIGHT,
-                "Move the molecule to its absolute coordinates, e.g. as defined in /
-                        its source mmCIF, Mol2 or SDF file."
+                "Details",
+                color,
+                "Toggle details and controls under each molecule. If you have many molecules open at \
+                once, you may wish to deselect this to declutter the display."
             ).clicked() {
-                mol.common_mut().reset_posits();
-                if active_mol_type == MolType::Pocket {
-                    pocket_mesh_stale = true;
-                }
-                // todo: Use the inplace move.
-                redraw.set(active_mol_type);
-            }
-
-            {
-                let color = if state.ui.ui_vis.mol_picker_details {
-                    COLOR_ACTIVE
-                } else {
-                    COLOR_INACTIVE
-                };
-                if button!(
-                    ui,
-                    "Details",
-                    color,
-                    "Toggle details and controls under each molecule. If you have many molecules open at \
-                    once, you may wish to deselect this to declutter the display."
-                ).clicked() {
-                    state.ui.ui_vis.mol_picker_details = !state.ui.ui_vis.mol_picker_details;
-                }
-            }
-
-            {
-                let color = if state.ui.ui_vis.sidebar_mol_properties {
-                    COLOR_ACTIVE
-                } else {
-                    COLOR_INACTIVE
-                };
-                if button!(
-                    ui,
-                    "Properties",
-                    color,
-                    "Show a property summary, geometry and available ADME data. Open Full properties for atom details and structure searches."
-                ).clicked() {
-                    state.ui.ui_vis.sidebar_mol_properties = !state.ui.ui_vis.sidebar_mol_properties;
-                }
+                state.ui.ui_vis.mol_picker_details = !state.ui.ui_vis.mol_picker_details;
             }
         }
 
-        if add_copy {
-            match state.active_mol_mut() {
-                Some(MolGenericRefMut::Peptide(m)) => {
-                    let shift_amt = 40.;
-                    let mut copy = m.clone();
-                    copy.common.shift(Vec3::new(shift_amt, 0., 0.));
-
-                    redraw.set(MolType::Peptide);
-                    state.peptides.push(copy);
-                }
-                Some(MolGenericRefMut::Small(m)) => {
-                    let shift_amt = 10.;
-                    let mut copy = m.clone();
-                    copy.common.shift(Vec3::new(shift_amt, 0., 0.));
-
-                    redraw.set(MolType::Ligand);
-                    state.ligands.push(copy);
-                }
-                Some(MolGenericRefMut::NucleicAcid(m)) => {
-                    let shift_amt = 20.;
-                    let mut copy = m.clone();
-                    copy.common.shift(Vec3::new(shift_amt, 0., 0.));
-
-                    redraw.set(MolType::NucleicAcid);
-                    state.nucleic_acids.push(copy);
-                }
-                Some(MolGenericRefMut::Lipid(m)) => {
-                    let shift_amt = 20.;
-                    let mut copy = m.clone();
-                    copy.common.shift(Vec3::new(shift_amt, 0., 0.));
-
-                    state.lipids.push(copy);
-                    redraw.set(MolType::Lipid);
-                }
-                Some(MolGenericRefMut::Pocket(m)) => {
-                    let shift_amt = 40.;
-                    let mut copy = m.clone();
-                    copy.common.shift(Vec3::new(shift_amt, 0., 0.));
-                    state.pockets.push(copy);
-
-                    redraw.set(MolType::Pocket);
-                }
-                None => {}
+        {
+            let color = if state.ui.ui_vis.sidebar_mol_properties {
+                COLOR_ACTIVE
+            } else {
+                COLOR_INACTIVE
+            };
+            if button!(
+                ui,
+                "Properties",
+                color,
+                "Show a property summary, geometry and available ADME data. Open Full properties for atom details and structure searches."
+            ).clicked() {
+                state.ui.ui_vis.sidebar_mol_properties = !state.ui.ui_vis.sidebar_mol_properties;
             }
-
-            engine_updates.meshes = true;
-        }
-
-        // Pocket meshes are stored in world space, so a position change requires
-        // regenerating the mesh; a simple entity redraw is not sufficient.
-        if pocket_mesh_stale {
-            let pocket = &mut state.pockets[active_mol_i];
-            pocket.regen_mesh_vol(&mut scene.meshes, engine_updates);
         }
     });
 
@@ -505,25 +401,22 @@ fn manip_toolbar(
     }
 }
 
-/// Per-molecule functionality, lookups, popups etc. `mol_type` is `None` for sequences, which
-/// only get the metadata button.
+/// Sequences only get the metadata button.
 fn mol_specific_aux_btns(
-    mol_type: Option<MolType>,
+    mol: Option<&MolGenericRef>,
     load_all_idents: &mut bool,
     toggle_metadata_popup: &mut bool,
     show_reactions: &mut bool,
     find_assoc_structs: &mut Option<u32>,
-    pubchem_cid: Option<u32>,
     loading_idents: bool,
     ui: &mut Ui,
 ) {
-    ui.horizontal(|ui| {
-        // The online identifier lookup is for small molecules only.
-        if mol_type == Some(MolType::Ligand) && load_all_idents_button(ui, loading_idents) {
+    ui.horizontal_wrapped(|ui| {
+        if matches!(mol, Some(MolGenericRef::Small(_))) && load_all_idents_button(ui, loading_idents) {
             *load_all_idents = true;
         }
 
-        let metadata_help = if mol_type.is_some() {
+        let metadata_help = if mol.is_some() {
             "Display metadata for this molecule"
         } else {
             "Display and edit this sequence's metadata"
@@ -533,11 +426,11 @@ fn mol_specific_aux_btns(
             *toggle_metadata_popup = true;
         }
 
-        let Some(mol_type) = mol_type else {
+        let Some(mol) = mol else {
             return;
         };
 
-        let reactions_help = if mol_type == MolType::Peptide {
+        let reactions_help = if matches!(mol, MolGenericRef::Peptide(_)) {
             "Display Rhea reactions annotated to this protein through its UniProt mapping."
         } else {
             "Analyze this molecule, apply transformations, predict products, find routes or query Rhea."
@@ -547,16 +440,25 @@ fn mol_specific_aux_btns(
             *show_reactions = true;
         }
 
-        if let Some(cid) = pubchem_cid
+        if let MolGenericRef::Small(m) = mol
+            && let Some(cid) = molecule_cid(m)
             && button!(
                 ui,
                 "Associated",
                 Color32::GRAY,
-                "Find proteins associated with this molecule, e.g. if it's a ligand which                 proteins it can bind to. This notably includes PDB urls"
+                "Find proteins associated with this molecule."
             )
             .clicked()
         {
             *find_assoc_structs = Some(cid);
+        }
+
+        ui.add(Label::new(format!("{} atoms", mol.common().atoms.len())).extend());
+
+        if let MolGenericRef::Peptide(m) = mol
+            && let Some(method) = m.experimental_method
+        {
+            ui.label(method.to_str_short());
         }
     });
 }
@@ -718,308 +620,292 @@ pub(in crate::ui) fn sidebar(
                 handle_err(&mut state.ui, format!("Error closing workspace: {e}"));
             }
 
-            compute_caps_label(ui);
-
-            ui.add_space(ROW_SPACING / 2.);
-
-            if !edit_mode {
-                manip_toolbar(state, scene, redraw, ui, updates);
-            }
-
-            crate::edit_history::show(state, scene, ui, redraw, updates);
-            crate::region_select::show(state, scene, ui, redraw);
-
-            ui.add_space(ROW_SPACING / 2.);
-            ui.separator();
-            ui.add_space(ROW_SPACING / 2.);
-
-            // todo: Function or macro to reduce this DRY.
-
-            if edit_mode {
-                mol_editor_sidebar::db_info(state, ui);
-                crate::ui::chemistry::sidebar(state, redraw, ui);
-                mol_editor_sidebar::pocket_list(state, scene, updates, ui);
-            } else {
-                mol_picker::mol_picker(state, scene, ui, redraw, updates);
-                traj_items(state, scene, updates, ui, redraw);
-                md_viewer::viewer_mol_set(state, scene, updates, ui, redraw);
-            }
-
-            ui.add_space(ROW_SPACING);
-
-            if state.ui.ui_vis.pharmacophore_list && edit_mode {
-                mol_editor_sidebar::pharmacophore_list(state, scene, updates, ui);
-            }
-
-            if edit_mode {
-                mol_editor_sidebar::component_list(state, ui, &mut redraw.ligand);
-            }
-
-            // These are set by the aux buttons, which always display (regardless of the
-            // Details toggle). Vars are to avoid a double borrow.
-            let mut load_all_idents = false;
-            let mut toggle_metadata_popup = false;
-            let mut show_reactions = false;
-            let mut find_assoc_structs = None; // PubChem CID to look up.
-
-            let loading_idents = state.volatile.thread_receivers.all_idents_avail.is_some();
-
-            let pubchem_cid = match state.active_mol() {
-                Some(MolGenericRef::Small(m)) => m.idents.iter().find_map(|ident| match ident {
-                    MolIdent::PubChem(cid) => Some(*cid),
-                    _ => None,
-                }),
-                _ => None,
-            };
-
-            let active_seq = state
-                .volatile
-                .active_seq
-                .filter(|&i| i < state.sequences.len());
-
-            let aux_btns_type = match state.volatile.active_mol {
-                Some((mol_type, _)) => Some(Some(mol_type)),
-                None if active_seq.is_some() => Some(None),
-                None => None,
-            };
-
-            if let Some(mol_type) = aux_btns_type {
-                mol_specific_aux_btns(
-                    mol_type,
-                    &mut load_all_idents,
-                    &mut toggle_metadata_popup,
-                    &mut show_reactions,
-                    &mut find_assoc_structs,
-                    pubchem_cid,
-                    loading_idents,
-                    ui,
-                );
-            }
-
-            if !edit_mode {
-                // (Common, description, identifiers)
-                let shown = match state.active_mol() {
-                    Some(MolGenericRef::Small(m)) => {
-                        Some((&m.common, None, Some(Idents::Small(&m.idents))))
-                    }
-                    // The same description the main panel shows, but untruncated.
-                    Some(MolGenericRef::Peptide(m)) => Some((
-                        &m.common,
-                        m.common.metadata.get("_struct.title").map(String::as_str),
-                        Some(Idents::Peptide(&m.idents)),
-                    )),
-                    Some(MolGenericRef::NucleicAcid(m)) => Some((&m.common, None, None)),
-                    Some(MolGenericRef::Lipid(m)) => Some((&m.common, None, None)),
-                    _ => None,
-                };
-
-                let edits = match shown {
-                    Some((common, description, idents)) => {
-                        ui.add_space(ROW_SPACING);
-                        list_idents(
-                            Some(&common.name),
-                            Some(&common.notes),
-                            description,
-                            idents,
-                            &common.path,
-                            &state.volatile.prefs_dir,
-                            ui,
-                        )
-                    }
-                    None => IdentEdits::default(),
-                };
-
-                if (edits.name.is_some() || edits.notes.is_some())
-                    && let Some(active) = state.volatile.active_mol
-                {
-                    crate::file_io::queue_name_notes(state, active);
-                }
-
-                if let Some(name) = edits.name
-                    && let Some((kind, i)) = state.volatile.active_mol
-                {
-                    state.set_mol_name(kind, i, name);
-                    redraw.set(kind);
-                }
-
-                if let Some(notes) = edits.notes
-                    && let Some(mut mol) = state.active_mol_mut()
-                {
-                    mol.common_mut().notes = notes;
-                }
-            }
-
-            if state.ui.ui_vis.sidebar_mol_properties && !edit_mode {
-                crate::ui::chemistry::sidebar(state, redraw, ui);
-                let mut load_safety_data = false;
-                if let Some(MolGenericRef::Small(mol)) = state.active_mol() {
-                    let loading = state
-                        .volatile
-                        .thread_receivers
-                        .safety_data_avail
-                        .iter()
-                        .any(|lookup| lookup.matches_molecule(mol));
-                    load_safety_data = mol_safety_section(mol, loading, ui);
-                }
-                if load_safety_data
-                    && let Some((MolType::Ligand, i)) = state.volatile.active_mol
-                    && let Some(mol) = state.ligands.get(i)
-                {
-                    start_safety_data_lookup(&mut state.volatile.thread_receivers, i, mol);
-                    ui.ctx().request_repaint();
-                }
-
-                let mut new_crystal_mol = None;
-                if let Some((MolType::Ligand, i)) = state.volatile.active_mol
-                    && let Some(mol) = state.ligands.get(i)
-                {
-                    let jobs = &mut state.volatile.thread_receivers.log_p_jobs;
-                    let running = jobs.iter().any(|job| job.matches(mol));
-                    let mut calculate_log_p = false;
-                    char_adme::mol_char_disp(
-                        mol,
-                        ui,
-                        running,
-                        &mut calculate_log_p,
-                        &mut new_crystal_mol,
-                    );
-
-                    if calculate_log_p {
-                        match LogPJob::start(i, mol) {
-                            Ok(job) => jobs.push(job),
-                            Err(e) => handle_err(&mut state.ui, e.to_string()),
-                        }
-
-                        ui.ctx().request_repaint();
-                    }
-                }
-
-                if let Some(mol) = new_crystal_mol {
-                    let new_i = state.ligands.len();
-                    state.ligands.push(mol);
-
-                    state.volatile.active_mol = Some((MolType::Ligand, new_i));
-                    state.volatile.orbit_center = Some((MolType::Ligand, new_i));
-                    redraw.ligand = true;
-                }
-            }
-
-            if show_reactions {
-                if matches!(state.volatile.active_mol, Some((MolType::Ligand, _))) {
-                    crate::ui::chemistry::open(state);
-                } else {
-                    crate::reactions::open_for_active(state);
-                }
-            }
-
-            if let Some(cid) = find_assoc_structs {
-                let already_loaded = match state.active_mol() {
-                    Some(MolGenericRef::Small(m)) => !m.associated_structures.is_empty(),
-                    _ => false,
-                };
-
-                if !already_loaded {
-                    // todo: Don't block.
-                    match pubchem::load_associated_structures(cid) {
-                        Ok(data) => {
-                            if let Some(MolGenericRefMut::Small(m)) = state.active_mol_mut() {
-                                m.associated_structures = data;
-                            }
-                        }
-                        Err(_) => handle_err(
-                            &mut state.ui,
-                            "Unable to find structures for this ligand".to_owned(),
-                        ),
-                    }
-                }
-
-                state.ui.popup.show_associated_structures = true;
-            }
-
-            if toggle_metadata_popup {
-                state.ui.popup.metadata = match state.ui.popup.metadata {
-                    Some(_) => None,
-                    None => match state.volatile.active_mol {
-                        Some((mol_type, i)) => Some(MetadataTarget::Mol(mol_type, i)),
-                        None => active_seq.map(MetadataTarget::Seq),
-                    },
-                };
-            }
-
-            if load_all_idents
-                && let Some((MolType::Ligand, ligand_i)) = state.volatile.active_mol
-                && let Some(mol) = state.ligands.get(ligand_i)
-            {
-                crate::threads::start_all_idents_lookup(
-                    &mut state.volatile.thread_receivers,
-                    ligand_i,
-                    mol.common.ident.clone(),
-                    mol.idents.clone(),
-                );
-                handle_success(
-                    &mut state.ui,
-                    "Loading molecule identifiers from PubChem and ChEBI...".to_owned(),
-                );
-            }
-
-            if !edit_mode
-                && let Some(MolGenericRef::Peptide(mol)) = state.active_mol()
-                && let Some(sifts) = &mol.sifts_mapping
-            {
-                label!(ui, "SIFTS Mappings", Color32::WHITE);
-
-                for sift in sifts {
-                    label!(
-                        ui,
-                        &format!("Accession: {}, Ident: {}", sift.accession, sift.identifier),
-                        Color32::GRAY
-                    );
-                    for mapping in &sift.mappings {
-                        // todo: Format as you wish
-                        ui.horizontal(|ui| {
-                            //     pub entity_id: u32,
-                            //     /// PDB chain identifier (author label), e.g. `"A"`.
-                            //     pub chain_id: String,
-                            //     /// Internal asymmetric-unit chain ID used in mmCIF files.
-                            //     pub struct_asym_id: String,
-                            //     /// First residue of this segment in the **UniProt** sequence (1-based).
-                            //     pub unp_start: u32,
-                            //     /// Last residue of this segment in the **UniProt** sequence (1-based).
-                            //     pub unp_end: u32,
-                            //     /// First residue of this segment in the **PDB** structure.
-                            //     pub start: SiftsResiduePosition,
-                            //     /// Last residue of this segment in the **PDB** structure.
-                            //     pub end: SiftsResiduePosition,
-                            //     /// Sequence identity between the PDB chain and the UniProt sequence (0–1).
-                            //     pub identity: f32,
-                            //     /// Fraction of the UniProt sequence covered by this structure (0–1).
-                            //     pub coverage: f32,
-
-                            let summary = format!(
-                                "ID: {}, Chain: {} Asym: {} Cov: {:.2}%",
-                                mapping.entity_id,
-                                mapping.chain_id,
-                                mapping.struct_asym_id,
-                                mapping.coverage
-                            );
-
-                            label!(ui, summary, Color32::GRAY);
-
-                            ui.add_space(COL_SPACING);
-
-                            if button!(ui, "Select", Color32::GREEN, "Select all atoms in this")
-                                .clicked()
-                            {
-                                // todo
-                            }
-                        });
-                    }
-                    ui.add_space(ROW_SPACING);
-                }
-            }
+            ScrollArea::vertical()
+                .id_salt(("sidebar_scroll", edit_mode))
+                .auto_shrink([false, false])
+                .min_scrolled_height(0.)
+                .show(ui, |ui| {
+                    sidebar_contents(state, scene, redraw, updates, ui, edit_mode);
+                });
         });
 
     updates.ui_reserved_px.0 = out.response.rect.width();
+}
+
+fn sidebar_contents(
+    state: &mut State,
+    scene: &mut Scene,
+    redraw: &mut RedrawFlags,
+    updates: &mut EngineUpdates,
+    ui: &mut Ui,
+    edit_mode: bool,
+) {
+    compute_caps_label(ui);
+
+    ui.add_space(ROW_SPACING / 2.);
+
+    if !edit_mode {
+        manip_toolbar(state, scene, redraw, ui, updates);
+    }
+
+    crate::edit_history::show(state, scene, ui, redraw, updates);
+    crate::region_select::show(state, scene, ui, redraw);
+
+    ui.add_space(ROW_SPACING / 2.);
+    ui.separator();
+    ui.add_space(ROW_SPACING / 2.);
+
+    // todo: Function or macro to reduce this DRY.
+
+    if edit_mode {
+        mol_editor_sidebar::db_info(state, ui);
+        crate::ui::chemistry::sidebar(state, redraw, ui);
+        mol_editor_sidebar::pocket_list(state, scene, updates, ui);
+    } else {
+        mol_picker::mol_picker(state, scene, ui, redraw, updates);
+        traj_items(state, scene, updates, ui, redraw);
+        md_viewer::viewer_mol_set(state, scene, updates, ui, redraw);
+    }
+
+    ui.add_space(ROW_SPACING);
+
+    if state.ui.ui_vis.pharmacophore_list && edit_mode {
+        mol_editor_sidebar::pharmacophore_list(state, scene, updates, ui);
+    }
+
+    if edit_mode {
+        mol_editor_sidebar::component_list(state, ui, &mut redraw.ligand);
+    }
+
+    // These are set by the aux buttons, which always display (regardless of the
+    // Details toggle). Vars are to avoid a double borrow.
+    let mut load_all_idents = false;
+    let mut toggle_metadata_popup = false;
+    let mut show_reactions = false;
+    let mut find_assoc_structs = None; // PubChem CID to look up.
+
+    let loading_idents = state.volatile.thread_receivers.all_idents_avail.is_some();
+    let active_mol = state.active_mol();
+    let active_seq = state
+        .volatile
+        .active_seq
+        .filter(|&i| i < state.sequences.len());
+
+    if active_mol.is_some() || active_seq.is_some() {
+        mol_specific_aux_btns(
+            active_mol.as_ref(),
+            &mut load_all_idents,
+            &mut toggle_metadata_popup,
+            &mut show_reactions,
+            &mut find_assoc_structs,
+            loading_idents,
+            ui,
+        );
+    }
+
+    if !edit_mode
+        && let Some(mol) = active_mol
+        && !matches!(mol, MolGenericRef::Pocket(_))
+    {
+        let common = mol.common();
+        let idents = match &mol {
+            MolGenericRef::Small(m) => Some(Idents::Small(&m.idents)),
+            MolGenericRef::Peptide(m) => Some(Idents::Peptide(&m.idents)),
+            MolGenericRef::Lipid(m) => Some(Idents::Lmsd(&m.lmsd_id)),
+            _ => None,
+        };
+
+        ui.add_space(ROW_SPACING);
+        let edits = list_idents(
+            Some(&common.name),
+            Some(&common.notes),
+            common.metadata.get("_struct.title").map(String::as_str),
+            idents,
+            &common.path,
+            &state.volatile.prefs_dir,
+            ui,
+        );
+
+        if (edits.name.is_some() || edits.notes.is_some())
+            && let Some(active) = state.volatile.active_mol
+        {
+            crate::file_io::queue_name_notes(state, active);
+        }
+
+        if let Some(name) = edits.name
+            && let Some((kind, i)) = state.volatile.active_mol
+        {
+            state.set_mol_name(kind, i, name);
+            redraw.set(kind);
+        }
+
+        if let Some(notes) = edits.notes
+            && let Some(mut mol) = state.active_mol_mut()
+        {
+            mol.common_mut().notes = notes;
+        }
+    }
+
+    if state.ui.ui_vis.sidebar_mol_properties && !edit_mode {
+        crate::ui::chemistry::sidebar(state, redraw, ui);
+        let mut load_safety_data = false;
+        if let Some(MolGenericRef::Small(mol)) = state.active_mol() {
+            let loading = state
+                .volatile
+                .thread_receivers
+                .safety_data_avail
+                .iter()
+                .any(|lookup| lookup.matches_molecule(mol));
+            load_safety_data = mol_safety_section(mol, loading, ui);
+        }
+        if load_safety_data
+            && let Some((MolType::Ligand, i)) = state.volatile.active_mol
+            && let Some(mol) = state.ligands.get(i)
+        {
+            start_safety_data_lookup(&mut state.volatile.thread_receivers, i, mol);
+            ui.ctx().request_repaint();
+        }
+
+        let mut new_crystal_mol = None;
+        if let Some((MolType::Ligand, i)) = state.volatile.active_mol
+            && let Some(mol) = state.ligands.get(i)
+        {
+            let jobs = &mut state.volatile.thread_receivers.log_p_jobs;
+            let running = jobs.iter().any(|job| job.matches(mol));
+            let mut calculate_log_p = false;
+            char_adme::mol_char_disp(mol, ui, running, &mut calculate_log_p, &mut new_crystal_mol);
+
+            if calculate_log_p {
+                match LogPJob::start(i, mol) {
+                    Ok(job) => jobs.push(job),
+                    Err(e) => handle_err(&mut state.ui, e.to_string()),
+                }
+
+                ui.ctx().request_repaint();
+            }
+        }
+
+        if let Some(mol) = new_crystal_mol {
+            let new_i = state.ligands.len();
+            state.ligands.push(mol);
+
+            state.volatile.active_mol = Some((MolType::Ligand, new_i));
+            state.volatile.orbit_center = Some((MolType::Ligand, new_i));
+            redraw.ligand = true;
+        }
+    }
+
+    if show_reactions {
+        if matches!(state.volatile.active_mol, Some((MolType::Ligand, _))) {
+            crate::ui::chemistry::open(state);
+        } else {
+            crate::reactions::open_for_active(state);
+        }
+    }
+
+    if let Some(cid) = find_assoc_structs {
+        let already_loaded = match state.active_mol() {
+            Some(MolGenericRef::Small(m)) => !m.associated_structures.is_empty(),
+            _ => false,
+        };
+
+        if !already_loaded {
+            // todo: Don't block.
+            match pubchem::load_associated_structures(cid) {
+                Ok(data) => {
+                    if let Some(MolGenericRefMut::Small(m)) = state.active_mol_mut() {
+                        m.associated_structures = data;
+                    }
+                }
+                Err(_) => handle_err(
+                    &mut state.ui,
+                    "Unable to find structures for this ligand".to_owned(),
+                ),
+            }
+        }
+
+        state.ui.popup.show_associated_structures = true;
+    }
+
+    if toggle_metadata_popup {
+        state.ui.popup.metadata = match state.ui.popup.metadata {
+            Some(_) => None,
+            None => match state.volatile.active_mol {
+                Some((mol_type, i)) => Some(MetadataTarget::Mol(mol_type, i)),
+                None => active_seq.map(MetadataTarget::Seq),
+            },
+        };
+    }
+
+    if load_all_idents
+        && let Some((MolType::Ligand, ligand_i)) = state.volatile.active_mol
+        && let Some(mol) = state.ligands.get(ligand_i)
+    {
+        crate::threads::start_all_idents_lookup(
+            &mut state.volatile.thread_receivers,
+            ligand_i,
+            mol.common.ident.clone(),
+            mol.idents.clone(),
+        );
+        handle_success(
+            &mut state.ui,
+            "Loading molecule identifiers from PubChem and ChEBI...".to_owned(),
+        );
+    }
+
+    if !edit_mode
+        && let Some(MolGenericRef::Peptide(mol)) = state.active_mol()
+        && let Some(sifts) = &mol.sifts_mapping
+    {
+        label!(ui, "SIFTS Mappings", Color32::WHITE);
+
+        for sift in sifts {
+            label!(
+                ui,
+                &format!("Accession: {}, Ident: {}", sift.accession, sift.identifier),
+                Color32::GRAY
+            );
+            for mapping in &sift.mappings {
+                // todo: Format as you wish
+                ui.horizontal(|ui| {
+                    //     pub entity_id: u32,
+                    //     /// PDB chain identifier (author label), e.g. `"A"`.
+                    //     pub chain_id: String,
+                    //     /// Internal asymmetric-unit chain ID used in mmCIF files.
+                    //     pub struct_asym_id: String,
+                    //     /// First residue of this segment in the **UniProt** sequence (1-based).
+                    //     pub unp_start: u32,
+                    //     /// Last residue of this segment in the **UniProt** sequence (1-based).
+                    //     pub unp_end: u32,
+                    //     /// First residue of this segment in the **PDB** structure.
+                    //     pub start: SiftsResiduePosition,
+                    //     /// Last residue of this segment in the **PDB** structure.
+                    //     pub end: SiftsResiduePosition,
+                    //     /// Sequence identity between the PDB chain and the UniProt sequence (0–1).
+                    //     pub identity: f32,
+                    //     /// Fraction of the UniProt sequence covered by this structure (0–1).
+                    //     pub coverage: f32,
+
+                    let summary = format!(
+                        "ID: {}, Chain: {} Asym: {} Cov: {:.2}%",
+                        mapping.entity_id,
+                        mapping.chain_id,
+                        mapping.struct_asym_id,
+                        mapping.coverage
+                    );
+
+                    label!(ui, summary, Color32::GRAY);
+
+                    ui.add_space(COL_SPACING);
+
+                    if button!(ui, "Select", Color32::GREEN, "Select all atoms in this").clicked() {
+                        // todo
+                    }
+                });
+            }
+            ui.add_space(ROW_SPACING);
+        }
+    }
 }
 
 /// Estimated memory for loading `n_frames` frames. Colored by size.
