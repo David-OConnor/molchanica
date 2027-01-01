@@ -233,7 +233,7 @@ impl MoveTo {
     }
 }
 
-fn movable(kind: MolType) -> bool {
+pub(in crate::ui) fn movable(kind: MolType) -> bool {
     matches!(
         kind,
         MolType::Ligand | MolType::NucleicAcid | MolType::Lipid
@@ -329,29 +329,20 @@ fn targets(state: &State, include: impl Fn(Object) -> bool) -> Vec<Target> {
     result
 }
 
-pub(in crate::ui) fn buttons(state: &mut State, ui: &mut Ui) {
-    let Some(source) = state.volatile.active_mol.filter(|(kind, _)| movable(*kind)) else {
+pub(in crate::ui) fn open(state: &mut State, source: Object) {
+    let Some(mol) = state.get_mol(source.0, source.1) else {
         return;
     };
 
-    if ui
-        .button("Move to")
-        .on_hover_text("Fit this molecule to another molecule or a hetero residue.")
-        .clicked()
-        && let Some(mol) = state.active_mol()
-    {
-        state.ui.popup.move_to = Some(MoveTo {
-            source,
-            source_key: object_key(&mol),
-            selected: None,
-            search: String::new(),
-            chains_excluded: HashSet::new(),
-            resolve_clashes: true,
-            pairs: Editor::default(),
-        });
-    }
-
-    sterics::button(state, source, ui);
+    state.ui.popup.move_to = Some(MoveTo {
+        source,
+        source_key: object_key(&mol),
+        selected: None,
+        search: String::new(),
+        chains_excluded: HashSet::new(),
+        resolve_clashes: true,
+        pairs: Editor::default(),
+    });
 }
 
 pub(super) fn show(

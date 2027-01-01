@@ -766,30 +766,6 @@ impl State {
         Ok(())
     }
 
-    /// Import a pose at its file coordinates and protonation state.
-    pub(crate) fn import_conformer(&mut self, set: usize, path: &Path) -> io::Result<()> {
-        let ext = path.extension().unwrap_or_default().to_ascii_lowercase();
-        let mut mol: MoleculeSmall = match ext.to_str() {
-            Some("sdf" | "mol") => Sdf::load(path)?.try_into()?,
-            Some("mol2") => Mol2::load(path)?.try_into()?,
-            Some("xyz") => MoleculeSmall::from_xyz(Xyz::load(path)?, path)?,
-            _ => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "Expected SDF, Mol2, or XYZ",
-                ));
-            }
-        };
-        mol.common.update_path(path);
-
-        self.small_mol_topologies
-            .get_mut(set)
-            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "Conformer set is closed"))?
-            .add_conformer(&mol)?;
-
-        Ok(())
-    }
-
     /// For opening molecule files: Proteins, small organic molecules, nucleic acids etc.
     pub fn open_mol_from_file(
         &mut self,
@@ -1844,9 +1820,6 @@ pub struct FileDialogs {
     pub save: FileDialog,
     pub project_load: FileDialog,
     pub project_save: FileDialog,
-    pub conformer_import: Option<(usize, FileDialog)>,
-    pub conformer_save: FileDialog,
-    pub conformer_save_source: Option<Mol2ConformerSet>,
     /// This is for selecting a folder containing molecule files. This is for workflows that don't involve
     /// a database. Note: Currently unused and being deprecated in favor of databases (e.g. Parquet)
     pub screening: FileDialog,
@@ -1944,11 +1917,6 @@ impl Default for FileDialogs {
         Self {
             load,
             save,
-            conformer_import: None,
-            conformer_save: FileDialog::new()
-                .title("Save conformer set")
-                .add_save_extension("Mol2 conformer set", "mol2c"),
-            conformer_save_source: None,
             project_load: FileDialog::new().add_file_filter("Molchanica project", &["mcproj"]),
             project_save: FileDialog::new().add_save_extension("Molchanica project", "mcproj"),
             screening: FileDialog::new().title("Select screening folder"),

@@ -1,45 +1,66 @@
 use std::collections::BTreeMap;
 
-use egui::{Color32, Id, Response, TextFormat, TextStyle, Ui, text::LayoutJob, vec2};
+use egui::{
+    Color32, Id, Label, Response, RichText, Sense, TextFormat, TextStyle, Ui, containers::Sides,
+    text::LayoutJob, vec2,
+};
 use graphics::{EngineUpdates, Scene};
 use mol_defs::molecules::{MolType, common::MolVisibility, small::MoleculeSmallTopology};
 
-use super::mol_picker::{
-    DraggedMol, RowInfo, RowPart, capture_menu, name_button, picker_row, scene_buttons,
+use super::{
+    mol_menu,
+    mol_picker::{
+        DraggedMol, activate, close_button, drag_handle, name_button, row_drop, scene_buttons,
+    },
 };
 use crate::{
     cam::move_cam_to_mol_front,
     state::{PickerKind, State},
-    ui::util::element_text_color,
-    util::{RedrawFlags, handle_err, handle_success, orbit_center},
+    ui::{COL_SPACING, highlighted_box, util::element_text_color},
+    util::{RedrawFlags, handle_err, handle_success},
 };
 
-pub(super) fn capture(state: &mut State, ligand: usize, set: Option<usize>) -> std::io::Result<()> {
-    let mol = &state.ligands[ligand];
-    if let Some(i) = set {
-        state.small_mol_topologies[i].add_conformer(mol)?;
-        state.ui.mol_picker.topologies.collapsed.remove(&i);
-    } else {
-        let set = MoleculeSmallTopology::from_molecule(mol)?;
-        state.small_mol_topologies.push(set);
-    }
+const COLOR_SET: Color32 = Color32::from_rgb(80, 210, 175);
 
-    handle_success(&mut state.ui, "Captured conformation".into());
+struct DraggedPose {
+    set: usize,
+    pose: usize,
+}
+
+pub(super) fn move_into_topology(
+    state: &mut State,
+    ligand: usize,
+    target: Option<usize>,
+) -> std::io::Result<()> {
+    let mol = &state.ligands[ligand];
+    let (set, pose) = if let Some(i) = target {
+        (i, state.small_mol_topologies[i].add_conformer(mol)?)
+    } else {
+        let i = state.small_mol_topologies.len();
+        state
+            .small_mol_topologies
+            .push(MoleculeSmallTopology::from_molecule(mol)?);
+
+        (i, 0)
+    };
+
+    let picker = &mut state.ui.mol_picker.topologies;
+    picker.ligands.insert((set, pose), ligand);
+    picker.collapsed.remove(&set);
+
+    handle_success(&mut state.ui, "Moved molecule into topology".into());
 
     Ok(())
 }
 
 pub(super) enum Action {
-    SelectSet(usize),
     SelectPose(usize, usize),
     Cam(usize, usize),
     Scene(usize, usize, MolVisibility, Option<usize>),
-    Copy(usize, usize),
-    Capture(usize, Option<usize>),
-    RemovePose(usize, usize),
-    Import(usize),
+    Tool(usize, usize, mol_menu::Tool),
+    Move { set: usize, from: usize, to: usize },
+    Detach(usize, usize),
     Close(usize),
-    Save(usize),
 }
 
 fn summary(ui: &Ui, topology: &MoleculeSmallTopology) -> LayoutJob {
@@ -86,6 +107,39 @@ fn summary(ui: &Ui, topology: &MoleculeSmallTopology) -> LayoutJob {
     job
 }
 
+pub(super) fn set_name(set: &MoleculeSmallTopology) -> &str {
+    set.name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Unnamed")
+}
+
+fn set_label(ui: &mut Ui, set: &mut MoleculeSmallTopology) -> Response {
+    let title = RichText::new(format!("Topo - {}", set_name(set)))
+        .strong()
+        .color(COLOR_SET);
+    let label = Label::new(title)
+        .truncate()
+        .selectable(false)
+        .sense(Sense::click());
+
+    // Leave room for Edit when the name is long.
+    let size = ui.spacing().interact_size;
+    let width = (ui.available_width() - size.x - ui.spacing().item_spacing.x).max(0.);
+    let response = ui
+        .allocate_ui(vec2(width, size.y), |ui| ui.add(label))
+        .inner;
+
+    ui.menu_button("Edit", |ui| {
+        ui.label("Topology name");
+        ui.text_edit_singleline(set.name.get_or_insert_with(String::new));
+        ui.label("Notes");
+        ui.text_edit_multiline(&mut set.notes);
+    });
+
+    response.on_hover_text("Expand or collapse conformers. Middle click to close the topology.")
+}
+
 pub(super) fn row(
     state: &mut State,
     i: usize,
@@ -94,98 +148,71 @@ pub(super) fn row(
     action: &mut Option<Action>,
 ) -> Response {
     let set = &mut state.small_mol_topologies[i];
-    let name = set.name.as_deref().unwrap_or("Unnamed set").to_owned();
-    let active = state.ui.mol_picker.topologies.active == Some(i)
-        && state.volatile.active_mol.is_none()
-        && state.volatile.active_seq.is_none();
-    let info = RowInfo {
-        active,
-        type_letter: 'T',
-        type_color: Color32::from_rgb(80, 210, 175),
-        type_name: "Small molecule topology",
-        name: &name,
-        help: "Select this topology. Middle click to close.",
-        close_help: "Close this topology. Open poses become standalone ligands.",
-    };
-
     let collapsed = &mut state.ui.mol_picker.topologies.collapsed;
-    let (response, clicks) = picker_row(
-        ui,
-        info,
-        (
-            Id::unique(("topology_drag", i)),
-            DraggedMol(PickerKind::Topology, i),
-            "Drag to rearrange molecules.",
-        ),
-        |ui, part| match part {
-            RowPart::Buttons => {
-                let (_, toggle) = ui.allocate_exact_size(
-                    vec2(16., ui.spacing().interact_size.y),
-                    egui::Sense::click(),
+
+    let header = ui.vertical(|ui| {
+        let (label, (close, toggle)) = Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                drag_handle(
+                    ui,
+                    Id::unique(("topology_drag", i)),
+                    DraggedMol(PickerKind::Topology, i),
+                    "Drag to rearrange molecules.",
                 );
+
+                set_label(ui, set)
+            },
+            |ui| {
+                ui.add_space(COL_SPACING / 2.);
+                let close = close_button(
+                    ui,
+                    "Close this topology. Open conformers become independent molecules.",
+                );
+
+                let (_, toggle) =
+                    ui.allocate_exact_size(vec2(16., ui.spacing().interact_size.y), Sense::click());
                 egui::collapsing_header::paint_default_icon(
                     ui,
                     if collapsed.contains(&i) { 0. } else { 1. },
                     &toggle,
                 );
-                if toggle
-                    .on_hover_text("Expand or collapse conformers")
-                    .clicked()
-                    && !collapsed.remove(&i)
-                {
-                    collapsed.insert(i);
-                }
-            }
-            RowPart::Body => {
-                if state.ui.ui_vis.mol_picker_details {
-                    ui.label(summary(ui, set));
-                }
-                if active {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.small_button("Import pose…").clicked() {
-                            *action = Some(Action::Import(i));
-                        }
-                        if ui.small_button("Save set…").clicked() {
-                            *action = Some(Action::Save(i));
-                        }
-                        ui.menu_button("Manage set", |ui| {
-                            ui.label("Set name");
-                            ui.text_edit_singleline(set.name.get_or_insert_with(String::new));
-                            ui.label("Notes");
-                            ui.text_edit_multiline(&mut set.notes);
-                        });
-                    });
-                }
-            }
-        },
-    );
-    if clicks.close {
-        *action = Some(Action::Close(i));
-    } else if clicks.select {
-        *action = Some(Action::SelectSet(i));
-    }
+
+                (close, toggle.on_hover_text("Expand or collapse conformers"))
+            },
+        );
+
+        if close || label.middle_clicked() {
+            *action = Some(Action::Close(i));
+        } else if (label.clicked() || toggle.clicked()) && !collapsed.remove(&i) {
+            collapsed.insert(i);
+        }
+
+        if state.ui.ui_vis.mol_picker_details {
+            ui.label(summary(ui, set));
+        }
+
+        ui.separator();
+    });
 
     if !collapsed.contains(&i) {
-        let all = name.to_lowercase().contains(query);
-        let count = set.conformers().len();
+        let set = &state.small_mol_topologies[i];
+        let all = query.is_empty() || set_name(set).to_lowercase().contains(query);
+
+        ui.spacing_mut().indent *= 2.;
         ui.indent(("poses", i), |ui| {
-            for j in 0..count {
-                if all
-                    || state.small_mol_topologies[i].conformers()[j]
-                        .name
-                        .to_lowercase()
-                        .contains(query)
-                {
+            for (j, pose) in set.conformers().iter().enumerate() {
+                if all || pose.name.to_lowercase().contains(query) {
                     ui.push_id(j, |ui| pose_row(state, i, j, ui, action));
                 }
             }
         });
     }
 
-    response
+    header.response
 }
 
-fn pose_row(state: &mut State, i: usize, j: usize, ui: &mut Ui, action: &mut Option<Action>) {
+fn pose_row(state: &State, i: usize, j: usize, ui: &mut Ui, action: &mut Option<Action>) {
     let ligand = state.ui.mol_picker.topologies.ligands.get(&(i, j)).copied();
     let selected = ligand.is_some_and(|k| state.volatile.active_mol == Some((MolType::Ligand, k)));
     let (vis, md) = ligand.map_or((MolVisibility::Hidden, None), |k| {
@@ -193,30 +220,14 @@ fn pose_row(state: &mut State, i: usize, j: usize, ui: &mut Ui, action: &mut Opt
         (common.visibility, common.selected_for_md)
     });
 
-    crate::ui::highlighted_box(selected, Color32::from_rgb(55, 40, 40)).show(ui, |ui| {
-        let set = &mut state.small_mol_topologies[i];
+    let row = highlighted_box(selected, Color32::from_rgb(55, 40, 40)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.menu_button("Edit", |ui| {
-                ui.label("Conformer name");
-                if let Some(name) = set.conformer_name_mut(j)
-                    && ui.text_edit_singleline(name).changed()
-                    && let Some(k) = ligand
-                {
-                    state.ligands[k].common.name = Some(name.clone());
-                }
-                if ui.button("Open independent copy").clicked() {
-                    *action = Some(Action::Copy(i, j));
-                    ui.close();
-                }
-                if ui
-                    .button("Remove conformer")
-                    .on_hover_text("Keep any open scene ligand.")
-                    .clicked()
-                {
-                    *action = Some(Action::RemovePose(i, j));
-                    ui.close();
-                }
-            });
+            drag_handle(
+                ui,
+                Id::unique(("conformer_drag", i, j)),
+                DraggedPose { set: i, pose: j },
+                "Drag to rearrange molecules within this topology.",
+            );
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut visibility = vis;
@@ -224,41 +235,67 @@ fn pose_row(state: &mut State, i: usize, j: usize, ui: &mut Ui, action: &mut Opt
                 if scene_buttons(ui, &mut visibility, Some(&mut copies)) {
                     *action = Some(Action::Cam(i, j));
                 }
+
                 if (visibility, copies) != (vis, md) {
                     *action = Some(Action::Scene(i, j, visibility, copies));
                 }
 
-                let label = format!("{}. {}", j + 1, set.conformers()[j].name);
-                if name_button(
+                let name = &state.small_mol_topologies[i].conformers()[j].name;
+                let label = format!("{}. {name}", j + 1);
+                let button = name_button(
                     ui,
                     &label,
-                    "Select this pose as the active ligand.",
+                    "Click to select. Right-click for actions.",
                     selected,
-                )
-                .clicked()
-                {
+                );
+                if button.clicked() {
                     *action = Some(Action::SelectPose(i, j));
                 }
+
+                button.context_menu(|ui| {
+                    if ui
+                        .button("Remove from topology")
+                        .on_hover_text("Keep this conformer as an independent molecule.")
+                        .clicked()
+                    {
+                        *action = Some(Action::Detach(i, j));
+                        ui.close();
+                    }
+
+                    ui.separator();
+                    let can_align = state.ligands.len() > usize::from(ligand.is_some());
+                    if let Some(tool) = mol_menu::tools(ui, state, MolType::Ligand, can_align) {
+                        *action = Some(Action::Tool(i, j, tool));
+                        ui.close();
+                    }
+                });
             });
         });
-
-        if selected
-            && let Some(k) = ligand
-            && let Some((k, target)) = capture_menu(ui, k, &state.small_mol_topologies)
-        {
-            *action = Some(Action::Capture(k, target));
-        }
     });
+
+    if row
+        .response
+        .dnd_hover_payload::<DraggedPose>()
+        .is_some_and(|p| p.set == i && p.pose != j)
+        && let Some((dragged, after)) = row_drop::<DraggedPose>(ui, &row.response)
+    {
+        let from = dragged.pose;
+        let to = j - usize::from(from < j) + usize::from(after);
+        if from != to {
+            *action = Some(Action::Move { set: i, from, to });
+        }
+    }
 }
 
 pub(super) fn apply(
     state: &mut State,
     scene: &mut Scene,
+    ui: &Ui,
     updates: &mut EngineUpdates,
     redraw: &mut RedrawFlags,
     action: Action,
 ) {
-    if let Err(e) = apply_action(state, scene, updates, redraw, action) {
+    if let Err(e) = apply_action(state, scene, ui, updates, redraw, action) {
         handle_err(&mut state.ui, e.to_string());
     }
 }
@@ -266,38 +303,21 @@ pub(super) fn apply(
 fn apply_action(
     state: &mut State,
     scene: &mut Scene,
+    ui: &Ui,
     updates: &mut EngineUpdates,
     redraw: &mut RedrawFlags,
     action: Action,
 ) -> std::io::Result<()> {
     match action {
-        Action::SelectSet(i) => {
-            if let Some((kind, _)) = state.volatile.active_mol.take() {
-                redraw.set(kind);
-            }
-            redraw.set_from_sel(&state.ui.selection);
-            state.ui.selection = crate::selection::Selection::None;
-            state.select_sequence(None);
-            state.ui.mol_picker.topologies.active =
-                (state.ui.mol_picker.topologies.active != Some(i)).then_some(i);
-        }
         Action::SelectPose(i, j) => {
             let k = state.conformer_ligand(i, j, MolVisibility::Visible, scene, updates)?;
             let id = (MolType::Ligand, k);
-            let previous = state.volatile.active_mol;
-            state.select_sequence(None);
-            state.ui.mol_picker.topologies.active = None;
-            state.volatile.active_mol = (previous != Some(id)).then_some(id);
-            if let Some((kind, _)) = previous {
-                redraw.set(kind);
+            if state.volatile.active_mol == Some(id) {
+                state.volatile.active_mol = None;
+                redraw.ligand = true;
+            } else {
+                activate(state, scene, redraw, id);
             }
-            if state.volatile.active_mol.is_some() {
-                state.volatile.orbit_center = Some(id);
-                if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut() {
-                    *center = orbit_center(state);
-                }
-            }
-            redraw.ligand = true;
         }
         Action::Cam(i, j) => {
             let k = state.conformer_ligand(i, j, MolVisibility::Visible, scene, updates)?;
@@ -310,30 +330,17 @@ fn apply_action(
             common.visibility = visibility;
             common.selected_for_md = copies;
         }
-        Action::Copy(i, j) => {
-            let mol = state.small_mol_topologies[i].to_molecule(j)?;
-            state.load_exact_ligand(mol, scene, updates);
+        Action::Tool(i, j, tool) => {
+            let k = state.conformer_ligand(i, j, MolVisibility::Visible, scene, updates)?;
+            mol_menu::open(state, scene, ui, redraw, (MolType::Ligand, k), tool);
         }
-        Action::Capture(k, target) => capture(state, k, target)?,
-        Action::Save(i) => {
-            let source = state.small_mol_topologies[i].to_mol2_set()?;
-            let dialogs = &mut state.volatile.dialogs;
-            dialogs.conformer_save_source = Some(source);
-            dialogs.conformer_save.save_file("conformers.mol2c");
-        }
-        Action::Import(i) => {
-            let mut dialog = crate::file_io::FileDialog::new()
-                .title("Import conformer")
-                .add_file_filter("Small molecule", &["sdf", "mol", "mol2", "xyz"]);
-            dialog.pick_file();
-            state.volatile.dialogs.conformer_import = Some((i, dialog));
-        }
-        Action::RemovePose(i, j) => {
+        Action::Move { set, from, to } => state.move_conformer(set, from, to)?,
+        Action::Detach(i, j) => {
+            state.conformer_ligand(i, j, MolVisibility::Visible, scene, updates)?;
             state.small_mol_topologies[i].remove_conformer(j)?;
             state.ui.mol_picker.unlink_conformers(i, Some(j));
         }
         Action::Close(i) => {
-            state.volatile.dialogs.conformer_import = None;
             state.small_mol_topologies.remove(i);
             state.ui.mol_picker.remove_row(PickerKind::Topology, i);
             state.ui.mol_picker.unlink_conformers(i, None);

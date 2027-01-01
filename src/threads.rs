@@ -143,7 +143,7 @@ impl SafetyLookup {
     }
 }
 
-fn molecule_cid(mol: &MoleculeSmall) -> Option<u32> {
+pub(crate) fn molecule_cid(mol: &MoleculeSmall) -> Option<u32> {
     mol.idents.iter().find_map(|ident| match ident {
         MolIdent::PubChem(cid) if *cid > 0 => Some(*cid),
         _ => None,

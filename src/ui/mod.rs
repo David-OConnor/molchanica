@@ -1103,33 +1103,10 @@ pub fn ui_handler(state: &mut State, ui: &mut Ui, scene: &mut Scene) -> EngineUp
             top_controls(state, scene, &mut updates, &mut redraw, ui)
         });
 
-        if state.volatile.active_mol.is_some() || state.ligands.len() >= 2 {
+        if state.volatile.active_mol.is_some() {
             misc::bounded_row(ui, right, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    section_box().show(ui, |ui| {
-                        if state.volatile.active_mol.is_some() {
-                            display_mol_data(
-                                state,
-                                scene,
-                                ui,
-                                &mut redraw.ligand,
-                                &mut updates,
-                            );
-                        }
-
-                        if state.ligands.len() >= 2 && ui.button("Align")
-                            .on_hover_text("Superpose two opened small molecules, rigidly or flexibly. Opens a window \
-                        to choose them and how their atoms match, then view the fit, per-atom deviations, and \
-                        similarity metrics.")
-                            .clicked() {
-                            if state.ui.popup.superposition && state.ui.superposition.kind == Kind::Small {
-                                state.ui.popup.superposition = false;
-                            } else {
-                                popup::superposition::open(state, Kind::Small);
-                            }
-                        }
-                        popup::move_to::buttons(state, ui);
-                    });
+                section_box().show(ui, |ui| {
+                    display_mol_data(state, scene, ui, &mut redraw.ligand, &mut updates);
                 });
             });
         }

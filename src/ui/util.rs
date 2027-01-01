@@ -436,33 +436,6 @@ pub fn update_file_dialogs(
     state.volatile.dialogs.save_gro.update(ctx);
     state.volatile.dialogs.save_seq.update(ctx);
     crate::ui::wavefunction::update_save_dialog(state, ctx);
-    if let Some((_, dialog)) = &mut state.volatile.dialogs.conformer_import {
-        dialog.update(ctx);
-        if !dialog.is_open()
-            && let Some((i, mut dialog)) = state.volatile.dialogs.conformer_import.take()
-            && let Some(path) = dialog.take_picked()
-        {
-            state.import_conformer(i, &path)?;
-            handle_success(
-                &mut state.ui,
-                format!("Imported conformer from {}", path.display()),
-            );
-        }
-    }
-
-    let dialogs = &mut state.volatile.dialogs;
-    dialogs.conformer_save.update(ctx);
-    if !dialogs.conformer_save.is_open()
-        && let Some(set) = dialogs.conformer_save_source.take()
-        && let Some(path) = dialogs.conformer_save.take_picked()
-    {
-        crate::file_io::managed_mols::write_atomically(&path, |temp| set.save(temp))?;
-        handle_success(
-            &mut state.ui,
-            format!("Saved conformer set to {}", path.display()),
-        );
-    }
-
     state.volatile.dialogs.ff_params.update(ctx);
     state.volatile.dialogs.project_load.update(ctx);
     state.volatile.dialogs.project_save.update(ctx);

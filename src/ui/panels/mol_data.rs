@@ -8,7 +8,7 @@ use bio_files::{
     md_params::{BondStretchingParams, ForceFieldParams},
 };
 use dynamics::merge_params;
-use egui::{Button, Color32, RichText, Ui};
+use egui::{Color32, RichText, Ui};
 use graphics::{EngineUpdates, Scene};
 use lin_alg::f64::Vec3;
 use mol_defs::molecules::{
@@ -29,50 +29,20 @@ use crate::{
     external_tools::{Tool, find_executable},
     file_io::lock_density_conversion,
     label,
-    md::mdposit,
-    peptide_ligands::{LigAttachUi, detach_het_res, remove_het_res},
+    peptide_ligands::{detach_het_res, remove_het_res},
     render::MESH_POCKET_START,
     selection::{SelAtom, Selection},
     split_join::split_lig_at_bonds,
     state::{MetadataTarget, State},
     ui::{
         COL_SPACING, COLOR_ACTION, COLOR_HIGHLIGHT, MAX_TITLE_LEN, load_all_idents_button, popup,
-        popup::{MetadataSource, quantum_chem::QuickRun},
-        util::Idents,
+        popup::MetadataSource, util::Idents,
     },
     util,
     util::{
         RedrawFlags, handle_err, handle_success, make_egui_color, make_lig_3d, make_lig_from_res,
     },
 };
-
-/// Quick g-xTB runs with the built-in axtb.
-fn quick_qc_btns(ui: &mut Ui) -> Option<QuickRun> {
-    let opt = button!(
-        ui,
-        "Quick geom opt",
-        COLOR_ACTION,
-        "Optimize this molecule with g-xTB using axtb, with neutral charge and normal convergence. Shows the energy change when finished."
-    )
-    .clicked();
-
-    let orbitals = button!(
-        ui,
-        "Quick orbitals",
-        COLOR_ACTION,
-        "Open the wavefunction, electron density, HOMO and LUMO from a g-xTB single point \
-        at the current geometry using axtb. The q-vSZP basis excludes core electrons."
-    )
-    .clicked();
-
-    if opt {
-        Some(QuickRun::GeomOpt)
-    } else if orbitals {
-        Some(QuickRun::Orbitals)
-    } else {
-        None
-    }
-}
 
 /// `posit_override` is for example, relative atom positions, such as a positioned ligand.
 /// `q_type` is the molecule's partial charge type.
@@ -736,59 +706,6 @@ fn display_peptide_actions(
             }
         }
 
-        if let Some(pdb_id) = mdposit::pdb_id(&pep.idents) {
-            let button = ui
-                .button("MdPosit Traj")
-                .on_hover_text(format!("Find MDposit trajectories for {pdb_id}."));
-            if button.clicked() {
-                state
-                    .volatile
-                    .mdposit
-                    .open(pdb_id.clone(), button.rect.left_bottom(), ui.ctx());
-            }
-
-            let running = state.volatile.mdposit.quick_running();
-            let quick = ui
-                .add_enabled(!running, Button::new("Quick Traj"))
-                .on_hover_text(format!(
-                    "Download a trajectory of {pdb_id} from the best-matching MDposit \
-                    simulation, and play it. Set its download size, and whether it favors \
-                    smooth motion or time covered, in Settings."
-                ))
-                .on_disabled_hover_text("Downloading an MDposit trajectory…");
-            if running {
-                ui.spinner();
-            }
-
-            if quick.clicked() {
-                let residues = pep
-                    .residues
-                    .iter()
-                    .filter(|res| matches!(res.res_type, ResidueType::AminoAcid(_)))
-                    .count();
-
-                state.volatile.mdposit.quick(
-                    pdb_id.clone(),
-                    residues,
-                    &state.to_save.md,
-                    state.volatile.prefs_dir.clone(),
-                    ui.ctx(),
-                );
-                handle_success(
-                    &mut state.ui,
-                    format!("Finding an MDposit trajectory for {pdb_id}…"),
-                );
-            }
-        }
-
-        if ui
-            .button("Dihe")
-            .on_hover_text("Draw a Ramachandran plot of the dihedral angles of the peptide.")
-            .clicked()
-        {
-            state.ui.popup.rama_plot = !state.ui.popup.rama_plot;
-        }
-
         if let Selection::Residue(i) = state.ui.selection
             && i >= pep.residues.len()
         {
@@ -987,68 +904,6 @@ pub(in crate::ui) fn display_mol_data(
 
         if active_mol_type == MolType::Ligand {
             popup::join_mols::button(state, active_mol_i, ui, redraw_lig);
-
-            if !state.peptides.is_empty()
-                && button!(
-                    ui,
-                    "Add to protein",
-                    COLOR_ACTION,
-                    "Add this ligand to a protein, in its current position, as a hetero residue:                     e.g. to save them together as one mmCIF file. If it was detached from a                     protein, this restores its mmCIF records."
-                )
-                .clicked()
-            {
-                state.ui.popup.lig_attach = Some(LigAttachUi::new(state, active_mol_i));
-            }
-
-            if ui
-                .button(RichText::new("Similar mols"))
-                .on_hover_text(
-                    "Using PubChem, find, download, and open similar molecules to this one.",
-                )
-                .clicked()
-            {
-                let mol = &state.ligands[active_mol_i];
-
-                // todo: This needs to be in its own thread; long-running blockign call.
-
-                // todo: Support more than CID. Requires a mode to rcsb api.
-                for ident in &mol.idents {
-                    println!("IDEN: {:?}", ident); // todo temp
-                    if let MolIdent::PubChem(cid) = ident {
-                        // todo: This doesn't show because it doesn't get a chance to render prior to the block.
-                        handle_success(
-                            &mut state.ui,
-                            "Searching for similar molecules...".to_string(),
-                        );
-                        match pubchem::find_similar_mols(*cid) {
-                            Ok(cids) => {
-                                // todo: This is temp
-                                println!("Similar mols to {cid}: {:?}", cids);
-                                let max_results = 20;
-                                let cids_str = cids
-                                    .iter()
-                                    .take(max_results)
-                                    .map(|x| x.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-
-                                handle_success(
-                                    &mut state.ui,
-                                    format!("Similar PubChem CIDs: {cids_str}..."),
-                                );
-                            }
-
-                            Err(_) => {
-                                handle_err(
-                                    &mut state.ui,
-                                    "Problem finding similar molecules on PubChem".to_owned(),
-                                );
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
         }
 
         let mut update_cid = None; // to avoid a borrow error.
@@ -1141,8 +996,6 @@ pub(in crate::ui) fn display_mol_data(
                         }
                     }
 
-                    quick_run = quick_qc_btns(ui);
-
                     if load_all_idents_button(ui, loading_idents) {
                         // Deferred; starting the lookup needs `state` mutably.
                         load_all_idents = true;
@@ -1192,10 +1045,10 @@ pub(in crate::ui) fn display_mol_data(
                         lmsd::open_overview(&l.lmsd_id);
                     }
 
-                    quick_run = quick_qc_btns(ui);
+                    quick_run = popup::quantum_chem::quick_buttons(ui);
                 }
                 MolGenericRef::NucleicAcid(_) => {
-                    quick_run = quick_qc_btns(ui);
+                    quick_run = popup::quantum_chem::quick_buttons(ui);
                 }
                 _ => (),
             }
@@ -1294,10 +1147,8 @@ pub(in crate::ui) fn metadata(
         mol.common_mut().metadata = metadata;
     }
 
-    if let Some(name) = result.name
-        && let Some(mut mol) = state.get_mol_mut(mol_type, i)
-    {
-        mol.common_mut().name = name;
+    if let Some(name) = result.name {
+        state.set_mol_name(mol_type, i, name);
         redraw.set(mol_type);
         crate::file_io::queue_name_notes(state, (mol_type, i));
     }

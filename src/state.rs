@@ -275,6 +275,46 @@ impl State {
         }
     }
 
+    pub fn move_conformer(&mut self, set: usize, from: usize, to: usize) -> std::io::Result<()> {
+        self.small_mol_topologies[set].move_conformer(from, to)?;
+
+        // Shift scene links into the vacated slot, including gaps for unopened poses.
+        let links = &mut self.ui.mol_picker.topologies.ligands;
+        let dragged = links.remove(&(set, from));
+        let mut slot = from;
+        while slot != to {
+            let next = if slot < to { slot + 1 } else { slot - 1 };
+            if let Some(ligand) = links.remove(&(set, next)) {
+                links.insert((set, slot), ligand);
+            }
+
+            slot = next;
+        }
+
+        if let Some(ligand) = dragged {
+            links.insert((set, to), ligand);
+        }
+
+        Ok(())
+    }
+
+    pub fn set_mol_name(&mut self, kind: MolType, i: usize, name: Option<String>) {
+        let Some(mut mol) = self.get_mol_mut(kind, i) else {
+            return;
+        };
+
+        mol.common_mut().name = name;
+
+        let links = &self.ui.mol_picker.topologies.ligands;
+        if kind == MolType::Ligand
+            && let Some((&(set, pose), _)) = links.iter().find(|&(_, &k)| k == i)
+            && let Some(name) = self.small_mol_topologies[set].conformer_name_mut(pose)
+        {
+            let ligand = &self.ligands[i];
+            *name = ligand.common.name(Some(&ligand.idents)).into_owned();
+        }
+    }
+
     pub fn get_peptide(&self, i: usize) -> Option<&MoleculePeptide> {
         self.peptides.get(i)
     }
@@ -794,7 +834,7 @@ impl Display for PickerKind {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Molecule(kind) => Display::fmt(kind, f),
-            Self::Topology => f.write_str("Topology"),
+            Self::Topology => f.write_str("Topo"),
         }
     }
 }
@@ -814,6 +854,7 @@ pub struct MolPickerState {
 
 #[derive(Clone, Default, Encode, Decode, serde::Serialize, serde::Deserialize)]
 pub struct TopologyPicker {
+    /// Kept for projects that saved a selected set.
     pub active: Option<usize>,
     pub collapsed: HashSet<usize>,
     /// (Topology, conformer) to its editable scene ligand.

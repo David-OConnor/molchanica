@@ -45,6 +45,7 @@ use crate::{
 mod char_adme;
 mod conformer_sets;
 mod mol_editor_sidebar;
+mod mol_menu;
 pub(crate) mod mol_picker;
 
 /// Width of the strip left in place of the sidebar when it's hidden; fits the show button.
@@ -835,11 +836,12 @@ pub(in crate::ui) fn sidebar(
                 }
 
                 if let Some(name) = edits.name
-                    && let Some(mut mol) = state.active_mol_mut()
+                    && let Some((kind, i)) = state.volatile.active_mol
                 {
-                    mol.common_mut().name = name;
-                    redraw.set(mol.mol_type());
+                    state.set_mol_name(kind, i, name);
+                    redraw.set(kind);
                 }
+
                 if let Some(notes) = edits.notes
                     && let Some(mut mol) = state.active_mol_mut()
                 {

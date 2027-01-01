@@ -12,6 +12,7 @@ use mol_defs::molecules::{
 };
 use na_seq::SeqType;
 
+use super::{conformer_sets, mol_menu};
 use crate::{
     button,
     cam::move_cam_to_mol_front,
@@ -126,8 +127,9 @@ fn picker_name(name: &str, help: &str) -> (String, String) {
 /// Actions requested by picker rows. Applied after all rows are drawn; avoids borrow errors.
 #[derive(Default)]
 struct PickerActions {
-    move_to_set: Option<(usize, Option<usize>)>,
-    recenter_orbit: bool,
+    move_to_topology: Option<(usize, Option<usize>)>,
+    activate: Option<(MolType, usize)>,
+    tool: Option<((MolType, usize), mol_menu::Tool)>,
     close: Option<(MolType, usize)>,
     convert: Option<(MolType, usize, ConversionTarget)>,
     cam_to: Option<(MolType, usize)>,
@@ -275,7 +277,7 @@ pub(crate) fn picker_row<P: Any + Send + Sync>(
     (row.response, clicks)
 }
 
-fn close_button(ui: &mut Ui, hover_text: &str) -> bool {
+pub(super) fn close_button(ui: &mut Ui, hover_text: &str) -> bool {
     ui.button(RichText::new("❌").color(COLOR_REMOVE))
         .on_hover_text(hover_text)
         .clicked()
@@ -299,29 +301,42 @@ pub(super) fn name_button(ui: &mut Ui, name: &str, help: &str, active: bool) -> 
     .on_hover_text(help_text)
 }
 
-pub(super) fn capture_menu(
-    ui: &mut Ui,
-    ligand: usize,
-    sets: &[mol_defs::molecules::small::MoleculeSmallTopology],
-) -> Option<(usize, Option<usize>)> {
-    let mut target = None;
-    ui.menu_button("Capture conformation", |ui| {
-        if ui.button("New conformer set").clicked() {
-            target = Some((ligand, None));
-            ui.close();
-        }
-        for (i, set) in sets.iter().enumerate() {
-            let name = set.name.as_deref().unwrap_or("Unnamed set");
-            if ui.button(format!("Add to {name}")).clicked() {
-                target = Some((ligand, Some(i)));
-                ui.close();
-            }
-        }
-    })
-    .response
-    .on_hover_text("Standalone molecules move into the set. Existing conformers are copied.");
+pub(super) fn activate(
+    state: &mut State,
+    scene: &mut Scene,
+    redraw: &mut RedrawFlags,
+    id: (MolType, usize),
+) {
+    if state.volatile.active_mol == Some(id) {
+        return;
+    }
 
-    target
+    if let Some((previous, _)) = state.volatile.active_mol {
+        redraw.set(previous);
+    }
+
+    state.select_sequence(None);
+    state.volatile.active_mol = Some(id);
+    state.volatile.orbit_center = Some(id);
+    redraw.set(id.0);
+
+    if let (MolType::Peptide, i) = id {
+        if state.volatile.active_peptide != Some(i)
+            && state.ui.selection.is_peptide()
+            && !matches!(state.ui.selection, Selection::Atoms(_))
+        {
+            state.ui.selection = Selection::None;
+        }
+
+        state.volatile.active_peptide = Some(i);
+        state.volatile.set_aa_seq(Some(&state.peptides[i]));
+        state.volatile.flags.ss_mesh_created = false;
+        state.volatile.flags.sas_mesh_created = false;
+    }
+
+    if let Some(center) = scene.input_settings.control_scheme.orbit_center_mut() {
+        *center = orbit_center(state);
+    }
 }
 
 /// Right-to-left scene controls. Returns whether to frame the molecule.
@@ -397,7 +412,7 @@ fn mol_picker_one(
     let active = state.volatile.active_mol == Some((mol_type, i_mol));
 
     let row = highlighted_box(active, Color32::from_rgb(55, 40, 40)).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        let name = ui.horizontal(|ui| {
             drag_handle(
                 ui,
                 Id::unique(("mol_picker_drag", mol_type as u8, i_mol)),
@@ -437,7 +452,7 @@ fn mol_picker_one(
                 });
             }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let controls = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(COL_SPACING / 2.);
                 if close_button(ui, "(Hotkey: Delete) Close this molecule.") {
                     actions.close = Some((mol_type, i_mol));
@@ -455,40 +470,31 @@ fn mol_picker_one(
                     redraw.set(mol_type);
                 }
 
-                {
-                    let sel_btn = name_button(
-                        ui,
-                        &mol.name(idents),
-                        "Make this molecule the active / selected one. Middle click to close it.",
-                        active,
-                    );
+                let help = if mol_type == MolType::Pocket {
+                    "Click to select. Middle click to close."
+                } else {
+                    "Click to select. Right-click for actions. Middle click to close."
+                };
+                let sel_btn = name_button(ui, &mol.name(idents), help, active);
 
-                    if sel_btn.clicked() {
-                        if active && state.volatile.active_mol.is_some() {
-                            state.volatile.active_mol = None;
-                        } else {
-                            state.volatile.active_mol = Some((mol_type, i_mol));
-                            state.volatile.orbit_center = state.volatile.active_mol;
-
-                            actions.recenter_orbit = true;
-                        }
-
-                        redraw.set(mol_type); // To reflect the change in thickness, color etc.
-                    }
-
-                    if sel_btn.middle_clicked() {
-                        actions.close = Some((mol_type, i_mol));
+                if sel_btn.clicked() {
+                    if active {
+                        state.volatile.active_mol = None;
+                        redraw.set(mol_type);
+                    } else {
+                        actions.activate = Some((mol_type, i_mol));
                     }
                 }
-            });
-        });
 
-        if active
-            && mol_type == MolType::Ligand
-            && let Some(capture) = capture_menu(ui, i_mol, &state.small_mol_topologies)
-        {
-            actions.move_to_set = Some(capture);
-        }
+                if sel_btn.middle_clicked() {
+                    actions.close = Some((mol_type, i_mol));
+                }
+
+                sel_btn
+            });
+
+            controls.inner
+        });
 
         if state.ui.ui_vis.mol_picker_details {
             if let Some(char) = mol_char {
@@ -538,7 +544,38 @@ fn mol_picker_one(
         }
 
         ui.separator();
+
+        name.inner
     });
+
+    if mol_type != MolType::Pocket {
+        row.inner.context_menu(|ui| {
+            let can_align = match mol_type {
+                MolType::Ligand => {
+                    if let Some(target) = mol_menu::topology(ui, state, i_mol) {
+                        actions.move_to_topology = Some(target);
+                        ui.close();
+                        return;
+                    }
+
+                    ui.separator();
+
+                    state.ligands.len() >= 2
+                }
+                MolType::Peptide => {
+                    mol_menu::trajectories(ui, state, i_mol);
+
+                    state.peptides.len() >= 2
+                }
+                _ => false,
+            };
+
+            if let Some(tool) = mol_menu::tools(ui, state, mol_type, can_align) {
+                actions.tool = Some(((mol_type, i_mol), tool));
+                ui.close();
+            }
+        });
+    }
 
     Some(row.response)
 }
@@ -844,12 +881,8 @@ fn sync_order(order: &mut Vec<(PickerKind, usize)>, counts: &[(PickerKind, usize
 fn matches_search(state: &State, (kind, i): (PickerKind, usize), query: &str) -> bool {
     let PickerKind::Molecule(mol_type) = kind else {
         let set = &state.small_mol_topologies[i];
-        return set
-            .name
-            .as_deref()
-            .unwrap_or("Unnamed set")
-            .to_lowercase()
-            .contains(query)
+
+        return conformer_sets::set_name(set).to_lowercase().contains(query)
             || set
                 .conformers()
                 .iter()
@@ -943,11 +976,7 @@ fn sort_mols(state: &State, ids: &mut [(PickerKind, usize)], sort: MolSort, desc
         MolSort::Name => {
             ids.sort_by_cached_key(|&(kind, i)| {
                 let PickerKind::Molecule(t) = kind else {
-                    return state.small_mol_topologies[i]
-                        .name
-                        .as_deref()
-                        .unwrap_or("Unnamed set")
-                        .to_lowercase();
+                    return conformer_sets::set_name(&state.small_mol_topologies[i]).to_lowercase();
                 };
 
                 match state.get_mol(t, i) {
@@ -1082,10 +1111,6 @@ pub fn mol_picker(
 
     let mut actions = PickerActions::default();
 
-    if state.volatile.active_mol.is_some() || state.volatile.active_seq.is_some() {
-        state.ui.mol_picker.topologies.active = None;
-    }
-
     let counts = [
         (PickerKind::Molecule(MolType::Peptide), state.peptides.len()),
         (PickerKind::Molecule(MolType::Ligand), state.ligands.len()),
@@ -1162,7 +1187,7 @@ pub fn mol_picker(
                 PickerKind::Molecule(mol_type) => {
                     mol_picker_one(state, ui, redraw, mol_type, i, &mut actions)
                 }
-                PickerKind::Topology => Some(super::conformer_sets::row(
+                PickerKind::Topology => Some(conformer_sets::row(
                     state,
                     i,
                     ui,
@@ -1181,7 +1206,7 @@ pub fn mol_picker(
     }
 
     if let Some(action) = topology_action {
-        super::conformer_sets::apply(state, scene, updates, redraw, action);
+        conformer_sets::apply(state, scene, ui, updates, redraw, action);
     }
 
     if let Some((dragged, target, after)) = dropped {
@@ -1212,20 +1237,12 @@ pub fn mol_picker(
 
     // todo: AAs here too?
 
-    // Peptide-relative UI state follows whichever peptide was selected in the picker.
-    if actions.recenter_orbit {
-        state.volatile.active_seq = None;
-        state.ui.seq_selection.clear();
+    if let Some(id) = actions.activate {
+        activate(state, scene, redraw, id);
     }
 
-    if actions.recenter_orbit
-        && let Some((MolType::Peptide, peptide_i)) = state.volatile.active_mol
-        && let Some(peptide) = state.peptides.get(peptide_i)
-    {
-        state.volatile.active_peptide = Some(peptide_i);
-        state.volatile.set_aa_seq(Some(peptide));
-        state.volatile.flags.ss_mesh_created = false;
-        state.volatile.flags.sas_mesh_created = false;
+    if let Some((id, tool)) = actions.tool {
+        mol_menu::open(state, scene, ui, redraw, id, tool);
     }
 
     #[cfg(feature = "sonification")]
@@ -1238,23 +1255,16 @@ pub fn mol_picker(
         move_cam_to_mol_front(state, scene, molecule, updates);
     }
 
-    if let Some((ligand, set)) = actions.move_to_set {
-        match super::conformer_sets::capture(state, ligand, set) {
-            Ok(()) => actions.close = Some((MolType::Ligand, ligand)),
-            Err(e) => handle_err(&mut state.ui, e.to_string()),
-        }
+    if let Some((ligand, target)) = actions.move_to_topology
+        && let Err(e) = conformer_sets::move_into_topology(state, ligand, target)
+    {
+        handle_err(&mut state.ui, e.to_string());
     }
 
     if let Some((mol_type, i_mol)) = actions.close {
         close_mol(mol_type, i_mol, state, scene, redraw, updates);
     } else if let Some(conversion) = actions.convert {
         convert_molecule(state, scene, redraw, updates, conversion);
-    }
-
-    if actions.recenter_orbit
-        && let Some(center) = scene.input_settings.control_scheme.orbit_center_mut()
-    {
-        *center = orbit_center(state);
     }
 
     crate::volume::sidebar(state, scene, updates, redraw, ui);

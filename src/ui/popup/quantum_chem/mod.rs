@@ -52,6 +52,7 @@ use super::{
     tool_runner::{JobAction, ToolWindow, ToolWindowKind, activity, remote_token, tool_window},
 };
 use crate::{
+    button,
     edit_history::{self, EditorSnapshot},
     external_tools::{
         self, RunControl, Tool,
@@ -625,6 +626,33 @@ pub(in crate::ui) enum QuickRun {
     /// Optimize, then apply the final geometry to the molecule.
     GeomOpt,
     EditorGeomOpt,
+}
+
+pub(in crate::ui) fn quick_buttons(ui: &mut Ui) -> Option<QuickRun> {
+    let opt = button!(
+        ui,
+        "Quick geom opt",
+        COLOR_ACTION,
+        "Optimize this molecule with g-xTB using axtb. Shows the energy change when finished."
+    )
+    .clicked();
+
+    let orbitals = button!(
+        ui,
+        "Quick orbitals",
+        COLOR_ACTION,
+        "Open the wavefunction, electron density, HOMO and LUMO from a g-xTB single point \
+        at the current geometry using axtb. The q-vSZP basis excludes core electrons."
+    )
+    .clicked();
+
+    if opt {
+        Some(QuickRun::GeomOpt)
+    } else if orbitals {
+        Some(QuickRun::Orbitals)
+    } else {
+        None
+    }
 }
 
 fn editor_geometry(state: &State) -> Result<Geometry, &'static str> {

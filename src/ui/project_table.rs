@@ -601,7 +601,6 @@ fn select(
         redraw.set_from_sel(&state.ui.selection);
         state.ui.selection = Selection::None;
         state.select_sequence(None);
-        state.ui.mol_picker.topologies.active = None;
         state.volatile.active_mol = molecule;
         state.get_mol_mut(kind, i).unwrap().common_mut().visibility = MolVisibility::Visible;
         if kind == MolType::Peptide {

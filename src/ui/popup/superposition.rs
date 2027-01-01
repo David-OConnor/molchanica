@@ -166,6 +166,29 @@ pub fn open(state: &mut State, kind: Kind) {
     state.ui.popup.superposition = true;
 }
 
+pub(in crate::ui) fn open_for_mobile(state: &mut State, kind: Kind, i: usize) {
+    let setup = state.ui.superposition.setup(kind);
+    let reference = setup.reference.locate(state, kind);
+    let mobile = setup.mobile.locate(state, kind);
+
+    if reference.is_none() || reference == Some(i) {
+        let other = mobile
+            .filter(|&m| m != i)
+            .unwrap_or(if i == 0 { 1 } else { 0 });
+        let mut choice = SourceChoice::default();
+        choice.set(state, kind, other);
+        state.ui.superposition.setup_mut(kind).reference = choice;
+    }
+
+    if mobile != Some(i) {
+        let mut choice = SourceChoice::default();
+        choice.set(state, kind, i);
+        state.ui.superposition.setup_mut(kind).mobile = choice;
+    }
+
+    open(state, kind);
+}
+
 /// Fit and superpose the objects two expressions select. For the CLI.
 pub fn start_expressions(state: &mut State, mobile: &str, reference: &str) -> Result<(), String> {
     if state.ui.superposition.pending.is_some() {

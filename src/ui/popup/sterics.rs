@@ -23,7 +23,7 @@ use crate::{
     util::RedrawFlags,
 };
 
-const TITLE: &str = "Steric clashes";
+pub(in crate::ui) const TITLE: &str = "Steric clashes";
 pub(super) const THRESHOLDS: &str =
     "Flags van der Waals overlaps over 0.8 Å, or 1.2 Å for H with N, O or S.";
 
@@ -448,16 +448,13 @@ fn environment(
     Ok(field)
 }
 
-pub(super) fn button(state: &mut State, source: Object, ui: &mut Ui) {
-    if ui
-        .button(TITLE)
-        .on_hover_text("Check this molecule against visible 3D surroundings, including hydrogens.")
-        .clicked()
-        && let Some(mol) = state.active_mol()
-    {
-        state.ui.popup.sterics = Some(Dialog::new(source, object_key(&mol), None));
-        state.ui.popup.focus_window = Some(Id::unique(TITLE));
-    }
+pub(in crate::ui) fn open(state: &mut State, source: Object) {
+    let Some(mol) = state.get_mol(source.0, source.1) else {
+        return;
+    };
+
+    state.ui.popup.sterics = Some(Dialog::new(source, object_key(&mol), None));
+    state.ui.popup.focus_window = Some(Id::unique(TITLE));
 }
 
 pub(super) fn after_move(
