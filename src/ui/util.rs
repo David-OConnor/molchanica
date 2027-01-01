@@ -367,21 +367,19 @@ fn ident_button(
         return false;
     }
 
-    let response = ui
-        .horizontal_wrapped(|ui| {
-            crate::label!(ui, format!("{label}:"), Color32::GRAY);
+    ui.horizontal_wrapped(|ui| {
+        let button = ui
+            .button(label.to_string())
+            .on_hover_text(format!("{help}\nRight-click to copy the identifier."));
+        if button.secondary_clicked() {
+            ui.ctx().copy_text(value.text().to_owned());
+        }
 
-            ui.add(Button::new(value.clone()).wrap())
-        })
-        .inner;
+        ui.label(value);
 
-    if response.secondary_clicked() {
-        ui.ctx().copy_text(value.text().to_owned());
-    }
-
-    response
-        .on_hover_text(format!("{help}\nRight-click to copy."))
-        .clicked()
+        button.clicked()
+    })
+    .inner
 }
 
 fn small_ident_button(ident: &MolIdent, cid: Option<u32>, ui: &mut Ui) {
