@@ -33,7 +33,7 @@ use crate::{
     selection::{SelAtom, Selection},
     split_join::split_lig_at_bonds,
     state::{MetadataTarget, State},
-    ui::{COL_SPACING, COLOR_ACTION, COLOR_HIGHLIGHT, popup, popup::MetadataSource, util::Idents},
+    ui::{COLOR_ACTION, COLOR_HIGHLIGHT, popup, popup::MetadataSource, util::Idents},
     util,
     util::{
         RedrawFlags, handle_err, handle_success, make_egui_color, make_lig_3d, make_lig_from_res,
@@ -843,115 +843,106 @@ fn display_peptide_actions(
     }
 }
 
-pub(in crate::ui) fn display_mol_data(
+pub(in crate::ui) fn molecule_actions(
     state: &mut State,
     scene: &mut Scene,
     ui: &mut Ui,
     redraw_lig: &mut bool,
     updates: &mut EngineUpdates,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        let Some((active_mol_type, active_mol_i)) = state.volatile.active_mol else {
-            return;
-        };
+    let Some((active_mol_type, active_mol_i)) = state.volatile.active_mol else {
+        return;
+    };
 
-        if let Some(mol) = state.active_mol() {
-            let common = mol.common();
-            let name = common.name.as_deref().unwrap_or(&common.ident);
-            ui.heading(RichText::new(name).color(Color32::GOLD));
-        }
+    if active_mol_type == MolType::Peptide {
+        display_peptide_actions(state, active_mol_i, scene, ui, redraw_lig, updates);
+        return;
+    }
 
-        if active_mol_type == MolType::Peptide {
-            display_peptide_actions(state, active_mol_i, scene, ui, redraw_lig, updates);
-            return;
-        }
+    if active_mol_type == MolType::Ligand {
+        popup::join_mols::button(state, active_mol_i, ui, redraw_lig);
+    }
 
-        if active_mol_type == MolType::Ligand {
-            popup::join_mols::button(state, active_mol_i, ui, redraw_lig);
-        }
+    let mut split_at: Option<Vec<usize>> = None;
+    let mut make_3d = false;
+    let mut quick_run = None;
 
-        let mut split_at: Option<Vec<usize>> = None;
-        let mut make_3d = false;
-        let mut quick_run = None;
-
-        if let Some(mol) = state.active_mol() {
-            match mol {
-                MolGenericRef::Small(m) => {
-                    ui.add_space(COL_SPACING);
-                    if !m.ff_params_loaded {
-                        ui.label(RichText::new("FF/q").color(Color32::LIGHT_RED))
-                            .on_hover_text(
-                                "Green if force field names, and partial charges are assigned \
-                for all ligand atoms. Required for ligand moleculer dynamics and docking.",
-                            );
-                    }
-
-                    if !m.frcmod_loaded {
-                        ui.label(RichText::new("Frcmod").color(Color32::LIGHT_RED))
-                            .on_hover_text(
-                                "Green if molecule-specific Amber force field parameters are \
-                loaded for this ligand. Required for ligand molecular dynamics and docking.",
-                            );
-                    }
-
-                    // Only the active molecule's own bonds can split it.
-                    let split_at_bonds = match &state.ui.selection {
-                        Selection::BondLig((mol_i, bond_i)) if *mol_i == active_mol_i => {
-                            Some(vec![*bond_i])
-                        }
-                        Selection::BondsLig((mol_i, bonds_i)) if *mol_i == active_mol_i => {
-                            Some(bonds_i.clone())
-                        }
-                        _ => None
-                    };
-
-                    if let Some(bond_indexes) = split_at_bonds
-                        && button!(
-                            ui,
-                            "Split at bond[s]",
-                            COLOR_ACTION,
-                            "Splits an atom into two or more molecules. Using the selected bond[s] as a splitting point, remove one side of this molecule's\
-                            atoms and bonds, and create a new small molecule[s] of them."
-                        ).clicked()
-                    {
-                        // Deferred; splitting takes all of `state`.
-                        split_at = Some(bond_indexes);
-                    }
-
-                    if m.common.is_2d
-                        && button!(
-                            ui,
-                            "Make 3D",
-                            COLOR_ACTION,
-                            "This molecule's coordinates are flat, e.g. from a 2D-only SDF. Build 3D \
-                            geometry by minimizing its energy with the Amber force field. \
-                            Stereocenters may not match the source's."
-                        )
-                        .clicked()
-                    {
-                        // Deferred; this needs `state` mutably.
-                        make_3d = true;
-                    }
+    if let Some(mol) = state.active_mol() {
+        match mol {
+            MolGenericRef::Small(m) => {
+                if !m.ff_params_loaded {
+                    ui.label(RichText::new("FF/q").color(Color32::LIGHT_RED))
+                        .on_hover_text(
+                            "Green if force field names, and partial charges are assigned \
+                            for all ligand atoms. Required for ligand moleculer dynamics and docking.",
+                        );
                 }
-                MolGenericRef::Lipid(_) | MolGenericRef::NucleicAcid(_) => {
-                    quick_run = popup::quantum_chem::quick_buttons(ui);
+
+                if !m.frcmod_loaded {
+                    ui.label(RichText::new("Frcmod").color(Color32::LIGHT_RED))
+                        .on_hover_text(
+                            "Green if molecule-specific Amber force field parameters are \
+                            loaded for this ligand. Required for ligand molecular dynamics and docking.",
+                        );
                 }
-                _ => (),
+
+                // Only the active molecule's own bonds can split it.
+                let split_at_bonds = match &state.ui.selection {
+                    Selection::BondLig((mol_i, bond_i)) if *mol_i == active_mol_i => {
+                        Some(vec![*bond_i])
+                    }
+                    Selection::BondsLig((mol_i, bonds_i)) if *mol_i == active_mol_i => {
+                        Some(bonds_i.clone())
+                    }
+                    _ => None,
+                };
+
+                if let Some(bond_indexes) = split_at_bonds
+                    && button!(
+                        ui,
+                        "Split at bond[s]",
+                        COLOR_ACTION,
+                        "Splits an atom into two or more molecules. Using the selected bond[s] as a splitting point, remove one side of this molecule's\
+                        atoms and bonds, and create a new small molecule[s] of them."
+                    ).clicked()
+                {
+                    // Deferred; splitting takes all of `state`.
+                    split_at = Some(bond_indexes);
+                }
+
+                if m.common.is_2d
+                    && button!(
+                        ui,
+                        "Make 3D",
+                        COLOR_ACTION,
+                        "This molecule's coordinates are flat, e.g. from a 2D-only SDF. Build 3D \
+                        geometry by minimizing its energy with the Amber force field. \
+                        Stereocenters may not match the source's."
+                    )
+                    .clicked()
+                {
+                    // Deferred; this needs `state` mutably.
+                    make_3d = true;
+                }
             }
+            MolGenericRef::Lipid(_) | MolGenericRef::NucleicAcid(_) => {
+                quick_run = popup::quantum_chem::quick_buttons(ui);
+            }
+            _ => (),
         }
+    }
 
-        if let Some(run) = quick_run {
-            popup::quantum_chem::start_quick(state, ui, run);
-        }
+    if let Some(run) = quick_run {
+        popup::quantum_chem::start_quick(state, ui, run);
+    }
 
-        if let Some(bond_indexes) = split_at {
-            split_lig_at_bonds(state, active_mol_i, &bond_indexes, scene, updates);
-        }
+    if let Some(bond_indexes) = split_at {
+        split_lig_at_bonds(state, active_mol_i, &bond_indexes, scene, updates);
+    }
 
-        if make_3d {
-            make_lig_3d(state, active_mol_i, scene, updates);
-        }
-    });
+    if make_3d {
+        make_lig_3d(state, active_mol_i, scene, updates);
+    }
 }
 
 /// Display metadata stored for a given molecule.

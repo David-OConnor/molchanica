@@ -84,6 +84,16 @@ fn mol_safety_section(mol: &MoleculeSmall, loading: bool, ui: &mut Ui) -> bool {
     load
 }
 
+fn full_properties_button(state: &mut State, ui: &mut Ui) {
+    if ui
+        .button("Full properties")
+        .on_hover_text("Open Reactions and molecular analysis to explore the structure and inspect individual atoms.")
+        .clicked()
+    {
+        crate::ui::chemistry::open(state);
+    }
+}
+
 #[cfg(feature = "sonification")]
 #[derive(Clone, Copy)]
 enum AudioAction {
@@ -659,6 +669,7 @@ fn sidebar_contents(
 
     if edit_mode {
         mol_editor_sidebar::db_info(state, ui);
+        full_properties_button(state, ui);
         crate::ui::chemistry::sidebar(state, redraw, ui);
         mol_editor_sidebar::pocket_list(state, scene, updates, ui);
     } else {
@@ -748,6 +759,7 @@ fn sidebar_contents(
 
     if state.ui.ui_vis.sidebar_mol_properties && !edit_mode {
         crate::ui::chemistry::sidebar(state, redraw, ui);
+
         let mut load_safety_data = false;
         if let Some(MolGenericRef::Small(mol)) = state.active_mol() {
             let loading = state
@@ -757,7 +769,13 @@ fn sidebar_contents(
                 .iter()
                 .any(|lookup| lookup.matches_molecule(mol));
             load_safety_data = mol_safety_section(mol, loading, ui);
+
+            ui.add_space(ROW_SPACING);
+            ui.separator();
+            ui.add_space(ROW_SPACING);
+            full_properties_button(state, ui);
         }
+
         if load_safety_data
             && let Some((MolType::Ligand, i)) = state.volatile.active_mol
             && let Some(mol) = state.ligands.get(i)

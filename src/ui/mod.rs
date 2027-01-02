@@ -14,7 +14,6 @@ use mol_defs::molecules::{MolGenericRef, MolType};
 use panels::{
     md::md_setup,
     mol_data,
-    mol_data::display_mol_data,
     view::{ui_section_vis, view_settings},
 };
 use popup::load_popups;
@@ -39,9 +38,7 @@ use crate::{
         sidebar::{save_current, sidebar},
         util::{QUERY_ENTER_LEN_MIN, handle_redraw, load_mol_from_query, update_file_dialogs},
     },
-    util::{
-        RedrawFlags, check_prefs_save, close_mol, handle_err, handle_scene_flags, orbit_center,
-    },
+    util::{RedrawFlags, check_prefs_save, handle_err, handle_scene_flags, orbit_center},
 };
 
 mod action_search;
@@ -1016,6 +1013,7 @@ fn top_controls(
 
             ui.add_space(COL_SPACING * 2.);
             query_input(state, scene, ui, redraw, updates);
+            mol_data::molecule_actions(state, scene, ui, &mut redraw.ligand, updates);
         });
     });
 }
@@ -1090,8 +1088,6 @@ pub fn ui_handler(state: &mut State, ui: &mut Ui, scene: &mut Scene) -> EngineUp
             return;
         }
 
-        let close_active_mol = false; // to avoid borrow error.
-
         // Each row of the panel lays out within this, regardless of whether one above it
         // overflowed. See `bounded_row`.
         let right = ui.max_rect().right();
@@ -1099,19 +1095,6 @@ pub fn ui_handler(state: &mut State, ui: &mut Ui, scene: &mut Scene) -> EngineUp
         misc::bounded_row(ui, right, |ui| {
             top_controls(state, scene, &mut updates, &mut redraw, ui)
         });
-
-        if state.volatile.active_mol.is_some() {
-            misc::bounded_row(ui, right, |ui| {
-                section_box().show(ui, |ui| {
-                    display_mol_data(state, scene, ui, &mut redraw.ligand, &mut updates);
-                });
-            });
-        }
-
-        // Prevents the UI from jumping.
-        if state.volatile.active_mol.is_none() {
-            ui.add_space(3.);
-        }
 
         let redraw_prev = redraw.peptide;
 
@@ -1218,12 +1201,6 @@ pub fn ui_handler(state: &mut State, ui: &mut Ui, scene: &mut Scene) -> EngineUp
         });
 
         load_popups(state, scene, ui, &mut redraw, &mut updates);
-
-        // -------UI above; clean-up items (based on flags) below
-
-        if close_active_mol && let Some((mol_type, i)) = state.volatile.active_mol {
-            close_mol(mol_type, i, state, scene, &mut redraw, &mut updates);
-        }
 
         if let Err(e) = update_file_dialogs(state, scene, ui, &mut updates) {
             handle_err(&mut state.ui, format!("Problem saving file: {e:?}"));

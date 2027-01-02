@@ -16,7 +16,7 @@ Molchanica includes Computer Aided Drug Design (CADD) tools. For example, molecu
 
 It includes high-level workflows for modeling chemical reactions using quantum chemistry packages (e.g. ORCA) and viewing their results. View vibrational modes and PESs, find and view transition states (TS), and step through reactions as bonds break and form.  With and without enzyme catalysts.
 
-Molchanica is intuitive enough that formal documentation isn't required to get started. As a reference, see [the documentation](https://www.athanorlab.com/docs).
+To get started, I recommend *playing* with the software; open a molecule of interest, and click things. Supplement with this Readme, and the  [the documentation](https://www.athanorlab.com/docs).
 
 
 ![Structure prediction example](screenshots/molchanica_structure_pred_ex_nov_26.png)

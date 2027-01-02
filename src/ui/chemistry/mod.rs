@@ -340,20 +340,6 @@ pub fn sidebar(state: &mut State, redraw: &mut RedrawFlags, ui: &mut Ui) {
         return;
     }
 
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .button("Full properties")
-            .on_hover_text("Open Reactions and molecular analysis to explore the structure and inspect individual atoms.")
-            .clicked()
-        {
-            open(state);
-        }
-        if ui.button("Reactive sites").clicked() {
-            state.ui.reactions.chemistry.switch(Tool::Reagent);
-            state.ui.popup.reactions = true;
-        }
-    });
-
     let mut w = mem::take(&mut state.ui.reactions.chemistry);
     if w.sync(state).is_ok() {
         w.ensure_properties(ui.ctx());

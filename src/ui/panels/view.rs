@@ -117,10 +117,9 @@ pub fn view_settings(
     }
 
     if !state.peptides.is_empty() {
-        ui.add_space(COL_SPACING / 2.);
         if molecule_view_selector(
             ui,
-            "Peptide:",
+            "Pep:",
             "mol_view_peptide",
             &mut state.ui.mol_view_peptide,
             &MoleculeView::PEPTIDE_OPTIONS,
@@ -132,7 +131,6 @@ pub fn view_settings(
     }
 
     if has_visible_active_site(state) {
-        ui.add_space(COL_SPACING / 2.);
         if molecule_view_selector(
             ui,
             "Active site:",
@@ -183,14 +181,14 @@ pub fn view_settings(
     if !state.peptides.is_empty() {
         toggle_btn_inv(
             &mut state.ui.visibility.hide_protein,
-            "Peptide",
+            "Pep",
             "Show or hide the protein/peptide",
             ui,
             redraw,
         );
         toggle_btn_inv(
             &mut state.ui.visibility.hide_hetero,
-            "Hetero",
+            "Het",
             "Show or hide non-amino-acid atoms in the protein/peptide",
             ui,
             redraw,

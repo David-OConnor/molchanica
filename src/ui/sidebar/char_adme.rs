@@ -426,10 +426,6 @@ pub(in crate::ui) fn mol_char_disp(
         return;
     };
 
-    ui.add_space(ROW_SPACING);
-    ui.separator();
-    ui.add_space(ROW_SPACING);
-
     char_basics(char, ui, log_p_running, calculate_log_p, new_crystal_mol);
 
     ui.separator();
